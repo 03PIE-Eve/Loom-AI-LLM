@@ -40,6 +40,7 @@ public:
     void setEnabled(const QString& moduleId, bool enabled);
     void remove(const QString& moduleId);
     void configureHistory(const QString& directory);
+    void configureEntry(const std::string& pluginId, const QJsonObject& settings);
     void publishIncompatibleAgent();
     void showChat();
     QWidget* chat() const;

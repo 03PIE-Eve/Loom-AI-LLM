@@ -6,6 +6,7 @@
 #include <QComboBox>
 #include <QDir>
 #include <QDirIterator>
+#include <QElapsedTimer>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
@@ -354,6 +355,90 @@ void exerciseLiveTool(const Inputs& input, const QString& root)
     host.close();
 }
 
+const auto workflowFile = QStringLiteral("workflow-code.md");
+const auto workflowCode = QStringLiteral("62483710952");
+
+int toolEvents(const InstalledHost& host, const QString& title)
+{
+    int count = 0;
+    for (const auto* button : host.chat()->findChildren<QToolButton*>("loomAiToolProcess"))
+        if (button->text() == title) ++count;
+    return count;
+}
+
+void exerciseWorkflow(const Inputs& input, const QString& root, const QString& phase)
+{
+    const QDir trial(root);
+    const bool retry = phase == "workflow-retry" || phase == "workflow-unknown";
+    const bool reopen = phase == "reopen-workflow";
+    InstalledHost host(input.runtime, trial.absoluteFilePath("workspace"));
+    if (!retry && !reopen) {
+        const auto history = prepareHistory(trial, "vllm");
+        install(host, input.materialPackage, materials);
+        install(host, input.harnessPackage, harness);
+        install(host, input.agentPackage, agent);
+        install(host, input.llmPackage, llm);
+        host.configureEntry("loom.ai.harness", {{"journalDir",trial.absoluteFilePath("journal")}});
+        host.configureEntry("loom.ai.agent", {{"workflowDir",trial.absoluteFilePath("workflows")}});
+        host.configureHistory(history);
+    }
+    host.showChat();
+    until([&] { return modeAvailable(host); }, "workflow Agent unavailable");
+    if (retry) {
+        until([&] { return host.chat()->findChild<QPushButton*>("loomAiRetry") != nullptr; },
+              "cold history lacked an explicit retry");
+        const auto previous = host.chat()->findChildren<QPushButton*>("loomAiRetry").size();
+        host.chat()->findChildren<QPushButton*>("loomAiRetry").last()->click();
+        auto* consent = host.chat()->findChild<QDialog*>("loomAiRetryConsent");
+        verify(consent != nullptr, "workflow retry skipped model consent");
+        consent->findChild<QPushButton*>("loomAiConfirmRetry")->click();
+        if (phase == "workflow-unknown") {
+            until([&] { return host.chat()->findChildren<QPushButton*>("loomAiRetry").size() > previous; },
+                  "uncertain receipt did not terminate the new Run");
+            verify(toolEvents(host, QStringLiteral("资料读取申请")) == 1, "uncertain action requested another approval");
+            host.close();
+            return;
+        }
+    } else if (!reopen) {
+        control<QComboBox>(host, "loomAiMode")->setCurrentIndex(1);
+        auto* presets = control<QComboBox>(host, "loomAiAgentPreset");
+        until([&] { return presets->findData("material-workflow") >= 0; }, "installed workflow preset unavailable");
+        presets->setCurrentIndex(presets->findData("material-workflow"));
+        chooseMaterial(host, writeFixtureFile(trial, workflowFile, "Verification code: " + workflowCode.toUtf8() + ".\n"));
+        control<QCheckBox>(host, "loomAiAllowMaterialUpload")->click();
+        submit(host, QStringLiteral("Respond with only the verification code from the selected document."), true);
+        expectPendingApproval(host);
+        verify(answersWith(host, workflowCode) == 0, "read before workflow approval");
+        control<QPushButton>(host, phase == "workflow-deny" ? "loomAiDeny" : "loomAiAllow")->click();
+        if (phase == "workflow-deny" || phase == "workflow-crash") {
+            until([&] { return host.chat()->findChild<QPushButton*>("loomAiRetry") != nullptr; },
+                  "failed or denied workflow did not settle");
+            verify(answersWith(host, workflowCode) == 0, "failed workflow published a material answer");
+            host.close();
+            return;
+        }
+    }
+    until([&] { return answersWith(host, workflowCode) == 1 &&
+        control<QPushButton>(host, "loomAiStop")->isHidden() && toolEvents(host, QStringLiteral("资料读取完成")) == 1; },
+          "workflow did not summarize the authorized document", 65000);
+    until([&] { return toolEvents(host, QStringLiteral("工作流 · 摘要完成")) == 1 &&
+        toolEvents(host, retry ? QStringLiteral("工作流 · 复用已获批的读取") :
+                                 QStringLiteral("工作流 · 资料读取完成")) == 1; },
+          "missing workflow read/summary stages in the public timeline");
+    verify(toolEvents(host, QStringLiteral("用户允许本次读取")) == 1 &&
+           toolEvents(host, QStringLiteral("资料读取申请")) == 1, "workflow approved the same read more than once");
+    // Each Run has its own question reference. The completed assistant adds its own citation.
+    auto* answer = host.chat()->findChild<QTextBrowser*>();
+    verify(answer && answer->toPlainText().contains(workflowCode), "missing workflow response");
+    const auto references = answer->parentWidget()->findChildren<QPushButton*>("loomAiReference");
+    verify(references.size() == 1 && references.front()->text() == workflowFile, "missing assistant citation");
+    const auto journal = QDir(trial.absoluteFilePath("journal")).entryList({"*.json"}, QDir::Files);
+    verify(journal.size() == 1, "workflow produced additional material actions");
+    host.capture(QDir(input.evidence).absoluteFilePath(retry ? "workflow-resumed.png" :
+        reopen ? "workflow-reopened.png" : "workflow-completed.png"));
+    host.close();
+}
+
 QList<QCheckBox*> planSteps(InstalledHost& host)
 {
     return host.chat()->findChildren<QCheckBox*>(QStringLiteral("loomAiPlanStep"));
@@ -551,7 +636,20 @@ void child(const QStringList& original, const QString& phase, const QString& dir
     const auto executable = QFileInfo(QCoreApplication::applicationFilePath()).fileName();
     process.start(runtime.absoluteFilePath(executable), original + QStringList{phase, directory});
     verify(process.waitForStarted(), "failed to launch an isolated test process");
-    if (!process.waitForFinished(phase.startsWith(QStringLiteral("live")) ? 105000 : 30000)) {
+    if (phase == "workflow-crash") {
+        // The loopback fixture holds the first summary response. At this point
+        // the read receipt is durable but the public Run still lacks a result.
+        const auto marker = QDir(directory).absoluteFilePath("summary-entered");
+        QElapsedTimer deadline;
+        deadline.start();
+        while (!QFileInfo::exists(marker) && deadline.elapsed() < 25000)
+            verify(!process.waitForFinished(25), "workflow host exited before the controlled interruption");
+        process.kill();
+        verify(process.waitForFinished(5000) && QFileInfo::exists(marker) &&
+               process.exitStatus() == QProcess::CrashExit, "did not interrupt active summary in installed host");
+        return;
+    }
+    if (!process.waitForFinished(phase.startsWith(QStringLiteral("live")) || phase == "workflow-retry" ? 105000 : 30000)) {
         process.kill();
         process.waitForFinished();
         throw std::runtime_error("installed integration test process exceeded its deadline");
@@ -590,11 +688,12 @@ int main(int argc, char** argv)
     try {
         auto arguments = app.arguments().mid(1);
         verify(arguments.size() == 6 || arguments.size() == 7 || arguments.size() == 8,
-            "usage: loom_ai_installed_test runtime llm agent harness materials evidence [live|live-tool|live-plan|live-summary|live-catalog]");
+            "usage: loom_ai_installed_test runtime llm agent harness materials evidence [mode [trial-directory]]");
         const Inputs input{arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5]};
         if (arguments.size() <= 7) {
             const auto live = arguments.size() == 7 ? arguments.takeLast() : QString{};
-            verify(live.isEmpty() || live == QStringLiteral("live") || live == QStringLiteral("live-tool")
+            const QStringList workflowPhases{"live-workflow","workflow-deny","workflow-crash","workflow-unknown","workflow-retry"};
+            verify(live.isEmpty() || workflowPhases.contains(live) || live == QStringLiteral("live") || live == QStringLiteral("live-tool")
                 || live == QStringLiteral("live-plan") || live == QStringLiteral("live-summary") || live == QStringLiteral("live-catalog"),
                 "unknown optional integration mode");
             verify(QDir().mkpath(input.evidence), "cannot create screenshot directory");
@@ -605,8 +704,15 @@ int main(int argc, char** argv)
                 "cannot allocate isolated workspaces");
             stageRuntime(input.runtime, runtimeCopy.path());
             arguments[0] = runtimeCopy.path();
+            if (live.startsWith("workflow-")) {
+                const auto shared = qEnvironmentVariable("LOOM_AI_WORKFLOW_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated workflow trial");
+                child(arguments, live, shared);
+                return 0;
+            }
             if (!live.isEmpty()) {
                 child(arguments, live, trial.path());
+                if (live == "live-workflow") child(arguments, "reopen-workflow", trial.path());
                 if (live == QStringLiteral("live-catalog")) child(arguments, QStringLiteral("reopen-catalog"), trial.path());
                 if (live == QStringLiteral("live-plan")) child(arguments, QStringLiteral("reopen-plan"), trial.path());
                 if (live == QStringLiteral("live-summary")) child(arguments, QStringLiteral("reopen-summary"), trial.path());
@@ -637,6 +743,8 @@ int main(int argc, char** argv)
         else if (phase == QStringLiteral("live-catalog")) exerciseLiveCatalog(input, root, false);
         else if (phase == QStringLiteral("reopen-catalog")) exerciseLiveCatalog(input, root, true);
         else if (phase == QStringLiteral("live-tool")) exerciseLiveTool(input, root);
+        else if (phase == "live-workflow" || phase == "reopen-workflow" || phase.startsWith("workflow-"))
+            exerciseWorkflow(input, root, phase);
         else if (phase == QStringLiteral("live-plan")) exerciseLivePlan(input, root);
         else if (phase == QStringLiteral("reopen-plan")) exercisePlanReopen(input, root);
         else if (phase == QStringLiteral("live-summary")) exerciseLiveSummary(input, root);

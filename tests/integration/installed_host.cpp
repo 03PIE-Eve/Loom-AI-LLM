@@ -167,17 +167,21 @@ void InstalledHost::remove(const QString& moduleId)
 
 void InstalledHost::configureHistory(const QString& directory)
 {
+    configureEntry("loom.ai.llm", QJsonObject{{"historyDir", directory}});
+}
+
+void InstalledHost::configureEntry(const std::string& pluginId, const QJsonObject& settings)
+{
     const auto current = checked(session_->snapshot()).coordinator.desired;
-    verify(bool(current), "LLM installation did not leave a workspace configuration");
-    const QJsonObject settings{{"historyDir", directory}};
-    const auto draft = checked(pr::loader::setEntryConfiguration(current->source(), "loom.ai.llm",
+    verify(bool(current), "installation did not leave a workspace configuration");
+    const auto draft = checked(pr::loader::setEntryConfiguration(current->source(), pluginId,
         QJsonDocument(settings).toJson(QJsonDocument::Compact).toStdString()));
     const auto edit = checked(session_->apply(checked(session_->preview(draft.normalizedYaml()))));
     const auto applied = settled(edit.settled);
-    verify(applied.outcome == pr::loader::PlanOutcome::Applied, "LLM history directory update failed");
+    verify(applied.outcome == pr::loader::PlanOutcome::Applied, "test plugin configuration update failed");
     const auto saved = settled(checked(session_->save(edit.revision)));
     verify(saved.outcome == pr::loader::SaveOutcome::Written || saved.outcome == pr::loader::SaveOutcome::Unchanged,
-        "LLM history directory update was not persisted");
+        "test plugin configuration update was not persisted");
 }
 
 void InstalledHost::publishIncompatibleAgent()

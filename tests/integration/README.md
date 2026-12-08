@@ -14,6 +14,14 @@ ctest --preset msvc-release --no-tests=error
 
 已启动本机 vLLM 时，可以追加 `-DLOOM_AI_TEST_LIVE_VLLM=ON`，再执行 `ctest --preset msvc-release -L live --no-tests=error`。一项测试只安装 LLM 包，在临时历史库发起固定合成问答。另一项安装全部四包，请求模型调用 `read_material`，验证审批后完成回答并显示资料引用。该用例要求本机模型与解析器支持 Chat Completions 工具调用。计划用例选择「制定计划」预设并勾选一项，在全新进程核对计划步骤、已勾选状态和原 Markdown 报告，并检查全过程无需资料、工具或审批。摘要用例验证单 LLM 预览并应用选定问答的真实模型摘要，重启后比对已存摘要和原始问答，再恢复完整历史。可通过 `LOOM_AI_VLLM_ENDPOINT` 和 `LOOM_AI_VLLM_MODEL` 指定本机部署，默认使用插件的本地地址和模型配置。
 
+## 已安装的 Wuwe 资料工作流
+
+工作流的两项 `live` 用例使用独立的 `workflowDir`、`journalDir` 和会话历史目录。`ai.installed_workflow_vllm` 在四包工作台的「读取资料并生成摘要」预设中发送带校验码的合成资料，实际批准一次读取，在本机模型回答中验证校验码和引用，并在新进程复查工作流时间线。
+
+`ai.installed_workflow_recovery` 需要 Python 3.8 或更高版本。测试的回环 HTTP 服务只接收合成摘要请求。第一次请求抵达表示工具读取已落盘，此时测试暂扣响应并终止隔离的工作台进程。它在冷启动前把这条收据替换为损坏的测试数据，显式重试应结束且模型调用次数保持不变。恢复原收据后，再次从界面确认重试，测试把这次请求转发给已有的本机 vLLM。验收比对三个不同的 Run、同一个任务、唯一的工具记录、审批与完成事件、摘要和引用。另一个独立工作区验证拒绝后没有资料检出或模型请求。
+
+仅运行这两项可用 `ctest --preset msvc-release -R installed_workflow --no-tests=error`。四个输入包的实际摘要会写入 CTest 日志，界面截图写入 `artifacts/workflow-*.png`。
+
 ## 正式启动入口验收
 
 在 Loom 平台源码目录中，用独立发行身份构建主入口。发行身份决定应用数据目录。测试使用新的 `dataDirectory`，避免启动时复用已有扩展目录与偏好。

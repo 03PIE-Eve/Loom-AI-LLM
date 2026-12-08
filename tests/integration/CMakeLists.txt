@@ -33,13 +33,18 @@ if(BUILD_TESTING)
     add_test(NAME ai.installed_four_packages COMMAND loom_ai_installed_test ${installed_inputs})
     set_tests_properties(ai.installed_four_packages PROPERTIES TIMEOUT 100)
     if(LOOM_AI_TEST_LIVE_VLLM)
+        find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
         add_test(NAME ai.installed_llm_vllm COMMAND loom_ai_installed_test ${installed_inputs} live)
         add_test(NAME ai.installed_four_packages_vllm_tool COMMAND loom_ai_installed_test ${installed_inputs} live-tool)
         add_test(NAME ai.installed_four_packages_vllm_plan COMMAND loom_ai_installed_test ${installed_inputs} live-plan)
         add_test(NAME ai.installed_llm_vllm_summary COMMAND loom_ai_installed_test ${installed_inputs} live-summary)
         add_test(NAME ai.installed_llm_vllm_catalog COMMAND loom_ai_installed_test ${installed_inputs} live-catalog)
+        add_test(NAME ai.installed_workflow_vllm COMMAND loom_ai_installed_test ${installed_inputs} live-workflow)
+        add_test(NAME ai.installed_workflow_recovery COMMAND "${Python3_EXECUTABLE}"
+            "${CMAKE_CURRENT_SOURCE_DIR}/workflow_recovery.py" $<TARGET_FILE:loom_ai_installed_test> ${installed_inputs})
+        set_tests_properties(ai.installed_workflow_recovery PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 240)
         set_tests_properties(ai.installed_llm_vllm ai.installed_llm_vllm_catalog ai.installed_four_packages_vllm_tool
-            ai.installed_four_packages_vllm_plan ai.installed_llm_vllm_summary
+            ai.installed_four_packages_vllm_plan ai.installed_llm_vllm_summary ai.installed_workflow_vllm
             PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 115)
     endif()
 endif()
