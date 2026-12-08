@@ -480,8 +480,19 @@ public:
         auto current = scope(run);
         if (!current.hasValue()) return pr::Result<void>::failure(current.error());
         const auto a = owner_->state_->runs.value(run);
-        if (action.isEmpty() || !a->proposedRead.isEmpty() || a->call || a->completedStep)
-            return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::ConfigConflict, "Another workflow action exists"));
+        using Result = pr::Result<void>;
+        if (action != "workflow-read" || !a->proposedRead.isEmpty() || a->call || a->completedStep)
+            return Result::failure(pr::makeError(pr::ErrorCode::ConfigConflict, "Invalid or duplicate workflow read"));
+        for (const auto& prior : a->workflowTask.runs) {
+            if (prior == run) continue;
+            if (a->workflowTask.decidedRuns.contains(prior) || a->workflowTask.priorApprovals.contains(prior))
+                return Result::failure(pr::makeError(pr::ErrorCode::ConfigConflict, "An earlier read decision must be reconciled"));
+            const auto receipt = lookup_(prior, action);
+            if (receipt.status != ActionReceiptStatus::Absent || receipt.runId != prior || receipt.actionId != action)
+                return Result::failure(pr::makeError(pr::ErrorCode::ConfigConflict, "An earlier read is not proven absent"));
+        }
+        if (binding_.isCancellationRequested() || a->released || a->stop.isCancellationRequested() || !a->proposedRead.isEmpty())
+            return Result::failure(pr::makeError(pr::ErrorCode::OperationCancelled, "Workflow proposal scope changed"));
         a->proposedRead = action;
         return pr::Result<void>::success();
     }
@@ -497,7 +508,7 @@ public:
         const bool ownerApproved = reused
             ? a->proposedRead.isEmpty() && a->workflowTask.priorApprovals.value(receiptRun).contains(action)
             : a->proposedRead == action && a->checkedCalls.contains(action);
-        if (!output || action.isEmpty() || a->call || a->completedStep || !a->workflowTask.runs.contains(receiptRun) ||
+        if (!output || action != "workflow-read" || a->call || a->completedStep || !a->workflowTask.runs.contains(receiptRun) ||
             !ownerApproved)
             return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Workflow read is outside the admitted task"));
         auto request = a->baseline;

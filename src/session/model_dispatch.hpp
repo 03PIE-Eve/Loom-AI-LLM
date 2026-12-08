@@ -21,6 +21,7 @@ public:
         QString taskId;
         QSet<QString> runs;
         QHash<QString, QSet<QString>> priorApprovals;
+        QSet<QString> decidedRuns;
     };
     void admit(const QString& runId, ModelRequest baseline, QVector<ports::Material> materials,
                QSet<QString> remotelyPermitted, plugin_runtime::CancellationToken stop, QString presetId = {}, WorkflowTask task = {});

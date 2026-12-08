@@ -15,6 +15,19 @@ QString activityTitle(const QString& kind)
     return titles.value(kind, kind);
 }
 
+QString workflowActivity(const QString& id)
+{
+    static const QHash<QString, QString> labels{
+        {"workflow.read.started", QObject::tr("工作流 · 开始读取资料")},
+        {"workflow.read.reused", QObject::tr("工作流 · 复用已获批的读取")},
+        {"workflow.read.completed", QObject::tr("工作流 · 资料读取完成")},
+        {"workflow.summary.started", QObject::tr("工作流 · 开始生成摘要")},
+        {"workflow.summary.reused", QObject::tr("工作流 · 复用摘要")},
+        {"workflow.summary.completed", QObject::tr("工作流 · 摘要完成")}
+    };
+    return labels.value(id);
+}
+
 QString presetLabel(const QString& value)
 {
     // History from Contracts 1.1 stored the preset ID before labels were persisted.
@@ -49,6 +62,9 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
                 if (it != materials.cend()) answer.references.append(it.value());
             } else if (kind == "plan_step" && completed) {
                 answer.planSteps.append({event->updateId, event->text, event->planStepChecked});
+            } else if (kind == "progress") {
+                const auto title = workflowActivity(event->updateId);
+                if (!title.isEmpty()) result.append({ui::Message::Kind::Tool, title, event->text});
             } else if (kind == "agent_preset" || kind == "plan_step" || kind.startsWith("tool_") ||
                        kind.startsWith("approval_") || kind.startsWith("decision_")) {
                 const auto detail = kind == "agent_preset" ? presetLabel(event->text) : event->text;

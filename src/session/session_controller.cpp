@@ -361,9 +361,12 @@ void SessionController::admit(std::shared_ptr<Run> run, const QString& path, boo
                 if (turn.taskId == run->workflow.taskId) run->workflow.runs.insert(turn.runId);
             if (!retryTask.isEmpty()) {
                 const QString prefix = QStringLiteral("llm.decision/");
-                for (const auto& event : db->eventsAfter(run->admission.conversationId, 0))
-                    if (event.taskId == retryTask && event.kind == "decision_allowed" && event.updateId.startsWith(prefix))
-                        run->workflow.priorApprovals[event.runId].insert(event.updateId.mid(prefix.size()));
+                for (const auto& event : db->eventsAfter(run->admission.conversationId, 0)) {
+                    if (event.taskId != retryTask || event.updateId != prefix + "workflow-read") continue;
+                    if (event.kind == "decision_allowed") run->workflow.priorApprovals[event.runId].insert("workflow-read");
+                    if (event.kind == "decision_allowed" || event.kind == "decision_denied")
+                        run->workflow.decidedRuns.insert(event.runId);
+                }
             }
         }
         return [this, run, before, history, scope, archived] {

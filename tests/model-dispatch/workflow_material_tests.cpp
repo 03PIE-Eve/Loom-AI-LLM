@@ -1,4 +1,5 @@
 #include "model_dispatch.hpp"
+#include "transcript.hpp"
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QElapsedTimer>
@@ -40,17 +41,35 @@ struct Fixture {
         baseline.approvedEndpoint = baseline.config.endpoint;
         baseline.materialIds = QStringList{snapshot.id};
         baseline.messages = {{"user", "Extract just the build number from the selected document."}};
-        receipt = {ActionReceiptStatus::Completed, "original", "read", "read_material", "tool-epoch-1",
+        receipt = {ActionReceiptStatus::Completed, "original", "workflow-read", "read_material", "tool-epoch-1",
                    snapshot.id, snapshot.sha256, hash(body), {snapshot.id}, true, true};
     }
     void admit(ModelDispatch& model, const QString& id, bool permitted = true, bool originalApproval = true)
     {
         ModelDispatch::WorkflowTask task{"task", {id, "original"}};
-        if (originalApproval) task.priorApprovals["original"].insert("read");
+        if (originalApproval) task.priorApprovals["original"].insert("workflow-read");
         model.admit(id, baseline, {snapshot}, permitted ? QSet<QString>{"m"} : QSet<QString>{}, {},
                     "material-workflow", std::move(task));
     }
 };
+
+void workflowTimeline()
+{
+    HistoryTurn turn;
+    turn.runId = "r";
+    turn.status = "completed";
+    turn.text = "final summary";
+    QVector<HistoryEvent> events;
+    QStringList ids{"workflow.read.started", "workflow.read.reused", "workflow.read.completed",
+                    "workflow.summary.started", "workflow.summary.reused", "workflow.summary.completed"};
+    for (const auto& id : ids) events.append({0, "t", "r", "progress", "original source: " + id, id});
+    events.append({0, "t", "r", "progress", "ordinary model progress", "agent.model.1"});
+    const auto projected = projectTranscript({turn}, events);
+    check(projected.size() == ids.size() + 2, "workflow steps missing or ordinary model progress projected");
+    for (int i = 0; i < ids.size(); ++i)
+        check(projected[i+1].kind == loom::ai::ui::Message::Kind::Tool && projected[i+1].detail == events[i].text,
+              "persisted workflow label missing");
+}
 
 void boundaries(bool live)
 {
@@ -76,20 +95,20 @@ void boundaries(bool live)
           scope.value().material.sha256 == f.snapshot.sha256, "scope did not return metadata");
     check(!completed(owner->generate({"original"}, {}, std::make_shared<ModelReply>())), "ordinary model route accepted workflow");
     auto read = scope.value().material;
-    check(!owner->prepare("original", "read", read).hasValue(), "material prepared without a proposed action");
-    check(port->proposeRead("original", "read").hasValue(), "cannot propose the scoped read");
+    check(!owner->prepare("original", "workflow-read", read).hasValue(), "material prepared without a proposed action");
+    check(port->proposeRead("original", "workflow-read").hasValue(), "cannot propose the scoped read");
     check(!port->proposeRead("original", "again").hasValue(), "duplicate workflow proposal accepted");
     check(!owner->prepare("original", "other-action", read).hasValue(), "proposal accepted different action identity");
-    auto ticket = owner->prepare("original", "read", read);
-    check(ticket.hasValue() && !owner->checkout("original", "read", ticket.value()).hasValue(), "owner approval bypass");
-    check(!completed(port->summarize("original", "original", "read", {}, summary)), "premature summary accepted");
-    check(owner->approveMaterial("original", "read", true) && owner->checkout("original", "read", ticket.value()).hasValue(),
+    auto ticket = owner->prepare("original", "workflow-read", read);
+    check(ticket.hasValue() && !owner->checkout("original", "workflow-read", ticket.value()).hasValue(), "owner approval bypass");
+    check(!completed(port->summarize("original", "original", "workflow-read", {}, summary)), "premature summary accepted");
+    check(owner->approveMaterial("original", "workflow-read", true) && owner->checkout("original", "workflow-read", ticket.value()).hasValue(),
           "approved read did not yield its immutable snapshot");
 
     auto reject = [&](ActionReceipt edited) {
         const auto original = f.receipt;
         f.receipt = std::move(edited);
-        check(!completed(port->summarize("original", "original", "read", {}, summary)), "invalid receipt admitted");
+        check(!completed(port->summarize("original", "original", "workflow-read", {}, summary)), "invalid receipt admitted");
         f.receipt = original;
     };
     for (auto status : {ActionReceiptStatus::Unknown, ActionReceiptStatus::Absent, ActionReceiptStatus::Awaiting,
@@ -107,32 +126,47 @@ void boundaries(bool live)
     incorrect = f.receipt; incorrect.resultSha256 = hash("forged"); reject(incorrect);
     check(calls == 0, "a failed receipt triggered a model request");
     QString streamed;
-    check(completed(port->summarize("original", "original", "read", [&](const QString& part) {
+    check(completed(port->summarize("original", "original", "workflow-read", [&](const QString& part) {
         check(QThread::currentThread() == owner->thread(), "stream delivered off owner thread");
         streamed += part;
     }, summary)), "valid receipt did not yield a summary");
     check(calls == 1 && summary->references == QStringList{"m"} && streamed.contains("71290843") &&
           summary->text.contains("71290843") && owner->usage("original").completedCalls == 1, "summary lost output, usage or reference");
-    check(!completed(port->summarize("original", "original", "read", {}, summary)), "duplicate summary accepted");
+    check(!completed(port->summarize("original", "original", "workflow-read", {}, summary)), "duplicate summary accepted");
 
     f.admit(*owner, "no-local-approval", true, false);
-    check(!completed(port->summarize("no-local-approval", "original", "read", {}, summary)), "receipt invented prior owner approval");
+    check(!completed(port->summarize("no-local-approval", "original", "workflow-read", {}, summary)), "receipt invented prior owner approval");
     f.admit(*owner, "retry", false);
-    check(!completed(port->summarize("retry", "original", "read", {}, summary)), "receipt bypassed this attempt's endpoint consent");
+    check(!completed(port->summarize("retry", "original", "workflow-read", {}, summary)), "receipt bypassed this attempt's endpoint consent");
     owner->release("retry");
     f.admit(*owner, "retry");
     const int previous = lookups;
-    check(!completed(port->summarize("retry", "other-task-run", "read", {}, summary)) && previous == lookups,
+    check(!completed(port->summarize("retry", "other-task-run", "workflow-read", {}, summary)) && previous == lookups,
           "disclosed unrelated task receipt");
-    check(completed(port->summarize("retry", "original", "read", {}, summary)) && calls == 2,
+    check(completed(port->summarize("retry", "original", "workflow-read", {}, summary)) && calls == 2,
           "approved retry could not reuse the original completed read");
-    f.admit(*owner, "denied");
-    check(port->proposeRead("denied", "second").hasValue(), "second action proposal missing");
-    check(owner->prepare("denied", "second", read).hasValue() && owner->approveMaterial("denied", "second", false),
-          "could not refuse new attempt");
-    check(!completed(port->summarize("denied", "original", "read", {}, summary)) && calls == 2,
+    f.admit(*owner, "recovered");
+    check(!port->proposeRead("recovered", "workflow-read").hasValue(), "reproposed an earlier approved read");
+    ModelDispatch::WorkflowTask deniedTask{"task", {"denied", "original"}, {}, {"original"}};
+    owner->admit("denied", f.baseline, {f.snapshot}, {"m"}, {}, "material-workflow", deniedTask);
+    const auto savedReceipt = f.receipt;
+    f.receipt.status = ActionReceiptStatus::Absent;
+    check(!port->proposeRead("denied", "workflow-read").hasValue(), "lost Agent checkpoint erased durable owner denial");
+    check(!completed(port->summarize("denied", "original", "workflow-read", {}, summary)), "denial became an approved read");
+    f.admit(*owner, "fresh", true, false);
+    for (auto status : {ActionReceiptStatus::Unknown, ActionReceiptStatus::Dispatching, ActionReceiptStatus::Completed,
+                        ActionReceiptStatus::Denied, ActionReceiptStatus::Awaiting, ActionReceiptStatus::Failed,
+                        ActionReceiptStatus::Cancelled}) {
+        f.receipt.status = status;
+        check(!port->proposeRead("fresh", "workflow-read").hasValue(), "a prior action without proven absence was reissued");
+    }
+    f.receipt.status = ActionReceiptStatus::Absent;
+    check(port->proposeRead("fresh", "workflow-read").hasValue(), "pre-dispatch interruption prevented fresh approval");
+    check(owner->prepare("fresh", "workflow-read", read).hasValue() && owner->approveMaterial("fresh", "workflow-read", false),
+          "could not refuse fresh read");
+    f.receipt = savedReceipt;
+    check(!completed(port->summarize("fresh", "original", "workflow-read", {}, summary)) && calls == 2,
           "reused older consent after refusal");
-
     pr::CancellationSource retiring;
     auto retiredPort = materialWorkflow(owner, lookup, retiring.token());
     retiring.requestCancel();
@@ -142,7 +176,7 @@ void boundaries(bool live)
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
-    try { boundaries(app.arguments().contains("live")); }
+    try { workflowTimeline(); boundaries(app.arguments().contains("live")); }
     catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }
     return 0;
 }
