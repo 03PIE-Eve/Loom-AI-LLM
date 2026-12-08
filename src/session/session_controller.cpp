@@ -64,7 +64,7 @@ struct SessionController::Run {
 };
 
 SessionController::SessionController(QString directory, std::shared_ptr<ModelDispatch> model)
-    : files_([this] { render(); }, [this](HistoryWorkspace expected, ports::WorkspaceRoot root) {
+    : reminders_(lane_), files_([this] { render(); }, [this](HistoryWorkspace expected, ports::WorkspaceRoot root) {
           if (stopping_ || !open_) return;
           lane_.post([this, expected, root](HistoryLane::Storage& db) {
               db->changeWorkspaceRoot(expected, root.path, root.identity);
@@ -102,6 +102,7 @@ std::unique_ptr<QWidget> SessionController::createPage()
         if (!dir.isEmpty()) openDirectory(dir);
     });
     bindCatalog(page_);
+    reminders_.bind(page_);
     files_.bind(page_->fileBrowser());
     fileSearch_.bind(page_->fileBrowser());
     connect(page_, &View::retryRequested, this, &SessionController::retry);
@@ -154,7 +155,8 @@ void SessionController::openDirectory(const QString& directory)
         settings.model = prefs.value("model", "qwen35-4b").toString();
         settings.endpoint = prefs.value("endpoint", defaultVllmEndpoint().toString()).toString();
         settings.hasApiKey = hasModelCredential(QUrl(settings.endpoint));
-        return [this, directory, settings, conversations, workspace] {
+        const auto reminderScope = db->reminderScope();
+        return [this, directory, settings, conversations, workspace, reminderScope] {
             opening_ = false;
             if (stopping_) return;
             open_ = true;
@@ -162,6 +164,7 @@ void SessionController::openDirectory(const QString& directory)
             settings_ = settings;
             conversations_ = conversations;
             filter_.workspace = workspace;
+            reminders_.setScope(reminderScope);
             load(conversations.isEmpty() ? QString{} : conversations.first().id);
         };
     }, [this](const QString& reason) { opening_ = false; showError(reason); render(); });
@@ -234,6 +237,7 @@ void SessionController::load(const QString& id)
 
 void SessionController::render()
 {
+    reminders_.select(selected_, open_ && historyReady_ && !stopping_);
     summaries_.setRoute(settings_, open_ && historyReady_ && !stopping_ && !runs_.contains(selected_) && !admitting_.contains(selected_));
     if (!page_) return;
     QVector<ui::SessionSummary> sessions;
@@ -648,7 +652,7 @@ void SessionController::poll()
     if (agent_ && agentLifetime_.isCancellationRequested()) detachAgent();
     for (const auto& run : runs_.values())
         if (!run->settling && run->pending && run->pending->isReady()) finish(run);
-    if (stopping_ && !closingLane_ && runs_.isEmpty() && admitting_.isEmpty() && !files_.busy() && !fileSearch_.busy() && !summaries_.busy()) {
+    if (stopping_ && !closingLane_ && runs_.isEmpty() && admitting_.isEmpty() && !files_.busy() && !fileSearch_.busy() && !reminders_.busy() && !summaries_.busy()) {
         closingLane_ = true;
         model_->shutdown().thenOn(scheduler_, [this](const pr::Result<void>& modelResult) {
             if (!modelResult.hasValue()) { stopped_.reject(modelResult.error()); return; }
@@ -664,6 +668,7 @@ ports::Task SessionController::stop()
 {
     if (stopping_) return stopped_.task();
     stopping_ = true;
+    reminders_.stop();
     fileSearch_.detach();
     files_.detach();
     for (const auto& run : admitting_) run->stop.requestCancel();

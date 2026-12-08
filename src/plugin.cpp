@@ -167,6 +167,8 @@ public:
         if (!lifetime.hasValue()) return pr::failedTask(lifetime.error());
         auto ports = mountPorts(ctx, session);
         if (!ports.hasValue()) return pr::failedTask(ports.error());
+        auto reminders = session->reminders().mount(ctx);
+        if (!reminders.hasValue()) return pr::failedTask(reminders.error());
         auto presets = session->presets()->mount(ctx);
         if (!presets.hasValue()) return pr::failedTask(presets.error());
         return registerPage(ctx, session, scheduler_);

@@ -2,6 +2,7 @@
 #include "history_lane.hpp"
 #include "workspace_files_connection.hpp"
 #include "workspace_search_connection.hpp"
+#include "reminder_controller.hpp"
 #include "catalog.hpp"
 #include "model_dispatch.hpp"
 #include "preset_connection.hpp"
@@ -21,6 +22,7 @@ public:
     void bindTo(plugin_runtime::CancellationToken token);
     void attachAgent(plugin_runtime::ServiceRef<ports::AgentPort> agent, plugin_runtime::CancellationToken token);
     void detachAgent();
+    ReminderController& reminders() { return reminders_; }
     WorkspaceFilesConnection& files() { return files_; }
     WorkspaceSearchConnection& fileSearch() { return fileSearch_; }
     std::shared_ptr<ModelDispatch> model() const { return model_; }
@@ -80,6 +82,7 @@ private:
     QHash<QString, std::shared_ptr<Run>> runs_;
     QHash<QString, std::shared_ptr<Run>> admitting_;
     HistoryLane lane_;
+    ReminderController reminders_;
     WorkspaceFilesConnection files_;
     WorkspaceSearchConnection fileSearch_;
     SummaryController summaries_;

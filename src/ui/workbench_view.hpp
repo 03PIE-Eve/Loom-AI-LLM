@@ -127,6 +127,8 @@ public:
     /** @brief Clear only the draft whose send was accepted, even if it created the first session. */
     void acceptSend(const QString& originSession, const QString& submissionId, const QString& admittedSession = {});
     void rejectSend(const QString& originSession, const QString& submissionId);
+    void setRemindersVisible(bool value);
+    void appendReminderDraft(const QString& session, const QString& text);
     WorkspaceBrowser* fileBrowser() const { return fileBrowser_; }
     void setFileScope(const QString& workspace, const files::WorkspaceRoot& root, bool available);
     WorkspaceFileDraft submittedFile(const QString& originSession, const QString& submissionId) const;
@@ -161,6 +163,7 @@ Q_SIGNALS:
     void archiveSessionRequested(const QString& id, bool archived);
     void catalogFilterRequested(const QString& literalTitle, bool archived);
     void branchRequested(const QString& runId);
+    void remindersRequested();
     void retryRequested(const QString& taskId);
 
 private:
@@ -216,6 +219,7 @@ private:
     QLabel* title_ = nullptr;
     QScrollArea* scroll_ = nullptr;
     QPushButton* summaryButton_ = nullptr;
+    QPushButton* remindersButton_ = nullptr;
     QPointer<ContextSummaryDialog> summaryDialog_;
     bool summaryCanGenerate_ = false;
     bool summaryStored_ = false;

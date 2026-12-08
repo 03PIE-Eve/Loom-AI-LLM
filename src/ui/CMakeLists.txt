@@ -1,5 +1,5 @@
 add_library(loom_ai_ui STATIC workbench_view.cpp workbench_view.hpp composer_menu.cpp composer_menu.hpp history_excerpt.hpp
-    workspace_search_pane.cpp workspace_search_pane.hpp workspace_browser.cpp workspace_browser.hpp workspace_catalog.cpp model_settings.cpp model_catalog_picker.cpp model_catalog_picker.hpp transcript_navigation.cpp transcript_navigation.hpp
+    reminder_dialog.cpp reminder_dialog.hpp workspace_search_pane.cpp workspace_search_pane.hpp workspace_browser.cpp workspace_browser.hpp workspace_catalog.cpp model_settings.cpp model_catalog_picker.cpp model_catalog_picker.hpp transcript_navigation.cpp transcript_navigation.hpp
     plan_checklist.cpp plan_checklist.hpp context_summary_dialog.cpp context_summary_dialog.hpp send_scope.cpp)
 set_target_properties(loom_ai_ui PROPERTIES AUTOMOC ON)
 target_compile_features(loom_ai_ui PUBLIC cxx_std_17)

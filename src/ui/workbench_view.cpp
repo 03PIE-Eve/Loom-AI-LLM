@@ -185,6 +185,11 @@ void WorkbenchView::buildPage()
     title_->setObjectName(QStringLiteral("loomAiTitle"));
     header->addWidget(toggle);
     header->addWidget(title_, 1);
+    remindersButton_ = new QPushButton(tr("提醒"), main);
+    remindersButton_->setObjectName("loomAiReminders");
+    remindersButton_->hide();
+    header->addWidget(remindersButton_);
+    connect(remindersButton_, &QPushButton::clicked, this, &WorkbenchView::remindersRequested);
     summaryButton_ = new QPushButton(tr("会话摘要"), main);
     summaryButton_->setObjectName("loomAiContextSummary");
     summaryButton_->hide();
@@ -764,6 +769,19 @@ void WorkbenchView::chooseExcerpt(const Message& answer)
     });
     box->addWidget(actions);
     dialog->open();
+}
+
+void WorkbenchView::setRemindersVisible(bool value) { remindersButton_->setVisible(value); }
+
+void WorkbenchView::appendReminderDraft(const QString& session, const QString& text)
+{
+    if (session.isEmpty() || activeId_ != session || text.isEmpty()) return;
+    auto cursor = prompt_->textCursor();
+    cursor.movePosition(QTextCursor::End);
+    if (!prompt_->toPlainText().isEmpty()) cursor.insertText("\n");
+    cursor.insertText(text);
+    prompt_->setTextCursor(cursor);
+    prompt_->setFocus();
 }
 
 void WorkbenchView::setFileScope(const QString& workspace, const files::WorkspaceRoot& root, bool available)
