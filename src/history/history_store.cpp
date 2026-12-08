@@ -4,6 +4,7 @@
 #include <QCryptographicHash>
 #include <QDataStream>
 #include <QDir>
+#include <QFileInfo>
 #include <QHash>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -280,6 +281,7 @@ HistoryAdmission createRun(sqlite3* db, const QString& conversation, const QStri
 
 struct HistoryStore::Database {
     sqlite3* handle = nullptr;
+    QByteArray canonicalFile;
     ~Database() { if (handle) sqlite3_close_v2(handle); }
 };
 
@@ -294,6 +296,7 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
     require(database_->handle != nullptr, "Cannot allocate history database connection");
     auto* db = database_->handle;
     check(db, rc);
+    database_->canonicalFile = QFileInfo(QString::fromUtf8(path)).canonicalFilePath().toUtf8();
     execute(db, "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=DELETE;"
                 "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
     Transaction transaction(db);
@@ -329,14 +332,15 @@ HistoryStore::~HistoryStore() = default;
 
 QString HistoryStore::reminderScope() const
 {
+    if (database_->canonicalFile.isEmpty()) return {};
     Statement identity(database_->handle, "SELECT scope FROM reminder_identity WHERE slot=1");
     require(identity.next(), "Missing history reminder identity");
-    return identity.string(0);
+    return QString::fromLatin1(digest(identity.string(0).toUtf8() + '\0' + database_->canonicalFile));
 }
 
 bool HistoryStore::recordReminder(const QString& scope, const HistoryReminder& reminder)
 {
-    require(scope == reminderScope(), "Reminder targets another history");
+    require(!scope.isEmpty() && scope == reminderScope(), "Reminder targets another history");
     require(!reminder.id.isEmpty() && !reminder.conversationId.isEmpty() && reminder.dueAtUtcMs > 0 &&
             !reminder.title.trimmed().isEmpty(), "Invalid reminder delivery");
     auto* db = database_->handle;

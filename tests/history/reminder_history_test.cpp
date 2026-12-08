@@ -1,6 +1,7 @@
 #include "history_store.hpp"
 #include "schema_fixture.hpp"
 
+#include <QFile>
 #include <QTemporaryDir>
 #include <sqlite3.h>
 #include <cstdio>
@@ -25,7 +26,8 @@ void exercise()
 {
     QTemporaryDir temp;
     QTemporaryDir another;
-    check(temp.isValid() && another.isValid(), "cannot create isolated history");
+    QTemporaryDir copy;
+    check(temp.isValid() && another.isValid() && copy.isValid(), "cannot create isolated history");
     QString conversation, otherConversation;
     {
         HistoryStore current(temp.path());
@@ -70,6 +72,11 @@ void exercise()
     }
     HistoryStore independent(another.path());
     check(independent.reminderScope() != scope && independent.reminderInbox().isEmpty(), "unrelated history inherited the reminder scope");
+    check(QFile::copy(temp.filePath("history.sqlite3"), copy.filePath("history.sqlite3")), "cannot copy the closed history");
+    HistoryStore copied(copy.path());
+    check(copied.reminderScope() != scope && copied.reminderInbox(conversation).size() == 2,
+          "copy did not preserve past deliveries with an independent scope");
+    rejected([&] { copied.recordReminder(scope, occurrence); });
 }
 }
 
