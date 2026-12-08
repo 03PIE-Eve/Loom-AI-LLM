@@ -7,46 +7,68 @@ PresetConnection::PresetConnection(std::function<void()> changed) : changed_(std
 
 pr::Result<void> PresetConnection::mount(pr::Context root)
 {
+    const auto presets = mountPort(root, ports::agentPresetsKey, &PresetConnection::presets_);
+    if (!presets.hasValue()) return presets;
+    return mountPort(root, ports::agentPresetPoliciesKey, &PresetConnection::policies_);
+}
+
+template<class Port>
+pr::Result<void> PresetConnection::mountPort(pr::Context root, const char* key, Binding<Port> PresetConnection::* member)
+{
     const auto weak = weak_from_this();
     if (weak.expired()) return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "Missing preset connection owner"));
-    pr::Runtime connector([weak](pr::Context context) {
-        auto found = context.consume<ports::AgentPresetPort>({ports::agentPresetsKey});
+    pr::Runtime connector([weak, key, member](pr::Context context) {
+        auto found = context.consume<Port>({key});
         if (!found.hasValue()) return pr::failedTask(found.error());
-        auto binding = context.effect([weak, ref = found.value()](pr::EffectSetupContext setup) {
+        auto binding = context.effect([weak, ref = found.value(), member](pr::EffectSetupContext setup) {
             const auto self = weak.lock();
             if (!self) return pr::failedTask(pr::makeError(pr::ErrorCode::ContextClosing, "Preset connection closed"));
-            self->lifetime_ = setup.cancellation();
-            self->ref_ = ref;
-            auto cleanup = setup.addCleanup([weak] {
+            auto& bound = (*self).*member;
+            bound.lifetime = setup.cancellation();
+            bound.ref = ref;
+            auto cleanup = setup.addCleanup([weak, member] {
                 if (const auto self = weak.lock()) {
-                    self->ref_.reset();
+                    ((*self).*member).ref.reset();
                     if (self->changed_) self->changed_();
                 }
                 return pr::completedTask();
             });
             if (!cleanup.hasValue()) {
-                self->ref_.reset();
+                bound.ref.reset();
                 return pr::failedTask(cleanup.error());
             }
             if (self->changed_) self->changed_();
             return pr::completedTask();
-        }, "model.agent-presets-connection");
+        }, key);
         return binding.hasValue() ? pr::completedTask() : pr::failedTask(binding.error());
-    }, {pr::ServiceRequirement::of<ports::AgentPresetPort>({ports::agentPresetsKey})});
+    }, {pr::ServiceRequirement::of<Port>({key})});
     auto child = root.inject(connector);
     return child.hasValue() ? pr::Result<void>::success() : pr::Result<void>::failure(child.error());
 }
 
 bool PresetConnection::available() const
 {
-    return ref_.has_value() && !lifetime_.isCancellationRequested();
+    return presets_.ready();
+}
+
+bool PresetConnection::acceptsMaterials(const QString& id) const
+{
+    if (id.isEmpty()) return true; // AgentPort v1 default.
+    if (!policies_.ready()) return id == "materials"; // Published by the 1.1 Agent.
+    bool accepts = false;
+    const auto access = policies_.ref->withService([&](ports::AgentPresetPoliciesPort& provider) {
+        for (const auto& policy : provider.policies()) {
+            if (policy.id == id) { accepts = policy.acceptsMaterials; break; }
+        }
+    });
+    return access.hasValue() && accepts;
 }
 
 QVector<ports::AgentPreset> PresetConnection::choices() const
 {
     QVector<ports::AgentPreset> values;
     if (available())
-        ref_->withService([&](ports::AgentPresetPort& port) { values = port.presets(); });
+        presets_.ref->withService([&](ports::AgentPresetPort& port) { values = port.presets(); });
     return values;
 }
 
@@ -54,7 +76,7 @@ ports::Task PresetConnection::start(const QString& presetId, ports::RunInput run
                                     ports::Update update, std::shared_ptr<ports::AgentReply> reply) const
 {
     if (!available()) return pr::failedTask(pr::makeError(pr::ErrorCode::DependencyMissing, "Agent preset service unavailable"));
-    return ref_->invoke([input = ports::PresetRunInput{std::move(run), presetId}, delta = std::move(delta),
+    return presets_.ref->invoke([input = ports::PresetRunInput{std::move(run), presetId}, delta = std::move(delta),
                          update = std::move(update), reply = std::move(reply)](ports::AgentPresetPort& p) mutable {
         return p.start(std::move(input), std::move(delta), std::move(update), std::move(reply));
     });

@@ -164,6 +164,12 @@ ALTER TABLE tasks ADD COLUMN preset TEXT NOT NULL DEFAULT '';
 PRAGMA user_version=4;
 )sql";
 
+constexpr const char* PlanProgressMigration = R"sql(
+CREATE TABLE checked_plan_steps(run TEXT NOT NULL,step TEXT NOT NULL,
+    PRIMARY KEY(run,step),FOREIGN KEY(run,step) REFERENCES events(run,update_id)) WITHOUT ROWID;
+PRAGMA user_version=5;
+)sql";
+
 qint64 scalar(sqlite3* db, const char* query)
 {
     Statement statement(db, query);
@@ -241,11 +247,12 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
     if (version == 0 && application == 0 && scalar(db, "SELECT count(*) FROM sqlite_schema") == 0) {
         execute(db, Schema);
     } else {
-        require(version >= 1 && version <= 4 && application == 1280266061, "Unsupported history database");
+        require(version >= 1 && version <= 5 && application == 1280266061, "Unsupported history database");
     }
     if (version < 2) execute(db, CatalogMigration);
     if (version < 3) execute(db, UsageMigration);
     if (version < 4) execute(db, PresetMigration);
+    if (version < 5) execute(db, PlanProgressMigration);
     execute(db, "INSERT INTO events(run,kind,text) SELECT id,'interrupted','' FROM runs"
                 " WHERE status IN ('running','cancelling');"
                 "UPDATE runs SET status='interrupted' WHERE status IN ('running','cancelling');");
@@ -388,6 +395,10 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
         events.bind(1, runId);
         events.bind(2, sourceRun);
         events.next();
+        Statement progress(db, "INSERT INTO checked_plan_steps(run,step) SELECT ?,step FROM checked_plan_steps WHERE run=?");
+        progress.bind(1, runId);
+        progress.bind(2, sourceRun);
+        progress.next();
     }
     transaction.commit();
     return branch;
@@ -533,7 +544,7 @@ bool HistoryStore::appendPublicEvent(const QString& runId, const QString& update
 {
     require(!updateId.isEmpty() && !kind.isEmpty(), "Public event requires kind and update identity");
     static const QSet<QString> ownedKinds{"running", "cancelling", "cancelled", "completed",
-                                         "failed", "interrupted", "reference", "branch_origin", "model_usage"};
+                                         "failed", "interrupted", "reference", "branch_origin", "model_usage", "plan_progress"};
     require(!ownedKinds.contains(kind), "Run transitions and report references must be committed by the history owner");
     auto* db = database_->handle;
     Transaction transaction(db);
@@ -554,6 +565,28 @@ bool HistoryStore::appendPublicEvent(const QString& runId, const QString& update
     const bool inserted = sqlite3_changes(db) == 1;
     transaction.commit();
     return inserted;
+}
+
+void HistoryStore::setPlanStepChecked(const QString& conversationId, const QString& runId, const QString& stepId, bool checked)
+{
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    Statement source(db, R"sql(SELECT 1 FROM events e JOIN runs r ON r.id=e.run
+        WHERE r.conversation=? AND r.id=? AND r.status='completed' AND e.update_id=? AND e.kind='plan_step')sql");
+    source.bind(1, conversationId);
+    source.bind(2, runId);
+    source.bind(3, stepId);
+    require(source.next(), "Checklist update requires an existing step in a completed turn of this conversation");
+    Statement update(db, checked ? "INSERT INTO checked_plan_steps(run,step) VALUES(?,?) ON CONFLICT(run,step) DO NOTHING"
+                                 : "DELETE FROM checked_plan_steps WHERE run=? AND step=?");
+    update.bind(1, runId);
+    update.bind(2, stepId);
+    update.next();
+    if (sqlite3_changes(db)) {
+        const QJsonObject annotation{{"stepId", stepId}, {"checked", checked}};
+        storeEvent(db, runId, QStringLiteral("plan_progress"), QString::fromUtf8(QJsonDocument(annotation).toJson(QJsonDocument::Compact)));
+    }
+    transaction.commit();
 }
 
 ConversationStatistics HistoryStore::statistics(const QString& conversationId) const
@@ -600,13 +633,15 @@ QVector<HistoryTurn> HistoryStore::turns(const QString& conversationId) const
 
 QVector<HistoryEvent> HistoryStore::eventsAfter(const QString& conversationId, qint64 cursor) const
 {
-    Statement query(database_->handle, R"sql(SELECT e.seq,r.task,r.id,e.kind,e.text FROM events e
-        JOIN runs r ON r.id=e.run WHERE r.conversation=? AND e.seq>? ORDER BY e.seq)sql");
+    Statement query(database_->handle, R"sql(SELECT e.seq,r.task,r.id,e.kind,e.text,e.update_id,p.step IS NOT NULL
+        FROM events e JOIN runs r ON r.id=e.run LEFT JOIN checked_plan_steps p ON p.run=e.run AND p.step=e.update_id
+        WHERE r.conversation=? AND e.seq>? ORDER BY e.seq)sql");
     query.bind(1, conversationId);
     query.bind(2, cursor);
     QVector<HistoryEvent> result;
     while (query.next()) {
-        result.push_back({query.number(0), query.string(1), query.string(2), query.string(3), query.string(4)});
+        result.push_back({query.number(0), query.string(1), query.string(2), query.string(3), query.string(4),
+                          query.string(5), query.number(6) != 0});
     }
     return result;
 }

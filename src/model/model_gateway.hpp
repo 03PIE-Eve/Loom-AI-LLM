@@ -38,6 +38,7 @@ struct ModelRequest {
     QUrl approvedEndpoint;
     QJsonArray tools;
     QStringList materialIds;
+    bool planJson = false;
 };
 
 enum class ModelStatus { Completed, Cancelled, Failed };

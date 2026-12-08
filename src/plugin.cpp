@@ -28,6 +28,13 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     auto modelChild = root.inject(model);
     if (!modelChild.hasValue()) return pr::Result<void>::failure(modelChild.error());
 
+    pr::Runtime planning([session](pr::Context context) {
+        auto port = context.provide<PlanningPort>({planningKey}, session->model());
+        return port.hasValue() ? pr::completedTask() : pr::failedTask(port.error());
+    }, {}, {pr::ServiceOutput::of<PlanningPort>({planningKey})});
+    auto planChild = root.inject(planning);
+    if (!planChild.hasValue()) return pr::Result<void>::failure(planChild.error());
+
     pr::Runtime connection([session](pr::Context context) {
         auto route = context.consume<AgentPort>({agentKey});
         if (!route.hasValue()) return pr::failedTask(route.error());

@@ -20,6 +20,11 @@ QJsonObject functionCall(const QString& materialId)
 ModelResult replay(const ModelRequest& request, const Cancelled& stopped, const TextDelta& delta)
 {
     const auto& last = request.messages.last();
+    if (request.planJson) {
+        if (!QJsonDocument::fromJson(last.content.toUtf8()).isObject())
+            return failure(QStringLiteral("离线重放需要已有的计划 JSON 示例。生成新计划请使用本机模型。"));
+        return {ModelStatus::Completed, {}, last.content, {}};
+    }
     if (last.role == "user" && !request.materialIds.isEmpty()) {
         for (const auto& tool : request.tools) {
             if (tool.toObject().value("function").toObject().value("name") == "read_material")
@@ -116,6 +121,15 @@ ModelResult runModel(const ModelRequest& input, const Cancelled& stopped, const 
     QJsonObject payload{{"messages", messages}, {"model", request.config.model}, {"stream", true},
                         {"stream_options", QJsonObject{{"include_usage", true}}}};
     if (!request.tools.isEmpty()) payload.insert("tools", request.tools);
+    if (request.planJson) {
+        const QJsonObject step{{"type","object"}, {"additionalProperties",false}, {"required",QJsonArray{"text"}},
+            {"properties",QJsonObject{{"text",QJsonObject{{"type","string"}}}}}};
+        const QJsonObject schema{{"type","object"}, {"additionalProperties",false}, {"required",QJsonArray{"steps"}},
+            {"properties",QJsonObject{{"steps",QJsonObject{{"type","array"}, {"minItems",1}, {"maxItems",12}, {"items",step}}}}}};
+        payload.insert("response_format", QJsonObject{{"type","json_schema"},
+            {"json_schema", QJsonObject{{"name","loom_plan"}, {"strict",true}, {"schema",schema}}}});
+        payload.insert("max_tokens", 1600);
+    }
     return detail::streamVllm(request.config.endpoint, QJsonDocument(payload).toJson(QJsonDocument::Compact), stopped, delta);
 }
 }

@@ -27,12 +27,27 @@ struct Call {
     std::thread worker;
     Delta delta;
     std::shared_ptr<ModelReply> output;
+    std::shared_ptr<PlanReply> plan;
     QJsonArray submitted;
+    QSet<QString> offered;
     QStringList references;
     bool cancelled() const {
         return stop.token().isCancellationRequested() || ownerStop.isCancellationRequested() || stepStop.isCancellationRequested();
     }
 };
+
+bool validReturnedTools(const Call& call)
+{
+    QSet<QString> ids;
+    for (const auto& entry : call.result.toolCalls) {
+        const auto object = entry.toObject();
+        const auto id = object.value("id").toString();
+        const auto name = object.value("function").toObject().value("name").toString();
+        if (id.isEmpty() || ids.contains(id) || !call.offered.contains(name)) return false;
+        ids.insert(id);
+    }
+    return true;
+}
 
 struct PreparedRead {
     QString materialId, callId, ticket;
@@ -41,6 +56,7 @@ struct PreparedRead {
 
 struct Admission {
     ModelRequest baseline;
+    bool planning = false;
     QHash<QString, Material> materials;
     QSet<QString> permitted;
     pr::CancellationToken stop;
@@ -53,6 +69,39 @@ struct Admission {
     QStringList verifiedReferences;
     std::shared_ptr<Call> call;
 };
+
+bool decodePlan(const QString& text, PlanReply& output)
+{
+    if (text.size() > 16384) return false;
+    const auto object = QJsonDocument::fromJson(text.toUtf8()).object();
+    if (object.size() != 1 || !object.value("steps").isArray()) return false;
+    PlanReply result;
+    for (const auto& entry : object.value("steps").toArray()) {
+        const auto item = entry.toObject();
+        if (item.size() != 1 || !item.value("text").isString()) return false;
+        result.steps.append({item.value("text").toString()});
+    }
+    if (!validPlan(result)) return false;
+    output = std::move(result);
+    return true;
+}
+
+QString planningRequest(const Admission& a, ModelRequest& request)
+{
+    request = a.baseline;
+    if (a.completedStep || !a.materials.isEmpty() || !request.materials.isEmpty() || !request.materialIds.isEmpty() ||
+        !request.tools.isEmpty() || request.messages.isEmpty() || request.messages.last().role != "user")
+        return QStringLiteral("A plan requires a new messages-only Run.");
+    for (const auto& message : request.messages)
+        if ((message.role != "assistant" && message.role != "user") || !message.toolCalls.isEmpty() || !message.toolCallId.isEmpty())
+            return QStringLiteral("A plan accepts conversational messages only.");
+    request.planJson = true;
+    request.messages.prepend({"system", QStringLiteral(
+        "Propose a concrete ordered plan for the last user's request in their language. Return only a JSON object "
+        "with exactly one key: steps. Its value is a list of 1 to 12 items, each exactly {\"text\":\"a single action\"}. "
+        "Each text must be distinct, on one line, at most 240 characters. Describe proposed work; do not claim it was done.")});
+    return {};
+}
 
 QString snapshotBody(const Material& mat, QString& text)
 {
@@ -148,6 +197,10 @@ struct ModelDispatch::State {
                 call->done.reject(pr::makeError(pr::ErrorCode::OperationCancelled, "Model request cancelled"));
             } else if (result.status == ModelStatus::Failed) {
                 call->done.reject(pr::makeError(pr::ErrorCode::CallbackFailed, result.error.toStdString()));
+            } else if (!validReturnedTools(*call)) {
+                call->done.reject(pr::makeError(pr::ErrorCode::AbiProtocol, "Model returned an ambiguous or unavailable tool call"));
+            } else if (call->plan && !decodePlan(result.text, *call->plan)) {
+                call->done.reject(pr::makeError(pr::ErrorCode::AbiProtocol, "Model returned an invalid plan"));
             } else {
                 ++a->usage.completedCalls;
                 if (result.usage) {
@@ -156,7 +209,7 @@ struct ModelDispatch::State {
                     a->usage.outputTokens += result.usage->outputTokens;
                     a->usage.totalTokens += result.usage->totalTokens;
                 }
-                *call->output = {result.text, result.toolCalls};
+                if (call->output) *call->output = {result.text, result.toolCalls};
                 a->completedStep = true;
                 a->verifiedPrefix = call->submitted;
                 a->issuedTools = result.toolCalls;
@@ -219,11 +272,12 @@ ModelDispatch::~ModelDispatch()
 }
 
 void ModelDispatch::admit(const QString& id, ModelRequest baseline, QVector<ports::Material> materials,
-                          QSet<QString> permitted, pr::CancellationToken stop)
+                          QSet<QString> permitted, pr::CancellationToken stop, QString presetId)
 {
     if (state_->closing || id.isEmpty() || state_->runs.contains(id)) return;
     auto a = std::make_shared<Admission>();
     a->baseline = std::move(baseline);
+    a->planning = presetId == QStringLiteral("plan");
     a->permitted = std::move(permitted);
     a->stop = std::move(stop);
     for (const auto& material : materials) {
@@ -328,28 +382,45 @@ void ModelDispatch::discard(const QString& run, const QString& action, const QSt
 
 ports::Task ModelDispatch::generate(ports::ModelStep step, ports::Delta delta, std::shared_ptr<ports::ModelReply> output)
 {
+    return send(std::move(step), std::move(delta), std::move(output), {});
+}
+
+ports::Task ModelDispatch::plan(const QString& id, pr::CancellationToken cancel, std::shared_ptr<ports::PlanReply> plan)
+{
+    ports::ModelStep step;
+    step.runId = id;
+    step.cancel = std::move(cancel);
+    return send(std::move(step), {}, {}, std::move(plan));
+}
+
+ports::Task ModelDispatch::send(ports::ModelStep step, ports::Delta delta, std::shared_ptr<ports::ModelReply> output,
+                                std::shared_ptr<ports::PlanReply> plan)
+{
     if (thread() != QThread::currentThread())
         return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "Model call requires the owning thread"));
     auto a = state_->runs.value(step.runId);
-    if (!a || a->released || state_->closing || !output)
+    if (!a || a->released || state_->closing || (!output && !plan) || a->planning != static_cast<bool>(plan))
         return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Model Run is not admitted"));
     if (a->stop.isCancellationRequested() || step.cancel.isCancellationRequested())
         return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Model request cancelled"));
     if (a->call) return pr::failedTask(pr::makeError(pr::ErrorCode::ConfigConflict, "Model Run is busy"));
     ModelRequest request;
-    const auto error = makeRequest(*a, step, request);
+    const auto error = plan ? planningRequest(*a, request) : makeRequest(*a, step, request);
     if (!error.isEmpty()) return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, error.toStdString()));
     auto call = std::make_shared<Call>();
     call->ownerStop = a->stop;
     call->stepStop = step.cancel;
     call->output = std::move(output);
+    call->plan = std::move(plan);
     call->delta = std::move(delta);
     call->submitted = std::move(step.continuation);
+    for (const auto& tool : step.tools) call->offered.insert(tool.name);
     call->references = std::move(step.referencedMaterials);
     try {
         call->worker = std::thread([call, request = std::move(request), runner = state_->runner] {
             try {
                 call->result = runner(request, [call] { return call->cancelled(); }, [call](const QString& chunk) {
+                    if (!call->delta) return;
                     std::lock_guard<std::mutex> guard(call->mutex);
                     call->chunks += chunk;
                 });

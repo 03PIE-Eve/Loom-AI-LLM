@@ -59,7 +59,7 @@ private:
     QPointer<View> page_;
     QVector<HistoryConversation> conversations_;
     QVector<HistoryTurn> turns_;
-    QVector<HistoryEvent> events_;
+    QVector<loom::ai::ui::Message> transcript_;
     QHash<QString, std::shared_ptr<Run>> runs_;
     QSet<QString> admitting_;
     QSet<QString> cancelledAdmissions_;

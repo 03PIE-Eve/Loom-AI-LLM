@@ -21,6 +21,8 @@ class QVBoxLayout;
 namespace loom::ai::ui {
 
 class ComposerMenu;
+class TranscriptNavigation;
+struct TranscriptEntry;
 
 struct SessionSummary {
     QString id;
@@ -36,6 +38,12 @@ struct Reference {
     QString materialId;
 };
 
+struct PlanStep {
+    QString id, text;
+    bool checked = false;
+    bool operator==(const PlanStep& other) const { return id == other.id && text == other.text && checked == other.checked; }
+};
+
 struct Message {
     enum class Kind { User, Assistant, Tool, System };
 
@@ -45,6 +53,7 @@ struct Message {
     QVector<Reference> references;
     QString runId;
     QString retryTaskId;
+    QVector<PlanStep> planSteps;
 };
 
 struct Approval {
@@ -63,6 +72,7 @@ struct ModelSettings {
 struct PresetChoice {
     QString id;
     QString label;
+    bool acceptsMaterials = false;
 };
 
 /** @brief Owner-thread view. Session and run identities originate with the controller. */
@@ -85,7 +95,7 @@ public:
     void showStatus(const QString& text);
 
     /** @brief Clear only the draft whose send was accepted, even if it created the first session. */
-    void acceptSend(const QString& originSession, const QString& submissionId);
+    void acceptSend(const QString& originSession, const QString& submissionId, const QString& admittedSession = {});
     void rejectSend(const QString& originSession, const QString& submissionId);
     HistoryExcerpt submittedExcerpt(const QString& originSession, const QString& submissionId) const;
 
@@ -100,6 +110,7 @@ Q_SIGNALS:
     void modelSettingsRequested(const QString& provider, const QString& model,
                                 const QString& endpoint, const QString& apiKey, bool clearApiKey);
     void approvalRequested(const QString& id, bool allow);
+    void planStepCheckRequested(const QString& conversationId, const QString& runId, const QString& stepId, bool checked);
     void renameSessionRequested(const QString& id, const QString& title);
     void pinSessionRequested(const QString& id, bool pinned);
     void archiveSessionRequested(const QString& id, bool archived);
@@ -128,7 +139,8 @@ private:
     void updateControls();
     void submit();
     void renderMessages();
-    void addMessage(const Message& message);
+    TranscriptEntry addMessage(const Message& message, int index);
+    void followEndAfterLayout();
     void showReference(const Reference& reference);
     void showReport(const Message& message);
 
@@ -139,6 +151,8 @@ private:
     QPushButton* openHistory_ = nullptr;
     QLabel* title_ = nullptr;
     QScrollArea* scroll_ = nullptr;
+    TranscriptNavigation* navigation_ = nullptr;
+    quint64 scrollRevision_ = 0;
     QVBoxLayout* messagesLayout_ = nullptr;
     QLabel* emptyMessage_ = nullptr;
     QLabel* draftReply_ = nullptr;

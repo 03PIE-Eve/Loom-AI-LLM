@@ -127,10 +127,80 @@ static void concurrent()
     CHECK(stopped.tryResult()->hasValue() && three.tryResult()->error().code == pr::ErrorCode::OperationCancelled);
 }
 
+static void sourceBoundaries()
+{
+    Material mat{"M", "empty.txt", {}, QCryptographicHash::hash({}, QCryptographicHash::Sha256).toHex()};
+    QJsonObject fn{{"name", "read_material"}, {"arguments", "{\"materialId\":\"M\"}"}};
+    QJsonObject call{{"id", "id"}, {"type", "function"}, {"function", fn}};
+    bool duplicate = true;
+    ModelDispatch dispatch([&](const ModelRequest&, const Cancelled&, const TextDelta&) {
+        return ModelResult{ModelStatus::Completed, {}, {}, duplicate ? QJsonArray{call, call} : QJsonArray{call}};
+    }, nullptr);
+    ModelRequest request;
+    request.materialIds = QStringList{"M"};
+    pr::CancellationSource cancel;
+    dispatch.admit("run", request, {mat}, {}, cancel.token());
+    ModelStep step{"run", {}, {{"read_material", "g", {{"name","read_material"}}}}};
+    auto generate = [&](ModelStep s) {
+        auto pending = dispatch.generate(s, {}, std::make_shared<ModelReply>());
+        wait([&] { return pending.isReady(); });
+        return pending.tryResult()->hasValue();
+    };
+    CHECK(!generate(step) && !dispatch.prepare("run", "read", mat).hasValue());
+    duplicate = false;
+    CHECK(!generate({"run"}) && !dispatch.prepare("run", "read", mat).hasValue());
+    CHECK(generate(step));
+    auto token = dispatch.prepare("run", "read", mat);
+    CHECK(token.hasValue() && dispatch.approveMaterial("run", "read", true));
+    cancel.requestCancel();
+    CHECK(dispatch.materialApprovalLabel("run", "read").isEmpty());
+    CHECK(!dispatch.checkout("run", "read", token.value()).hasValue());
+    dispatch.release("run");
+    dispatch.admit("run", request, {mat}, {}, {});
+    CHECK(generate(step));
+    auto replacement = dispatch.prepare("run", "read", mat);
+    CHECK(replacement.hasValue() && dispatch.approveMaterial("run", "read", true));
+    CHECK(!dispatch.checkout("run", "read", token.value()).hasValue());
+    CHECK(dispatch.checkout("run", "read", replacement.value()).hasValue());
+}
+
+static void plans()
+{
+    ModelDispatch dispatch;
+    ModelRequest request;
+    request.messages = {{"user", R"({"steps":[{"text":"Collect test records"},{"text":"Review the results"}]})"}};
+    auto reply = std::make_shared<PlanReply>();
+    auto plan = [&](const QString& run) {
+        auto result = dispatch.plan(run, {}, reply);
+        wait([&] { return result.isReady(); });
+        return result.tryResult()->hasValue();
+    };
+    dispatch.admit("ordinary", request, {}, {}, {});
+    CHECK(!plan("ordinary"));
+    dispatch.admit("plan", request, {}, {}, {}, "plan");
+    CHECK(!dispatch.generate({"plan"}, {}, std::make_shared<ModelReply>()).tryResult()->hasValue());
+    CHECK(plan("plan") && reply->steps.size() == 2 && reply->steps.last().text == "Review the results");
+    CHECK(!plan("plan"));
+    request.messages.last().content = R"({"steps":[{"text":"One"},{"text":"One"}]})";
+    dispatch.admit("duplicate", request, {}, {}, {}, "plan");
+    CHECK(!plan("duplicate"));
+    request.messages.last().content = R"({"steps":[{"text":"One","done":true}]})";
+    dispatch.admit("forged-completion", request, {}, {}, {}, "plan");
+    CHECK(!plan("forged-completion"));
+    request.messages.last().content = R"({"steps":[{"text":"Read it"}]})";
+    request.materials.append({"file", "private", true});
+    dispatch.admit("attachment", request, {}, {}, {}, "plan");
+    CHECK(!plan("attachment"));
+    request.materials.clear();
+    request.messages.prepend({"tool", "prior tool text", "call"});
+    dispatch.admit("tool-history", request, {}, {}, {}, "plan");
+    CHECK(!plan("tool-history"));
+}
+
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
-    try { materials(false); materials(true); concurrent(); }
+    try { materials(false); materials(true); concurrent(); sourceBoundaries(); plans(); }
     catch (const std::exception& ex) { qCritical() << ex.what(); return 1; }
     return 0;
 }

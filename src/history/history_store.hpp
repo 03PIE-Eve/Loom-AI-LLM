@@ -49,6 +49,8 @@ struct HistoryTurn {
 struct HistoryEvent {
     qint64 seq;
     QString taskId, runId, kind, text;
+    QString updateId;
+    bool planStepChecked = false;
 };
 
 enum class HistoryOutcome { Completed, Cancelled, Failed };
@@ -82,6 +84,7 @@ public:
                 const QStringList& references = {}, const ModelUsage& usage = {});
     ConversationStatistics statistics(const QString& conversationId) const;
     bool appendPublicEvent(const QString& runId, const QString& updateId, const QString& kind, const QString& text);
+    void setPlanStepChecked(const QString& conversationId, const QString& runId, const QString& stepId, bool checked);
     QVector<HistoryTurn> turns(const QString& conversationId) const;
     QVector<HistoryEvent> eventsAfter(const QString& conversationId, qint64 cursor) const;
 

@@ -1,5 +1,5 @@
 #include "session_controller.hpp"
-#include <QCryptographicHash>
+#include "transcript.hpp"
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
@@ -34,17 +34,6 @@ HistoryMaterial snapshot(const QString& path, bool allowed, const QString& endpo
 QString prefsFile(const QString& directory) { return QDir(directory).filePath("models.ini"); }
 bool usesEndpoint(const ui::ModelSettings& settings) { return settings.provider == "vllm"; }
 
-QString activityTitle(const QString& kind)
-{
-    static const QHash<QString, QString> titles{
-        {"approval_requested", QObject::tr("等待读取审批")}, {"tool_completed", QObject::tr("资料读取完成")},
-        {"tool_denied", QObject::tr("已拒绝读取")}, {"tool_cancelled", QObject::tr("读取已取消")},
-        {"tool_failed", QObject::tr("资料读取失败")}, {"tool_unavailable", QObject::tr("读取服务不可用")},
-        {"decision_allowed", QObject::tr("用户允许本次读取")}, {"decision_denied", QObject::tr("用户拒绝本次读取")},
-        {"agent_preset", QObject::tr("本轮 Agent 预设")}
-    };
-    return titles.value(kind, kind);
-}
 }
 
 struct SessionController::Run {
@@ -52,6 +41,7 @@ struct SessionController::Run {
     HistorySubmission input;
     Settings settings;
     QString presetId;
+    bool acceptsMaterials = true;
     QVector<ModelMessage> previous;
     pr::CancellationSource stop;
     QString draft;
@@ -104,6 +94,16 @@ std::unique_ptr<QWidget> SessionController::createPage()
     });
     connect(page_, &View::branchRequested, this, [this](const QString& id) { catalog({CatalogAction::Branch, id}); });
     connect(page_, &View::retryRequested, this, &SessionController::retry);
+    connect(page_, &View::planStepCheckRequested, this,
+            [this](const QString& conversation, const QString& id, const QString& step, bool checked) {
+        if (stopping_ || !open_ || conversation.isEmpty() || selected_ != conversation) return;
+        lane_.post([this, conversation, id, step, checked](HistoryLane::Storage& db) {
+            db->setPlanStepChecked(conversation, id, step, checked);
+            return [this, conversation] { if (selected_ == conversation) load(conversation); };
+        }, [this, conversation](const QString& reason) {
+            if (selected_ == conversation) { showError(reason); load(conversation); }
+        });
+    });
     connect(page_, &View::presetRequested, this, [this](const QString& conversation, const QString& preset) {
         if (stopping_ || conversation != selected_) return;
         if (conversation.isEmpty()) { draftPreset_ = preset; render(); return; }
@@ -178,19 +178,19 @@ void SessionController::load(const QString& id)
     historyReady_ = false;
     if (selected_ != id) {
         selected_ = id;
-        turns_.clear(); events_.clear(); lastError_.clear(); selectedPreset_.clear(); statistics_ = {};
+        turns_.clear(); transcript_.clear(); lastError_.clear(); selectedPreset_.clear(); statistics_ = {};
     }
     render();
     const auto generation = ++refresh_;
     lane_.post([this, id, generation, filter = filter_](HistoryLane::Storage& db) {
         auto conversations = db->searchConversations(filter.title, filter.archived);
         auto turns = id.isEmpty() ? QVector<HistoryTurn>{} : db->turns(id);
-        auto events = id.isEmpty() ? QVector<HistoryEvent>{} : db->eventsAfter(id, 0);
+        auto transcript = projectTranscript(turns, id.isEmpty() ? QVector<HistoryEvent>{} : db->eventsAfter(id, 0));
         auto stats = id.isEmpty() ? ConversationStatistics{} : db->statistics(id);
-        return [this, generation, conversations, turns, events, stats] {
+        return [this, generation, conversations, turns, transcript, stats] {
             if (stopping_ || generation != refresh_) return;
             historyReady_ = true;
-            conversations_ = conversations; turns_ = turns; events_ = events;
+            conversations_ = conversations; turns_ = turns; transcript_ = transcript;
             statistics_ = stats;
             for (const auto& entry : conversations_)
                 if (entry.id == selected_) selectedPreset_ = entry.preferredPreset;
@@ -227,38 +227,10 @@ void SessionController::render()
     page_->setHistoryLoading(open_ && !historyReady_);
     page_->setAgentAvailable(agent_.has_value() && !agentLifetime_.isCancellationRequested());
     QVector<ui::PresetChoice> choices;
-    for (const auto& preset : presets_->choices()) choices.append({preset.id, preset.label});
+    for (const auto& preset : presets_->choices()) choices.append({preset.id, preset.label, presets_->acceptsMaterials(preset.id)});
     page_->setPresets(choices, selected_.isEmpty() ? draftPreset_ : selectedPreset_);
     auto run = runs_.value(selected_);
-    QVector<ui::Message> messages;
-    for (const auto& turn : turns_) {
-        ui::Message prompt{ui::Message::Kind::User, turn.prompt, {}, {}};
-        for (const auto& item : turn.materials) prompt.references.append({item.name, QString::fromUtf8(item.content), item.materialId});
-        messages.append(prompt);
-        for (const auto& event : events_) {
-            if (event.runId != turn.runId) continue;
-            if (event.kind == "agent_preset") {
-                const auto label = event.text == "analysis" ? tr("仅分析消息") :
-                                   event.text == "materials" ? tr("按需读取资料") : event.text;
-                messages.append({ui::Message::Kind::Tool, activityTitle(event.kind), label, {}});
-            } else if (event.kind.startsWith("tool_") || event.kind.startsWith("approval_") || event.kind.startsWith("decision_")) {
-                messages.append({ui::Message::Kind::Tool, activityTitle(event.kind), event.text, {}});
-            }
-        }
-        if (turn.status == "completed") {
-            ui::Message answer{ui::Message::Kind::Assistant, turn.text, {}, {}};
-            answer.runId = turn.runId;
-            for (const auto& event : events_) {
-                if (event.runId != turn.runId || event.kind != "reference") continue;
-                for (const auto& m : turn.materials)
-                    if (m.materialId == event.text) answer.references.append({m.name, QString::fromUtf8(m.content), m.materialId});
-            }
-            messages.append(answer);
-        } else if (turn.status != "running" && turn.status != "cancelling") {
-            messages.append({ui::Message::Kind::System, turn.status, turn.text, {}, {}, turn.taskId});
-        }
-    }
-    page_->setTranscript(messages, run ? run->draft : QString{});
+    page_->setTranscript(transcript_, run ? run->draft : QString{});
     page_->setRunState(bool(run) || admitting_.contains(selected_), run && run->stop.token().isCancellationRequested());
     page_->setApproval(run ? run->approval : ui::Approval{});
     QString status = lastError_;
@@ -293,14 +265,16 @@ void SessionController::submit(const QString& text, const QString& path, bool up
     const bool withExcerpt = !excerpt.runId.isEmpty();
     const bool withMaterial = withExcerpt || !path.isEmpty();
     if (withExcerpt && !path.isEmpty()) return reject(tr("每次可选择一个文件或一段历史回答"));
-    if (agentMode && presetId == "analysis" && withMaterial) return reject(tr("仅分析消息预设只接收本轮文字"));
+    const bool acceptsMaterials = !agentMode || presets_->acceptsMaterials(presetId);
+    if (!acceptsMaterials && withMaterial) return reject(tr("此预设只接收文字，所选资料仍留在草稿中"));
     if (usesEndpoint(settings_) && withMaterial && !upload) return reject(tr("请确认本轮材料的发送范围"));
     auto run = std::make_shared<Run>();
     run->input = {before, submissionId, text, settings_.provider, settings_.model,
         usesEndpoint(settings_) ? settings_.endpoint : QStringLiteral("local:replay"), {}, agentMode ? "agent" : "direct"};
     run->settings = settings_;
-    run->presetId = presetId;
-    run->input.presetId = presetId;
+    run->acceptsMaterials = acceptsMaterials;
+    run->presetId = agentMode ? presetId : QString{};
+    run->input.presetId = run->presetId;
     if (withExcerpt) {
         const auto source = std::find_if(turns_.cbegin(), turns_.cend(), [&](const HistoryTurn& turn) {
             return turn.runId == excerpt.runId && turn.status == "completed";
@@ -346,6 +320,7 @@ void SessionController::retry(const QString& taskId)
     run->input = {origin, QUuid::createUuid().toString(QUuid::WithoutBraces), original.prompt, original.provider,
         original.model, original.endpoint, original.materials, original.mode};
     run->presetId = original.presetId;
+    run->acceptsMaterials = original.mode != "agent" || presets_->acceptsMaterials(original.presetId);
     run->input.presetId = original.presetId;
     if (usesEndpoint(run->settings)) {
         QStringList files;
@@ -371,7 +346,7 @@ void SessionController::admit(std::shared_ptr<Run> run, const QString& path, boo
         return [this, run, before, history] {
             admitting_.remove(before);
             if (stopping_ || cancelledAdmissions_.remove(before)) run->stop.requestCancel();
-            if (page_) page_->acceptSend(before, run->input.requestKey);
+            if (page_) page_->acceptSend(before, run->input.requestKey, run->admission.conversationId);
             if (run->admission.replayed) {
                 if (selected_ == before) load(run->admission.conversationId);
                 return;
@@ -406,7 +381,7 @@ void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> 
             const bool allowed = !usesEndpoint(run->settings) || (m.allowModelSend && m.approvedEndpoint == run->input.endpoint);
             if (allowed) permitted.insert(m.materialId);
             if (enhanced) {
-                if (run->presetId != "analysis") baseline.materialIds.append(m.materialId);
+                if (run->acceptsMaterials) baseline.materialIds.append(m.materialId);
             }
             else {
                 baseline.materials.append({m.name, QString::fromUtf8(m.content), allowed});
@@ -421,7 +396,8 @@ void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> 
         run->draft += text;
         if (page_ && selected_ == run->admission.conversationId) page_->setStreamingDraft(run->draft);
     };
-    model_->admit(id, baseline, materials, permitted, run->stop.token());
+    model_->admit(id, baseline, run->acceptsMaterials ? materials : QVector<ports::Material>{},
+                  run->acceptsMaterials ? permitted : QSet<QString>{}, run->stop.token(), run->presetId);
     if (run->stop.token().isCancellationRequested()) {
         run->pending = pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Cancelled"));
     } else if (!enhanced) {
@@ -448,6 +424,10 @@ void SessionController::update(const std::shared_ptr<Run>& run, const ports::Pub
 {
     if (event.kind.startsWith("decision_") || event.id.startsWith("llm.decision/")) return;
     auto canonical = event;
+    if (event.kind == "agent_preset") {
+        for (const auto& preset : presets_->choices())
+            if (preset.id == event.text) { canonical.text = preset.label; break; }
+    }
     if (event.kind == "approval_requested") {
         canonical.text = run->approvalScopes.value(event.id);
         if (canonical.text.isEmpty()) canonical.text = model_->materialApprovalLabel(run->admission.runId, event.id);

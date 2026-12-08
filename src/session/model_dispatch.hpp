@@ -2,12 +2,13 @@
 
 #include "model_gateway.hpp"
 #include <loom_ai/material_source.hpp>
+#include <loom_ai/planning.hpp>
 #include <QObject>
 #include <QSet>
 
 namespace loom_ai {
 
-class ModelDispatch final : public QObject, public ports::ModelPort, public ports::MaterialSourcePort {
+class ModelDispatch final : public QObject, public ports::ModelPort, public ports::MaterialSourcePort, public ports::PlanningPort {
 public:
     using Runner = std::function<ModelResult(const ModelRequest&, const Cancelled&, const TextDelta&)>;
     explicit ModelDispatch(QObject* parent = nullptr);
@@ -15,7 +16,7 @@ public:
     ~ModelDispatch() override;
 
     void admit(const QString& runId, ModelRequest baseline, QVector<ports::Material> materials,
-               QSet<QString> remotelyPermitted, plugin_runtime::CancellationToken stop);
+               QSet<QString> remotelyPermitted, plugin_runtime::CancellationToken stop, QString presetId = {});
     void release(const QString& runId);
     ModelUsage usage(const QString& runId) const;
     bool approveMaterial(const QString& runId, const QString& actionId, bool allow);
@@ -27,9 +28,11 @@ public:
     void discard(const QString& runId, const QString& actionId, const QString& ticket) override;
     ports::Task generate(ports::ModelStep step, ports::Delta delta,
                          std::shared_ptr<ports::ModelReply> output) override;
+    ports::Task plan(const QString& runId, plugin_runtime::CancellationToken cancel, std::shared_ptr<ports::PlanReply>) override;
     ports::Task shutdown();
 
 private:
+    ports::Task send(ports::ModelStep, ports::Delta, std::shared_ptr<ports::ModelReply>, std::shared_ptr<ports::PlanReply>);
     struct State;
     std::shared_ptr<State> state_;
 };

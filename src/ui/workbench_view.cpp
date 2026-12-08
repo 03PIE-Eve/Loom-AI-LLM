@@ -1,5 +1,7 @@
 #include "workbench_view.hpp"
 #include "composer_menu.hpp"
+#include "transcript_navigation.hpp"
+#include "plan_checklist.hpp"
 
 #include <QAbstractTextDocumentLayout>
 #include <QCheckBox>
@@ -79,7 +81,7 @@ bool sameTranscript(const QVector<Message>& previous, const QVector<Message>& ne
         const auto& a = previous.at(i);
         const auto& b = next.at(i);
         if (a.kind != b.kind || a.text != b.text || a.detail != b.detail || a.runId != b.runId || a.retryTaskId != b.retryTaskId
-            || a.references.size() != b.references.size()) return false;
+            || a.references.size() != b.references.size() || a.planSteps != b.planSteps) return false;
         for (int j = 0; j < a.references.size(); ++j) {
             if (a.references.at(j).label != b.references.at(j).label
                 || a.references.at(j).text != b.references.at(j).text
@@ -180,9 +182,32 @@ void WorkbenchView::buildPage()
     title_->setObjectName(QStringLiteral("loomAiTitle"));
     header->addWidget(toggle);
     header->addWidget(title_, 1);
+    auto* find = new QPushButton(tr("目录与查找"), main);
+    find->setObjectName("loomAiFindToggle");
+    find->setCheckable(true);
+    find->setToolTip(tr("查找会话消息（Ctrl+F）"));
+    header->addWidget(find);
     pane->addLayout(header);
 
     scroll_ = new QScrollArea(main);
+    scroll_->setObjectName("loomAiTranscriptScroll");
+    navigation_ = new TranscriptNavigation(scroll_, [this] { ++scrollRevision_; }, main);
+    pane->addWidget(navigation_);
+    navigation_->hide();
+    connect(find, &QPushButton::toggled, this, [this](bool open) {
+        navigation_->setVisible(open);
+        if (open) navigation_->focusQuery();
+        else { navigation_->clearHighlight(); prompt_->setFocus(); }
+    });
+    auto* findShortcut = new QShortcut(QKeySequence::Find, this);
+    findShortcut->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(findShortcut, &QShortcut::activated, this, [this, find] {
+        find->setChecked(true);
+        navigation_->focusQuery();
+    });
+    auto* escape = new QShortcut(QKeySequence(Qt::Key_Escape), navigation_);
+    escape->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(escape, &QShortcut::activated, find, [find] { find->setChecked(false); });
     scroll_->setFrameShape(QFrame::NoFrame);
     scroll_->setWidgetResizable(true);
     scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -437,23 +462,23 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
     }
     sessions_->setCurrentItem(selected);
     if (changed) {
+        ++scrollRevision_;
+        navigation_->resetConversation();
         pressedApproval_.clear();
         composerMenu_->hide();
         const QSignalBlocker inputBlocker(prompt_);
         prompt_->setPlainText(drafts_.value(activeId_).text);
         showStatus({});
-        QTimer::singleShot(0, this, [this] {
-            auto* bar = scroll_->verticalScrollBar();
-            bar->setValue(bar->maximum());
-        });
+        followEndAfterLayout();
     }
     updateControls();
 }
 
 void WorkbenchView::setTranscript(const QVector<Message>& messages, const QString& draft)
 {
+    const bool switched = transcriptSession_ != activeId_;
     transcriptSession_ = activeId_;
-    if (!sameTranscript(messages_, messages)) {
+    if (switched || !sameTranscript(messages_, messages)) {
         messages_ = messages;
         renderMessages();
         composerMenu_->refreshIfOpen();
@@ -468,7 +493,17 @@ void WorkbenchView::setStreamingDraft(const QString& draft)
     emptyMessage_->setVisible(messages_.isEmpty() && draft.isEmpty());
     draftReply_->setText(draft);
     draftReply_->setVisible(!draft.isEmpty());
-    if (follow) QTimer::singleShot(0, this, [bar] { bar->setValue(bar->maximum()); });
+    if (follow && !navigation_->holdingPosition()) followEndAfterLayout();
+}
+
+void WorkbenchView::followEndAfterLayout()
+{
+    auto* bar = scroll_->verticalScrollBar();
+    const int initial = bar->value();
+    QTimer::singleShot(0, this, [this, bar, initial, revision = scrollRevision_] {
+        if (revision == scrollRevision_ && bar->value() == qMin(initial, bar->maximum()) && !navigation_->holdingPosition())
+            bar->setValue(bar->maximum());
+    });
 }
 
 void WorkbenchView::setRunState(bool running, bool stopping)
@@ -527,20 +562,22 @@ void WorkbenchView::setPresets(const QVector<PresetChoice>& choices, const QStri
     // A session can be reopened with a different Agent version. Preserve an unavailable choice visibly.
     const bool missing = !selectedId.isEmpty() && !(choices.isEmpty() && selectedId == "materials") &&
         std::none_of(choices.cbegin(), choices.cend(), [&](const auto& p) { return p.id == selectedId; });
-    const auto add = [this](const QString& label, const QString& id, bool available) {
+    const auto add = [this](const QString& label, const QString& id, bool available, bool acceptsMaterials) {
         preset_->addItem(label, id);
         preset_->setItemData(preset_->count() - 1, available, Qt::UserRole + 1);
+        preset_->setItemData(preset_->count() - 1, acceptsMaterials, Qt::UserRole + 2);
     };
     const QSignalBlocker block(preset_);
     bool same = !missing && choices.size() == preset_->count();
     for (int i = 0; same && i < choices.size(); ++i)
-        same = choices[i].id == preset_->itemData(i).toString() && choices[i].label == preset_->itemText(i);
+        same = choices[i].id == preset_->itemData(i).toString() && choices[i].label == preset_->itemText(i)
+            && choices[i].acceptsMaterials == preset_->itemData(i, Qt::UserRole + 2).toBool();
     if (!same) {
         preset_->clear();
-        for (const auto& choice : choices) add(choice.label, choice.id, true);
+        for (const auto& choice : choices) add(choice.label, choice.id, true, choice.acceptsMaterials);
         if (missing) {
-            if (choices.isEmpty()) add(tr("使用默认 Agent"), {}, true);
-            add(tr("预设不可用 · %1").arg(selectedId), selectedId, false);
+            if (choices.isEmpty()) add(tr("使用默认 Agent"), {}, true, true);
+            add(tr("预设不可用 · %1").arg(selectedId), selectedId, false, false);
         }
     }
     const int selected = preset_->findData(selectedId);
@@ -567,7 +604,7 @@ void WorkbenchView::updateControls()
     const auto draft = drafts_.value(activeId_);
     const bool attached = draft.hasMaterial();
     const bool enhanced = agentAvailable_ && mode_->currentData().toBool();
-    const bool onlyMessages = enhanced && preset_->currentData() == QStringLiteral("analysis");
+    const bool onlyMessages = enhanced && preset_->count() && !preset_->currentData(Qt::UserRole + 2).toBool();
     const bool remoteUpload = attached && !onlyMessages && modelSettings_.provider == QStringLiteral("vllm");
     const bool excerpt = !draft.excerpt.runId.isEmpty();
     const auto name = excerpt ? tr("公开回答 %1 · “%2”").arg(draft.excerpt.runId.left(8), draft.excerptPreview)
@@ -664,7 +701,7 @@ void WorkbenchView::submit()
     const auto draft = drafts_.value(activeId_);
     const auto token = QUuid::createUuid().toString(QUuid::WithoutBraces);
     const bool enhanced = agentAvailable_ && mode_->currentData().toBool();
-    const bool onlyMessages = enhanced && preset_->currentData() == QStringLiteral("analysis");
+    const bool onlyMessages = enhanced && preset_->count() && !preset_->currentData(Qt::UserRole + 2).toBool();
     submissions_.insert(activeId_, {token, draft.revision, onlyMessages && draft.hasMaterial(),
                                     onlyMessages ? HistoryExcerpt{} : draft.excerpt});
     const bool remoteUpload = !onlyMessages && modelSettings_.provider == QStringLiteral("vllm")
@@ -673,7 +710,7 @@ void WorkbenchView::submit()
                        enhanced ? preset_->currentData().toString() : QString{});
 }
 
-void WorkbenchView::acceptSend(const QString& originSession, const QString& submissionId)
+void WorkbenchView::acceptSend(const QString& originSession, const QString& submissionId, const QString& admittedSession)
 {
     const auto it = submissions_.find(originSession);
     if (it == submissions_.end() || it->id != submissionId) return;
@@ -686,6 +723,11 @@ void WorkbenchView::acceptSend(const QString& originSession, const QString& subm
             draft.text.clear();
             draft.upload = false;
             ++draft.revision;
+            if (originSession.isEmpty() && !admittedSession.isEmpty() && !drafts_.contains(admittedSession)) {
+                const auto remaining = draft;
+                drafts_.remove(originSession);
+                drafts_.insert(admittedSession, remaining);
+            }
         } else {
             drafts_.remove(originSession);
         }
@@ -704,7 +746,12 @@ void WorkbenchView::renderMessages()
         delete item->widget();
         delete item;
     }
-    for (const auto& message : messages_) addMessage(message);
+    QVector<TranscriptEntry> entries;
+    for (const auto& message : messages_) {
+        auto entry = addMessage(message, entries.size());
+        if (entry.body) entries.append(std::move(entry));
+    }
+    navigation_->replaceEntries(std::move(entries));
 }
 
 void WorkbenchView::rejectSend(const QString& originSession, const QString& submissionId)
@@ -713,8 +760,9 @@ void WorkbenchView::rejectSend(const QString& originSession, const QString& subm
     if (it != submissions_.end() && it->id == submissionId) submissions_.erase(it);
 }
 
-void WorkbenchView::addMessage(const Message& message)
+TranscriptEntry WorkbenchView::addMessage(const Message& message, int index)
 {
+    TranscriptEntry entry;
     auto* row = new QFrame;
     auto* line = new QHBoxLayout(row);
     line->setContentsMargins(0, 0, 0, 0);
@@ -727,9 +775,28 @@ void WorkbenchView::addMessage(const Message& message)
         body->setObjectName(QStringLiteral("loomAiUserBubble"));
         const auto width = body->fontMetrics().horizontalAdvance(message.text.left(500)) + 24;
         body->setMaximumWidth(qBound(48, width, 680));
-        parts->addWidget(plainLabel(message.text, body));
+        auto* text = plainLabel(message.text, body);
+        parts->addWidget(text);
+        entry = {QStringLiteral("question-%1").arg(index), HistoryExcerpt::displayText(message.text), text, true};
     } else if (message.kind == Message::Kind::Assistant) {
-        parts->addWidget(new MarkdownView(message.text));
+        PlanChecklist* checklist = nullptr;
+        bool displayedByChecklist = false;
+        if (!message.runId.isEmpty() && !message.planSteps.isEmpty()) {
+            QStringList generated;
+            for (const auto& step : message.planSteps) generated.append("- [ ] " + step.text);
+            displayedByChecklist = generated.join('\n') == message.text;
+            checklist = new PlanChecklist(message.planSteps, [this, session = activeId_, run = message.runId](const QString& step, bool value) {
+                if (session == activeId_) emit planStepCheckRequested(session, run, step, value);
+            }, body);
+        }
+        if (displayedByChecklist) {
+            entry = {message.runId, checklist->plainText(), checklist, false};
+        } else {
+            auto* text = new MarkdownView(message.text);
+            parts->addWidget(text);
+            if (!message.runId.isEmpty()) entry = {message.runId, text->toPlainText(), text, false};
+        }
+        if (checklist) parts->addWidget(checklist);
         auto* report = new QPushButton(tr("预览或导出 Markdown…"), body);
         report->setObjectName(QStringLiteral("loomAiReport"));
         connect(report, &QPushButton::clicked, this, [this, message] { showReport(message); });
@@ -776,6 +843,7 @@ void WorkbenchView::addMessage(const Message& message)
     }
     line->addWidget(body, message.kind == Message::Kind::User ? 4 : 1);
     messagesLayout_->insertWidget(messagesLayout_->count() - 2, row);
+    return entry;
 }
 
 void WorkbenchView::showReference(const Reference& reference)

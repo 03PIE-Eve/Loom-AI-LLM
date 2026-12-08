@@ -1,5 +1,6 @@
 #pragma once
 #include <loom_ai/agent_presets.hpp>
+#include <loom_ai/preset_policies.hpp>
 #include <optional>
 
 namespace loom_ai {
@@ -10,14 +11,22 @@ public:
     explicit PresetConnection(std::function<void()> changed);
     plugin_runtime::Result<void> mount(plugin_runtime::Context root);
     bool available() const;
+    bool acceptsMaterials(const QString& presetId) const;
     QVector<ports::AgentPreset> choices() const;
     ports::Task start(const QString& presetId, ports::RunInput run, ports::Delta delta,
                       ports::Update update, std::shared_ptr<ports::AgentReply> reply) const;
 
 private:
+    template<class Port> struct Binding {
+        std::optional<plugin_runtime::ServiceRef<Port>> ref;
+        plugin_runtime::CancellationToken lifetime;
+        bool ready() const { return ref.has_value() && !lifetime.isCancellationRequested(); }
+    };
+    template<class Port> plugin_runtime::Result<void> mountPort(plugin_runtime::Context root, const char* key,
+                                                                Binding<Port> PresetConnection::* member);
     std::function<void()> changed_;
-    std::optional<plugin_runtime::ServiceRef<ports::AgentPresetPort>> ref_;
-    plugin_runtime::CancellationToken lifetime_;
+    Binding<ports::AgentPresetPort> presets_;
+    Binding<ports::AgentPresetPoliciesPort> policies_;
 };
 
 } // namespace loom_ai
