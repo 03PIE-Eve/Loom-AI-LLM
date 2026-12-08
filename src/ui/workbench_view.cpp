@@ -346,6 +346,9 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
     attachment->addWidget(removeMaterial_);
     box->addLayout(attachment);
 
+    reviewScope_ = plainLabel(tr("审阅范围：仅发送本轮输入的文字。"), composer);
+    reviewScope_->setObjectName("loomAiDelegationScope");
+    box->addWidget(reviewScope_);
     upload_ = new QCheckBox(composer);
     upload_->setObjectName(QStringLiteral("loomAiAllowMaterialUpload"));
     box->addWidget(upload_);
@@ -631,6 +634,7 @@ void WorkbenchView::updateControls()
     const bool attached = draft.hasMaterial();
     const bool enhanced = agentAvailable_ && mode_->currentData().toBool();
     const bool onlyMessages = enhanced && preset_->count() && !preset_->currentData(Qt::UserRole + 2).toBool();
+    reviewScope_->setVisible(enhanced && preset_->currentData().toString() == "delegated-review");
     const bool remoteUpload = attached && !onlyMessages && modelSettings_.provider == QStringLiteral("vllm");
     QString name = QFileInfo(draft.materialPath).fileName();
     QString tooltip = draft.materialPath;

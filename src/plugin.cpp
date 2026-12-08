@@ -28,6 +28,13 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     auto modelChild = root.inject(model);
     if (!modelChild.hasValue()) return pr::Result<void>::failure(modelChild.error());
 
+    pr::Runtime review([session](pr::Context context) {
+        auto port = context.provide<DelegatedReviewPort>({delegatedReviewKey}, session->model());
+        return port.hasValue() ? pr::completedTask() : pr::failedTask(port.error());
+    }, {}, {pr::ServiceOutput::of<DelegatedReviewPort>({delegatedReviewKey})});
+    auto reviewChild = root.inject(review);
+    if (!reviewChild.hasValue()) return pr::Result<void>::failure(reviewChild.error());
+
     pr::Runtime workflow([session](pr::Context context) {
         auto receipts = context.consume<ActionReceiptPort>({actionReceiptsKey});
         if (!receipts.hasValue()) return pr::failedTask(receipts.error());

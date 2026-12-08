@@ -311,10 +311,10 @@ void SessionController::submit(const QString& text, const QString& path, bool up
         const auto bytes = content.toUtf8();
         if (bytes.size() > 4 * 1024 * 1024) return reject(tr("请选择不超过 4 MiB 的历史片段"));
         run->input.materials.append({excerpt.materialName(), bytes, true, run->input.endpoint, {}, {}});
-    } else {
+    } else if (run->presetId != "delegated-review") {
         run->previous = summaries_.messagesForRun();
     }
-    if (!withExcerpt && usesEndpoint(run->settings) && std::any_of(turns_.begin(), turns_.end(), [&](const HistoryTurn& turn) {
+    if (run->presetId != "delegated-review" && !withExcerpt && usesEndpoint(run->settings) && std::any_of(turns_.begin(), turns_.end(), [&](const HistoryTurn& turn) {
         return turn.status == "completed" && (!turn.materials.isEmpty() || turn.endpoint != settings_.endpoint);
     })) {
         const auto historyText = summaries_.usesStoredSummary() ? tr("已应用的会话摘要及后续问答") : tr("本会话以前已完成的问答文字");
@@ -357,8 +357,10 @@ void SessionController::retry(const QString& taskId)
     if (usesEndpoint(run->settings)) {
         QStringList files;
         for (const auto& m : original.materials) files << m.name;
-        ui::askSendScope(page_, this, ui::SendScope::Retry,
-            tr("重发原问题及已选快照到 %1？\n%2").arg(original.endpoint, files.join(", ")),
+        const auto scopeText = original.presetId == "delegated-review"
+            ? tr("将原问题的本轮文字重新发送至 %1 进行委派审阅？").arg(original.endpoint)
+            : tr("重发原问题及已选快照到 %1？\n%2").arg(original.endpoint, files.join(", "));
+        ui::askSendScope(page_, this, ui::SendScope::Retry, scopeText,
             [this, run, taskId, origin, page = page_, epoch = refresh_](std::optional<bool> consent) {
                 if (consent.value_or(false) && !stopping_ && page && page == page_ && origin == selected_ &&
                     epoch == refresh_ && historyReady_ && !runs_.contains(origin) && !admitting_.contains(origin))
@@ -507,6 +509,11 @@ void SessionController::update(const std::shared_ptr<Run>& run, const ports::Pub
 {
     if (event.kind.startsWith("decision_") || event.id.startsWith("llm.decision/")) return;
     auto canonical = event;
+    if (event.kind == "delegation_started" || event.kind == "delegation_completed") {
+        const QString expected = event.kind == "delegation_started" ? "delegation.started" : "delegation.completed";
+        if (run->presetId != "delegated-review" || event.id != expected ||
+            event.text != ports::delegatedReviewChildId(run->admission.runId)) return;
+    }
     if (event.kind == "agent_preset") {
         for (const auto& preset : presets_->choices())
             if (preset.id == event.text) { canonical.text = preset.label; break; }

@@ -4,13 +4,15 @@
 #include <loom_ai/material_source.hpp>
 #include <loom_ai/workflow_material.hpp>
 #include <loom_ai/action_receipts.hpp>
+#include <loom_ai/delegated_review.hpp>
 #include <loom_ai/planning.hpp>
 #include <QObject>
 #include <QSet>
 
 namespace loom_ai {
 
-class ModelDispatch final : public QObject, public ports::ModelPort, public ports::MaterialSourcePort, public ports::PlanningPort {
+class ModelDispatch final : public QObject, public ports::ModelPort, public ports::MaterialSourcePort, public ports::PlanningPort,
+                            public ports::DelegatedReviewPort {
 public:
     using Runner = std::function<ModelResult(const ModelRequest&, const Cancelled&, const TextDelta&)>;
     explicit ModelDispatch(QObject* parent = nullptr);
@@ -37,6 +39,8 @@ public:
     ports::Task generate(ports::ModelStep step, ports::Delta delta,
                          std::shared_ptr<ports::ModelReply> output) override;
     ports::Task plan(const QString& runId, plugin_runtime::CancellationToken cancel, std::shared_ptr<ports::PlanReply>) override;
+    ports::Task review(QString parentRunId, QString childId, plugin_runtime::CancellationToken cancel,
+                       ports::Delta delta, std::shared_ptr<ports::AgentReply> output) override;
     ports::Task shutdown();
 
 private:

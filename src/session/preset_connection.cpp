@@ -53,6 +53,7 @@ bool PresetConnection::available() const
 
 bool PresetConnection::acceptsMaterials(const QString& id) const
 {
+    if (id == "delegated-review") return false; // The LLM owner admits only the current user message.
     if (id.isEmpty()) return true; // AgentPort v1 default.
     if (!policies_.ready()) return id == "materials"; // Published by the 1.1 Agent.
     bool accepts = false;

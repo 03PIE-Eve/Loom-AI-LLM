@@ -321,7 +321,7 @@ void modelSettingsFlow(WorkbenchView& view)
 void presetFlow(WorkbenchView& view)
 {
     const QVector<SessionSummary> sessions{{"a", "A"}, {"b", "B"}};
-    const QVector<PresetChoice> choices{{"materials","Materials"}, {"analysis","Messages"}};
+    const QVector<PresetChoice> choices{{"materials","Materials"}, {"analysis","Messages"}, {"delegated-review", "委派文字审阅", false}};
     view.setSessions(sessions,"a");
     view.setAgentAvailable(true);
     view.setModelSettings({"replay",{}, {},false});
@@ -357,9 +357,20 @@ void presetFlow(WorkbenchView& view)
     require(attachment.isEmpty() && !upload, "analysis delivers only the message to the controller");
     view.acceptSend("a",submissionId);
     require(item<QLabel>(view,"loomAiMaterial")->text().contains("sample.md"), "unused attachment stays in draft");
+    auto* scope = item<QLabel>(view, "loomAiDelegationScope");
+    require(scope->isHidden(), "review notice outside delegated preset");
+    view.setPresets(choices, "delegated-review");
+    prompt->setPlainText("Please review this paragraph.");
+    require(!scope->isHidden() && scope->text().contains(QStringLiteral("仅发送本轮")) && send->isEnabled(),
+            "scope missing before delegated submission");
+    send->click();
+    require(submitted == "delegated-review" && attachment.isEmpty() && !upload, "delegation attached an unrelated file");
+    view.acceptSend("a", submissionId);
+    require(item<QLabel>(view,"loomAiMaterial")->text().contains("sample.md"), "delegate consumed unrelated draft");
+
     preset->setCurrentIndex(0);
     QMetaObject::invokeMethod(preset,"activated",Q_ARG(int,0));
-    require(conversation=="a" && selected=="materials","selected policy targets originating session");
+    require(conversation=="a" && selected=="materials" && scope->isHidden(),"selected policy targets originating session");
     view.setRunState(true);
     require(!preset->isEnabled(),"in-flight Run keeps accepted policy");
     view.setRunState(false);

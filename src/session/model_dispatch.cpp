@@ -28,7 +28,7 @@ struct Call {
     Delta delta;
     std::shared_ptr<ModelReply> output;
     std::shared_ptr<PlanReply> plan;
-    std::shared_ptr<AgentReply> workflowReply;
+    std::shared_ptr<AgentReply> agentReply;
     QJsonArray submitted;
     QSet<QString> offered;
     QStringList references;
@@ -65,6 +65,7 @@ struct Admission {
     pr::CancellationToken stop;
     bool released = false;
     bool completedStep = false;
+    bool reviewConsumed = false;
     ModelUsage usage;
     QJsonArray verifiedPrefix, issuedTools;
     QHash<QString, PreparedRead> reads;
@@ -225,8 +226,8 @@ struct ModelDispatch::State {
                 call->done.reject(pr::makeError(pr::ErrorCode::CallbackFailed, result.error.toStdString()));
             } else if (!validReturnedTools(*call)) {
                 call->done.reject(pr::makeError(pr::ErrorCode::AbiProtocol, "Model returned an ambiguous or unavailable tool call"));
-            } else if (call->workflowReply && result.text.trimmed().isEmpty()) {
-                call->done.reject(pr::makeError(pr::ErrorCode::AbiProtocol, "Material workflow returned an empty summary"));
+            } else if (call->agentReply && result.text.trimmed().isEmpty()) {
+                call->done.reject(pr::makeError(pr::ErrorCode::AbiProtocol, "Agent model request returned an empty report"));
             } else if (call->plan && !decodePlan(result.text, *call->plan)) {
                 call->done.reject(pr::makeError(pr::ErrorCode::AbiProtocol, "Model returned an invalid plan"));
             } else {
@@ -238,7 +239,7 @@ struct ModelDispatch::State {
                     a->usage.totalTokens += result.usage->totalTokens;
                 }
                 if (call->output) *call->output = {result.text, result.toolCalls};
-                if (call->workflowReply) *call->workflowReply = {result.text, call->references};
+                if (call->agentReply) *call->agentReply = {result.text, call->references};
                 a->completedStep = true;
                 a->verifiedPrefix = call->submitted;
                 a->issuedTools = result.toolCalls;
@@ -434,7 +435,8 @@ ports::Task ModelDispatch::send(ports::ModelStep step, ports::Delta delta, std::
     if (thread() != QThread::currentThread())
         return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "Model call requires the owning thread"));
     auto a = state_->runs.value(step.runId);
-    if (!a || a->released || state_->closing || (!output && !plan) || a->preset == "material-workflow" || (a->preset == "plan") != static_cast<bool>(plan))
+    if (!a || a->released || state_->closing || (!output && !plan) ||
+        a->preset == "material-workflow" || a->preset == "delegated-review" || (a->preset == "plan") != static_cast<bool>(plan))
         return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Model Run is not admitted"));
     if (a->stop.isCancellationRequested() || step.cancel.isCancellationRequested())
         return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Model request cancelled"));
@@ -451,6 +453,42 @@ ports::Task ModelDispatch::send(ports::ModelStep step, ports::Delta delta, std::
     call->submitted = std::move(step.continuation);
     for (const auto& tool : step.tools) call->offered.insert(tool.name);
     call->references = std::move(step.referencedMaterials);
+    return state_->start(a, call, std::move(request));
+}
+
+ports::Task ModelDispatch::review(QString parentRunId, QString childId, pr::CancellationToken cancel,
+                                  ports::Delta delta, std::shared_ptr<ports::AgentReply> output)
+{
+    if (thread() != QThread::currentThread())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "Review requires the owning thread"));
+    const auto a = state_->runs.value(parentRunId);
+    if (!a || a->released || state_->closing || a->preset != "delegated-review" ||
+        !output || childId != ports::delegatedReviewChildId(parentRunId))
+        return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Delegated review is outside the admitted Run"));
+    if (a->stop.isCancellationRequested() || cancel.isCancellationRequested())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Delegated review cancelled"));
+    if (a->reviewConsumed)
+        return pr::failedTask(pr::makeError(pr::ErrorCode::ConfigConflict, "Delegated review already consumed"));
+
+    const auto& baseline = a->baseline;
+    if (baseline.messages.isEmpty() || baseline.messages.last().role != "user" || baseline.messages.last().content.trimmed().isEmpty() ||
+        !baseline.messages.last().toolCallId.isEmpty() || !baseline.messages.last().toolCalls.isEmpty() ||
+        (baseline.config.provider == ModelProvider::Vllm &&
+         (!isLocalModelEndpoint(baseline.config.endpoint) || baseline.config.endpoint != baseline.approvedEndpoint)))
+        return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Review requires authorized current user text and destination"));
+
+    ModelRequest request;
+    request.config = baseline.config;
+    request.approvedEndpoint = baseline.approvedEndpoint;
+    request.messages = {{"system", QStringLiteral("Review only the text in the next user message. In the user's language, "
+        "give a concise assessment, identify issues supported by the text, and suggest specific improvements. "
+        "If the text is insufficient, say what is missing.")}, {"user", baseline.messages.last().content}};
+    auto call = std::make_shared<Call>();
+    call->ownerStop = a->stop;
+    call->stepStop = cancel;
+    call->delta = std::move(delta);
+    call->agentReply = std::move(output);
+    a->reviewConsumed = true;
     return state_->start(a, call, std::move(request));
 }
 
@@ -537,7 +575,7 @@ public:
         call->ownerStop = a->stop;
         call->stepStop = binding_;
         call->delta = std::move(delta);
-        call->workflowReply = std::move(output);
+        call->agentReply = std::move(output);
         call->references = refs;
         return owner_->state_->start(a, call, std::move(request));
     }

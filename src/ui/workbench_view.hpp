@@ -231,6 +231,7 @@ private:
     QPlainTextEdit* prompt_ = nullptr;
     ComposerMenu* composerMenu_ = nullptr;
     QLabel* material_ = nullptr;
+    QLabel* reviewScope_ = nullptr;
     QPushButton* removeMaterial_ = nullptr;
     QPushButton* addMaterial_ = nullptr;
     QCheckBox* upload_ = nullptr;

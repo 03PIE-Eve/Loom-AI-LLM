@@ -2,6 +2,8 @@
 add_executable(loom_ai_vllm_live_tests EXCLUDE_FROM_ALL vllm_live.cpp)
 target_link_libraries(loom_ai_vllm_live_tests PRIVATE loom_ai_model)
 if(LOOM_AI_LIVE_VLLM_TESTS)
+    add_test(NAME wire.delegated_review_live COMMAND loom_ai_delegated_review_tests live)
+    set_tests_properties(wire.delegated_review_live PROPERTIES LABELS live TIMEOUT 150)
     add_test(NAME wire.workflow_material_live COMMAND loom_ai_workflow_material_tests live)
     set_tests_properties(wire.workflow_material_live PROPERTIES LABELS live TIMEOUT 150)
     add_executable(loom_ai_summary_live_tests summary_vllm.cpp)
