@@ -30,6 +30,10 @@ ctest --preset msvc-release --no-tests=error
 
 回环测试端点核对两次用户提交的实际请求。浏览、预览、重开及切换工作区期间的额外请求会使测试失败。第二个工作台进程复查工作区关联，并用同名新目录替换原根目录，验证旧授权不能读取替换后的目录。成功截图在 `artifacts/files-local-preview.png` 和 `artifacts/files-reopened.png`。
 
+### 工作区文件内容搜索
+
+在上述 Files 配置上启用 `-DLOOM_AI_TEST_FILE_SEARCH=ON`，同时传入 `-DLOOM_AI_TEST_PRIOR_FILES=<旧版 Files 0.1.0 包>`。`LOOM_AI_TEST_FILES` 指向支持搜索的新包。运行 `ctest --preset msvc-release -R installed_file_search --no-tests=error`。用例先在旧版浏览器中选择目录并预览文件，在扩展管理器安装新版后重启同一个工作区，再分别搜索整个目录和选定子目录。测试打开具体命中行，在文件被替换后复核旧结果失效，再重新搜索、打开并将新文件加入本轮。回环端点逐字段核对发往本机 WSL vLLM 的唯一请求。定位与过期提示的截图分别在 `artifacts/search-scoped-line.png` 和 `artifacts/search-stale.png`。
+
 ## 委派文字审阅的安装验证
 
 安装支持 `delegated-review` 的 LLM、Agent 和 Harness，在本目录的 CMake 配置中添加 `-DLOOM_AI_TEST_DELEGATED_REVIEW=ON -DLOOM_AI_TEST_LIVE_VLLM=ON`，然后执行 `ctest --preset msvc-release -R installed_delegated_review --no-tests=error`。此项默认关闭，旧版本的四包和五包组合可继续复测。

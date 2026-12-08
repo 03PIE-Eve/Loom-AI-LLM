@@ -11,7 +11,9 @@ set(LOOM_AI_TEST_MODULE_BUILD "" CACHE PATH "Loom Release build directory contai
 option(LOOM_AI_TEST_LIVE_VLLM "Run installed chat, tools, planning, and context summary cases using local vLLM" OFF)
 option(LOOM_AI_TEST_DELEGATED_REVIEW "Verify installed delegated-review providers and cold report recovery" OFF)
 option(LOOM_AI_TEST_SKILLS "Verify installed Wuwe skills, command activation and current-text model scope" OFF)
+option(LOOM_AI_TEST_FILE_SEARCH "Verify file search and preview after upgrading the installed Files plugin" OFF)
 set(LOOM_AI_TEST_FILES "" CACHE FILEPATH "Optional installed Files package for the local workspace browser")
+set(LOOM_AI_TEST_PRIOR_FILES "" CACHE FILEPATH "Earlier Files package providing workspace browsing")
 foreach(role IN ITEMS LLM AGENT HARNESS MATERIALS)
     set(LOOM_AI_TEST_${role} "" CACHE FILEPATH "Installed integration input for ${role}")
 endforeach()
@@ -68,6 +70,15 @@ if(BUILD_TESTING)
             add_test(NAME ai.installed_skills COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/skills_wire.py" $<TARGET_FILE:loom_ai_installed_test> ${installed_inputs})
             set_tests_properties(ai.installed_skills PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 240)
+        endif()
+        if(LOOM_AI_TEST_FILE_SEARCH)
+            if(NOT LOOM_AI_TEST_FILES OR NOT LOOM_AI_TEST_PRIOR_FILES)
+                message(FATAL_ERROR "File search acceptance needs LOOM_AI_TEST_FILES and LOOM_AI_TEST_PRIOR_FILES")
+            endif()
+            add_test(NAME ai.installed_file_search COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/file_search_wire.py" "${LOOM_AI_TEST_FILES}" "${LOOM_AI_TEST_PRIOR_FILES}"
+                $<TARGET_FILE:loom_ai_installed_test> ${installed_inputs})
+            set_tests_properties(ai.installed_file_search PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 180)
         endif()
         set_tests_properties(ai.installed_llm_vllm ai.installed_llm_vllm_catalog ai.installed_four_packages_vllm_tool
             ai.installed_four_packages_vllm_plan ai.installed_llm_vllm_summary ai.installed_workflow_vllm

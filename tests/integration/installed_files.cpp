@@ -8,6 +8,8 @@
 #include <QFileDialog>
 #include <QInputDialog>
 #include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
 #include <QMenu>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -162,4 +164,86 @@ void exerciseInstalledFiles(InstalledHost& host, const QString& filesPackage, co
     widget<QPushButton>(host,"loomAiClearWorkspaceRoot")->click();
     until([&] { return !widget<QPushButton>(host,"loomAiClearWorkspaceRoot")->isEnabled(); },
           "clearing file association did not settle");
+}
+
+void exerciseInstalledFileSearch(InstalledHost& host, const QString& currentFiles, const QString& earlierFiles,
+                                 const QString& trial, const QString& evidence, bool reopen)
+{
+    const QDir fixture(trial);
+    const auto records = fixture.filePath("records");
+    const auto module = QStringLiteral("org.loom.ai.tool.files");
+    const auto name = QStringLiteral("Search records");
+    if (!reopen) {
+        const auto installed = host.install(earlierFiles, module);
+        createWorkspace(host, name);
+        openPanel(host);
+        chooseRoot(host, records);
+        preview(host, "browse.md", "LEGACY_BROWSER_ONLY");
+        verify(!widget<QLineEdit>(host, "loomAiFileSearchQuery")->isVisible(), "legacy Files advertised content search");
+        host.capture(QDir(evidence).filePath("search-legacy-browser.png"));
+        const auto replacement = host.install(currentFiles, module);
+        verify(installed != replacement && host.installed(module).pending, "upgrading the resident Files module did not stage a replacement");
+        std::cout << module.toStdString() << " " << installed.toStdString() << " -> " << replacement.toStdString() << '\n';
+        return;
+    }
+    verify(!host.installed(module).pending, "restart did not load the upgraded Files package");
+    selectWorkspace(host, name);
+    openPanel(host);
+    auto* query = widget<QLineEdit>(host, "loomAiFileSearchQuery");
+    until([&] { return query->isVisible() && entry(host, "north"); }, "Files upgrade lost its root or search service");
+    auto* hits = widget<QListWidget>(host, "loomAiFileSearchHits");
+    auto* run = widget<QPushButton>(host, "loomAiRunFileSearch");
+    auto* status = widget<QLabel>(host, "loomAiFileSearchStatus");
+    const auto search = [&](int count) {
+        run->click();
+        until([&] { return hits->isVisible() && hits->count() == count &&
+                           status->text().contains(QStringLiteral("%1 处匹配").arg(count)); },
+              "search returned the wrong visible result count");
+    };
+    const auto rowFor = [&](const QString& relative, int line) {
+        const auto prefix = QStringLiteral("%1 · 第 %2 行").arg(relative).arg(line);
+        const auto found = hits->findItems(prefix, Qt::MatchStartsWith);
+        verify(found.size() == 1, "search result lost its relative file or source line number");
+        return hits->row(found.first());
+    };
+    const auto openAt = [&](int line, const QString& content) {
+        hits->setCurrentRow(rowFor("north/entry.md", line));
+        widget<QPushButton>(host, "loomAiOpenFileHit")->click();
+        auto* preview = widget<QPlainTextEdit>(host, "loomAiFilePreview");
+        until([&] {
+            const auto cursor = preview->textCursor();
+            return cursor.blockNumber() + 1 == line && cursor.selectedText() == "JuniperTrail" &&
+                   preview->toPlainText().contains(content) && widget<QPushButton>(host, "loomAiAttachWorkspaceFile")->isEnabled();
+        }, "open match did not select the term on the verified file line");
+    };
+    query->setText("junipertrail");
+    search(2);
+    rowFor("south/entry.md", 2);
+    openAt(3, "OLD_PRIVATE_339");
+    host.capture(QDir(evidence).filePath("search-entire-workspace.png"));
+    widget<QTreeWidget>(host, "loomAiFileTree")->setCurrentItem(entry(host, "north"));
+    widget<QComboBox>(host, "loomAiFileSearchScope")->setCurrentIndex(1);
+    search(1);
+    openAt(3, "OLD_PRIVATE_339");
+    const auto target = QDir(records).filePath("north/entry.md");
+    verify(QFile::rename(target, fixture.filePath("original.md")) && QFile::copy(fixture.filePath("revised.md"), target),
+           "could not replace the isolated file between search and preview");
+    widget<QPushButton>(host, "loomAiOpenFileHit")->click();
+    until([&] { return widget<QLabel>(host, "loomAiFileStatus")->text().contains(QStringLiteral("请重新搜索")); },
+          "opening a replaced match did not request a new search");
+    verify(widget<QPlainTextEdit>(host, "loomAiFilePreview")->toPlainText().isEmpty() &&
+           !widget<QPushButton>(host, "loomAiAttachWorkspaceFile")->isEnabled(), "stale bytes remained available");
+    host.capture(QDir(evidence).filePath("search-stale.png"));
+    search(1);
+    openAt(4, "84627019");
+    host.capture(QDir(evidence).filePath("search-scoped-line.png"));
+    widget<QPushButton>(host, "loomAiAttachWorkspaceFile")->click();
+    auto* grant = widget<QCheckBox>(host, "loomAiAllowMaterialUpload");
+    const auto question = QStringLiteral("Reply with only the verification number from the selected file.");
+    widget<QPlainTextEdit>(host, "loomAiPrompt")->setPlainText(question);
+    verify(grant->isVisible() && !grant->isChecked() && !widget<QPushButton>(host, "loomAiSend")->isEnabled(),
+           "attaching a search hit bypassed the explicit upload choice");
+    grant->click();
+    writeText(fixture.filePath("sending"), "approved");
+    send(host, question, "84627019");
 }
