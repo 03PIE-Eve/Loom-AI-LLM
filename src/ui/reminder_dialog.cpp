@@ -1,5 +1,7 @@
 #include "reminder_dialog.hpp"
-#include <QDateTimeEdit>
+#include "reminder_schedule_editor.hpp"
+#include <QDateTime>
+#include <QTimeZone>
 #include <QDialogButtonBox>
 #include <QFormLayout>
 #include <QGroupBox>
@@ -9,15 +11,27 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSignalBlocker>
-#include <QSpinBox>
 #include <QUuid>
 #include <QVBoxLayout>
-#include <limits>
 
 namespace loom::ai::ui {
 namespace {
 QString localTime(qint64 time) { return QDateTime::fromMSecsSinceEpoch(time, Qt::LocalTime).toString("yyyy-MM-dd HH:mm:ss"); }
 }
+CalendarLabel calendarLabel(const loom_ai::ports::ReminderCalendarRule& rule)
+{
+    using loom_ai::ports::ReminderCalendarKind;
+    if (rule.kind == ReminderCalendarKind::Cron) return {QObject::tr("Cron %1").arg(rule.expression), rule.timeZone};
+    const auto clock = QTime(rule.hour, rule.minute).toString("HH:mm");
+    if (rule.kind == ReminderCalendarKind::Daily) return {QObject::tr("每日 %1").arg(clock), rule.timeZone};
+    const QStringList labels{QObject::tr("周一"), QObject::tr("周二"), QObject::tr("周三"), QObject::tr("周四"),
+        QObject::tr("周五"), QObject::tr("周六"), QObject::tr("周日")};
+    QStringList days;
+    for (int i = 0; i < labels.size(); ++i)
+        if (rule.weekdays & (1u << i)) days.append(labels[i]);
+    return {QObject::tr("每周 %1 %2").arg(days.join(QObject::tr("、")), clock), rule.timeZone};
+}
+
 ReminderDialog::ReminderDialog(QWidget* parent) : QDialog(parent)
 {
     setObjectName("loomAiReminderDialog");
@@ -35,17 +49,8 @@ ReminderDialog::ReminderDialog(QWidget* parent) : QDialog(parent)
     prompt_->setObjectName("loomAiReminderPrompt");
     prompt_->setMaximumHeight(72);
     fields->addRow(tr("提示内容"), prompt_);
-    first_ = new QDateTimeEdit(QDateTime::currentDateTime().addSecs(300), form_);
-    first_->setObjectName("loomAiReminderFirst");
-    first_->setCalendarPopup(true);
-    first_->setDisplayFormat("yyyy-MM-dd HH:mm:ss");
-    fields->addRow(tr("首次本地时间"), first_);
-    interval_ = new QSpinBox(form_);
-    interval_->setObjectName("loomAiReminderInterval");
-    interval_->setRange(0, std::numeric_limits<int>::max());
-    interval_->setSpecialValueText(tr("仅一次"));
-    interval_->setSuffix(tr(" 分钟"));
-    fields->addRow(tr("重复间隔"), interval_);
+    schedule_ = new ReminderScheduleEditor(form_);
+    fields->addRow(schedule_);
     create_ = new QPushButton(tr("创建提醒"), form_);
     create_->setObjectName("loomAiCreateReminder");
     fields->addRow({}, create_);
@@ -79,16 +84,20 @@ ReminderDialog::ReminderDialog(QWidget* parent) : QDialog(parent)
     auto changed = [this] { requestId_.clear(); updateForm(); };
     connect(title_, &QLineEdit::textChanged, this, changed);
     connect(prompt_, &QPlainTextEdit::textChanged, this, changed);
-    connect(first_, &QDateTimeEdit::dateTimeChanged, this, changed);
-    connect(interval_, QOverload<int>::of(&QSpinBox::valueChanged), this, changed);
+    connect(schedule_, &ReminderScheduleEditor::changed, this, changed);
     connect(schedules_, &QListWidget::currentRowChanged, this, &ReminderDialog::selectSchedule);
     connect(inbox_, &QListWidget::currentRowChanged, this, &ReminderDialog::selectInbox);
     connect(create_, &QPushButton::clicked, this, [this] {
-        const auto at = first_->dateTime().toMSecsSinceEpoch();
-        if (at <= QDateTime::currentMSecsSinceEpoch()) { status(tr("请选择未来的本地时间")); return; }
+        const auto issue = schedule_->validationError();
+        if (!issue.isEmpty()) { status(issue); return; }
         if (prompt_->toPlainText().size() > 4096) { status(tr("提示内容最多 4096 个字符")); return; }
         if (requestId_.isEmpty()) requestId_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
-        emit createRequested(requestId_, title_->text().trimmed(), prompt_->toPlainText(), at, qint64(interval_->value()) * 60000);
+        const auto title = title_->text().trimmed();
+        const auto prompt = prompt_->toPlainText();
+        if (schedule_->isFixed())
+            emit createRequested(requestId_, title, prompt, schedule_->firstAtUtcMs(), schedule_->intervalMs());
+        else
+            emit calendarRequested(requestId_, title, prompt, schedule_->rule());
     });
     connect(cancel_, &QPushButton::clicked, this, [this] {
         if (auto* row = schedules_->currentItem()) emit cancelRequested(row->data(Qt::UserRole).toString());
@@ -100,7 +109,7 @@ ReminderDialog::ReminderDialog(QWidget* parent) : QDialog(parent)
 }
 void ReminderDialog::updateForm()
 {
-    create_->setEnabled(available_ && !title_->text().trimmed().isEmpty() && !prompt_->toPlainText().trimmed().isEmpty());
+    create_->setEnabled(available_ && schedule_->canSubmitMode() && !title_->text().trimmed().isEmpty() && !prompt_->toPlainText().trimmed().isEmpty());
 }
 void ReminderDialog::selectInbox()
 {
@@ -117,9 +126,11 @@ void ReminderDialog::selectSchedule()
 void ReminderDialog::status(const QString& text) { status_->setText(text); }
 void ReminderDialog::created() { title_->clear(); prompt_->clear(); status(tr("提醒已创建")); }
 
-void ReminderDialog::display(bool service, const QVector<loom_ai::ports::ReminderEntry>& entries, const QVector<ReminderMessage>& received)
+void ReminderDialog::display(bool service, bool calendar, const QVector<loom_ai::ports::ReminderEntry>& entries,
+                             const QHash<QString, CalendarLabel>& rules, const QVector<ReminderMessage>& received)
 {
     available_ = service;
+    schedule_->setCalendarAvailable(service && calendar);
     form_->setEnabled(service);
     const QString selected = schedules_->currentItem() ? schedules_->currentItem()->data(Qt::UserRole).toString() : QString{};
     const auto* selectedMessage = inbox_->currentItem();
@@ -129,11 +140,22 @@ void ReminderDialog::display(bool service, const QVector<loom_ai::ports::Reminde
     schedules_->clear();
     for (const auto& entry : entries) {
         const auto& definition = entry.definition;
-        const auto schedule = definition.intervalMs ? tr("每 %1 分钟").arg(definition.intervalMs / 60000) : tr("仅一次");
+        const auto cal = rules.constFind(definition.id);
+        QString schedule;
+        if (cal != rules.cend() && !cal->summary.isEmpty()) schedule = tr("%1 · %2").arg(cal->summary, cal->zone);
+        else if (definition.intervalMs) schedule = tr("每 %1 分钟").arg(definition.intervalMs / 60000);
+        else schedule = cal != rules.cend() ? tr("仅一次") : tr("首次 %1").arg(localTime(definition.firstAtUtcMs));
+        auto stamp = [&](qint64 utcMs) {
+            if (cal == rules.cend() || cal->zone.isEmpty()) return localTime(utcMs);
+            const QTimeZone zone(cal->zone.toUtf8());
+            const auto utc = QDateTime::fromMSecsSinceEpoch(utcMs, Qt::UTC);
+            return zone.isValid() ? utc.toTimeZone(zone).toString("yyyy-MM-dd HH:mm t") :
+                                    utc.toString("yyyy-MM-dd HH:mm 'UTC'");
+        };
         QString state;
         if (entry.cancelled) state = tr("已取消");
-        else if (entry.pendingAtUtcMs) state = tr("等待投递 · %1").arg(localTime(entry.pendingAtUtcMs));
-        else if (entry.nextAtUtcMs) state = tr("下次 %1").arg(localTime(entry.nextAtUtcMs));
+        else if (entry.pendingAtUtcMs) state = tr("等待投递 · %1").arg(stamp(entry.pendingAtUtcMs));
+        else if (entry.nextAtUtcMs) state = tr("下次 %1").arg(stamp(entry.nextAtUtcMs));
         else state = tr("已完成");
         auto* row = new QListWidgetItem(tr("%1 · %2 · %3").arg(definition.title, schedule, state), schedules_);
         row->setData(Qt::UserRole, definition.id);

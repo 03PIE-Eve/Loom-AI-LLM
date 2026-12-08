@@ -1,6 +1,8 @@
 #include "session_controller.hpp"
 #include <plugin_runtime/kernel.hpp>
 #include <QApplication>
+#include <QComboBox>
+#include <QTimeEdit>
 #include <QDateTimeEdit>
 #include <QElapsedTimer>
 #include <QLabel>
@@ -68,6 +70,38 @@ public:
             return pr::Result<void>::success();
         }
         return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "wrong occurrence"));
+    }
+};
+
+class CalendarStub final : public ReminderCalendarPort {
+public:
+    explicit CalendarStub(Stub& base) : base(base) {}
+    Stub& base;
+    QHash<QString, ReminderCalendarRule> rules;
+    QStringList attempted;
+    bool failCreate = true, wrongOwner = false, failRead = false;
+    pr::Result<void> createCalendar(ReminderDefinition definition, ReminderCalendarRule rule) override
+    {
+        attempted.append(definition.id);
+        check(!definition.firstAtUtcMs && !definition.intervalMs, "calendar sent epoch or fixed interval");
+        if (failCreate) return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "rejected-rule"));
+        rules.insert(definition.id, rule);
+        definition.firstAtUtcMs = QDateTime(QDate(2026, 1, 12), QTime(14, 15), Qt::UTC).toMSecsSinceEpoch();
+        return base.create(std::move(definition));
+    }
+    pr::Result<QVector<ReminderCalendarEntry>> listCalendar(const QString& scope) override
+    {
+        if (failRead) return pr::Result<QVector<ReminderCalendarEntry>>::failure(pr::makeError(pr::ErrorCode::ConfigIo, "rule-store"));
+        QVector<ReminderCalendarEntry> values;
+        for (const auto& row : base.schedules) {
+            if (row.definition.scope != scope) continue;
+            ReminderCalendarEntry value{row, std::nullopt};
+            const auto rule = rules.constFind(row.definition.id);
+            if (rule != rules.cend()) value.calendar = *rule;
+            if (wrongOwner) value.entry.definition.conversationId = "different";
+            values.append(value);
+        }
+        return pr::Result<QVector<ReminderCalendarEntry>>::success(values);
     }
 };
 
@@ -160,6 +194,70 @@ void uiFlow(const pr::ServiceRef<ReminderPort>& ref, Stub& stub)
     check(db.reminderInbox(id).size() == 1 && db.turns(id).isEmpty(), "reminder produced a Run or duplicate delivery");
 }
 
+void calendarFlow(const pr::ServiceRef<ReminderPort>& basic, Stub& base, const pr::ServiceRef<ReminderCalendarPort>& ref, CalendarStub& calendar)
+{
+    QTemporaryDir folder;
+    QString conversation, scope;
+    {
+        HistoryStore db(folder.path());
+        conversation = db.createConversation("Calendar");
+        scope = db.reminderScope();
+    }
+    base.failAck = false;
+    std::atomic_int sends = 0;
+    auto model = std::make_shared<ModelDispatch>([&](const ModelRequest&, const Cancelled&, const TextDelta&) {
+        ++sends; return ModelResult{ModelStatus::Completed, {}, "unexpected", {}};
+    }, nullptr);
+    SessionController session(folder.path(), model);
+    session.bindTo({});
+    session.reminders().attach(basic, {});
+    session.reminders().attachCalendar(ref, {});
+    auto page = session.createPage();
+    page->show();
+    auto* launch = widget<QPushButton>(page.get(), "loomAiReminders");
+    wait([&] { return launch->isVisible(); }, "missing calendar entry");
+    launch->click();
+    auto* d = widget<QDialog>(page.get(),"loomAiReminderDialog");
+    auto* kind = widget<QComboBox>(d,"loomAiReminderKind");
+    auto* schedules = widget<QListWidget>(d,"loomAiReminderSchedules");
+    auto* create = widget<QPushButton>(d,"loomAiCreateReminder");
+    auto* status = widget<QLabel>(d,"loomAiReminderStatus");
+    auto* title = widget<QLineEdit>(d,"loomAiReminderTitle");
+    kind->setCurrentIndex(kind->findData("daily"));
+    title->setText("Calendar reminder");
+    widget<QPlainTextEdit>(d,"loomAiReminderPrompt")->setPlainText("review");
+    widget<QTimeEdit>(d,"loomAiReminderClock")->setTime(QTime(9,15));
+    widget<QComboBox>(d,"loomAiReminderZone")->setCurrentText("America/New_York");
+    create->click();
+    check(title->text() == "Calendar reminder" && status->text() == "rejected-rule" && base.schedules.isEmpty(), "create rejected but lost draft or scheduled");
+    calendar.failCreate = false;
+    create->click();
+    check(calendar.attempted.size() == 2 && calendar.attempted[0] == calendar.attempted[1] &&
+          base.schedules.size() == 1 && base.schedules[0].definition.conversationId == conversation &&
+          base.schedules[0].definition.scope == scope && schedules->count() == 1, "calendar retry lost scope or identity");
+    auto row = [&] { return schedules->item(0)->text(); };
+    check(row().contains(QStringLiteral("每日 09:15")) && row().contains("America/New_York") &&
+          row().contains("2026-01-12 09:15"), "wrong configured zone or time");
+    calendar.wrongOwner = true;
+    wait([&] { return !row().contains("America/New_York"); }, "foreign calendar metadata used");
+    check(!row().contains(QStringLiteral("仅一次")), "unknown calendar shown as one-time");
+    calendar.wrongOwner = false;
+    calendar.failRead = true;
+    auto& scheduled = base.schedules[0];
+    scheduled.pendingAtUtcMs = scheduled.definition.firstAtUtcMs; scheduled.nextAtUtcMs = 0;
+    wait([&] { return base.acknowledgements == 1 && status->text() == "rule-store"; }, "calendar metadata failure blocked base receipt");
+    calendar.failRead = false;
+    wait([&] { return status->text().isEmpty() && row().contains("America/New_York"); }, "calendar refresh did not recover");
+    session.reminders().detachCalendar();
+    check(!row().contains("America/New_York") && !row().contains(QStringLiteral("仅一次")), "retired labels retained");
+    check(widget<QListWidget>(d,"loomAiReminderInbox")->count() == 1 && !sends, "calendar bypassed durable inbox or called model");
+    session.reminders().attachCalendar(ref, {});
+    check(row().contains("America/New_York"), "calendar capability failed to rebind");
+    settle(session);
+    HistoryStore db(folder.path());
+    check(db.reminderInbox(conversation).size() == 1 && db.turns(conversation).isEmpty(), "calendar generated Run or duplicate");
+}
+
 void ordering(const pr::ServiceRef<ReminderPort>& ref, Stub& stub)
 {
     QTemporaryDir folder;
@@ -248,8 +346,16 @@ int main(int argc, char** argv)
         auto binding = registry.stage<ReminderPort>({reminderKey},provider).value();
         check(binding.publish().hasValue(), "provider publish");
         auto ref = registry.find<ReminderPort>({reminderKey}).value();
-        uiFlow(ref,*provider);
-        ordering(ref,*provider);
+        if (app.arguments().contains("--calendar")) {
+            auto calendar = std::make_shared<CalendarStub>(*provider);
+            auto binding = registry.stage<ReminderCalendarPort>({reminderCalendarKey},calendar).value();
+            check(binding.publish().hasValue(), "calendar publish");
+            auto calendarRef = registry.find<ReminderCalendarPort>({reminderCalendarKey}).value();
+            calendarFlow(ref, *provider, calendarRef, *calendar);
+        } else {
+            uiFlow(ref,*provider);
+            ordering(ref,*provider);
+        }
         auto close = kernel.close();
         wait([&] { return close.isReady(); }, "kernel retirement");
         check(close.tryResult()->hasValue() && close.tryResult()->value().quiescent, "kernel retained work");

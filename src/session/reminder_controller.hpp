@@ -16,6 +16,8 @@ public:
     plugin_runtime::Result<void> mount(plugin_runtime::Context root);
     void attach(plugin_runtime::ServiceRef<ports::ReminderPort>, plugin_runtime::CancellationToken);
     void detach();
+    void attachCalendar(plugin_runtime::ServiceRef<ports::ReminderCalendarPort>, plugin_runtime::CancellationToken);
+    void detachCalendar();
     void setNotifier(Notify notify) { notify_ = std::move(notify); }
     void setScope(QString scope);
     void select(QString conversation, bool ready);
@@ -24,6 +26,8 @@ public:
     bool busy() const { return jobs_ != 0; }
 private:
     bool available() const;
+    bool calendarAvailable() const;
+    bool readRules(const QVector<ports::ReminderEntry>& entries);
     void refresh();
     void readInbox();
     void display();
@@ -35,7 +39,8 @@ private:
     void deliver(const ports::ReminderEntry&);
     void openDialog();
     void closeDialog();
-    void create(QString id, QString title, QString prompt, qint64 first, qint64 interval);
+    void create(QString id, QString title, QString prompt, qint64 first, qint64 interval,
+                std::optional<ports::ReminderCalendarRule> rule = {});
     void cancel(QString id);
     void finishCancel(const QString& id);
     HistoryLane& lane_;
@@ -43,6 +48,10 @@ private:
     QPointer<loom::ai::ui::ReminderDialog> dialog_;
     std::optional<plugin_runtime::ServiceRef<ports::ReminderPort>> ref_;
     plugin_runtime::CancellationToken lifetime_;
+    std::optional<plugin_runtime::ServiceRef<ports::ReminderCalendarPort>> calendar_;
+    plugin_runtime::CancellationToken calendarLifetime_;
+    quint64 calendarEpoch_ = 0;
+    QHash<QString, loom::ai::ui::CalendarLabel> rules_;
     QHash<QString, plugin_runtime::CancellationSource> deliveries_;
     QHash<QString, QString> cancelling_; // Reminder ID to the conversation which requested cancellation.
     Notify notify_;
