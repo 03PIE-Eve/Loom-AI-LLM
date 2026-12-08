@@ -21,8 +21,10 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
 {
     pr::Runtime model([session](pr::Context context) {
         auto binding = context.provide<ModelPort>({modelKey}, session->model());
-        return binding.hasValue() ? pr::completedTask() : pr::failedTask(binding.error());
-    }, {}, {pr::ServiceOutput::of<ModelPort>({modelKey})});
+        if (!binding.hasValue()) return pr::failedTask(binding.error());
+        auto source = context.provide<MaterialSourcePort>({materialSourceKey}, session->model());
+        return source.hasValue() ? pr::completedTask() : pr::failedTask(source.error());
+    }, {}, {pr::ServiceOutput::of<ModelPort>({modelKey}), pr::ServiceOutput::of<MaterialSourcePort>({materialSourceKey})});
     auto modelChild = root.inject(model);
     if (!modelChild.hasValue()) return pr::Result<void>::failure(modelChild.error());
 

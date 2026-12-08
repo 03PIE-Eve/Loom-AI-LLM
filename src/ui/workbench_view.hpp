@@ -1,5 +1,7 @@
 #pragma once
 
+#include "history_excerpt.hpp"
+
 #include <QHash>
 #include <QString>
 #include <QVector>
@@ -9,6 +11,7 @@ class QCheckBox;
 class QComboBox;
 class QFrame;
 class QLabel;
+class QLineEdit;
 class QListWidget;
 class QPlainTextEdit;
 class QPushButton;
@@ -16,6 +19,8 @@ class QScrollArea;
 class QVBoxLayout;
 
 namespace loom::ai::ui {
+
+class ComposerMenu;
 
 struct SessionSummary {
     QString id;
@@ -82,6 +87,7 @@ public:
     /** @brief Clear only the draft whose send was accepted, even if it created the first session. */
     void acceptSend(const QString& originSession, const QString& submissionId);
     void rejectSend(const QString& originSession, const QString& submissionId);
+    HistoryExcerpt submittedExcerpt(const QString& originSession, const QString& submissionId) const;
 
 Q_SIGNALS:
     void newSessionRequested();
@@ -105,8 +111,11 @@ private:
     struct ComposerDraft {
         QString text;
         QString materialPath;
+        HistoryExcerpt excerpt;
+        QString excerptPreview;
         bool upload = false;
         quint64 revision = 0;
+        bool hasMaterial() const { return !materialPath.isEmpty() || !excerpt.runId.isEmpty(); }
     };
 
     void buildPage();
@@ -114,6 +123,7 @@ private:
     void buildComposer(QVBoxLayout& layout);
     void buildApproval(QVBoxLayout& layout);
     void chooseMaterial();
+    void chooseExcerpt(const Message& answer);
     void openModelSettings();
     void updateControls();
     void submit();
@@ -123,6 +133,8 @@ private:
     void showReport(const Message& message);
 
     QListWidget* sessions_ = nullptr;
+    QLineEdit* sessionSearch_ = nullptr;
+    QPushButton* sidebarToggle_ = nullptr;
     QPushButton* newSession_ = nullptr;
     QPushButton* openHistory_ = nullptr;
     QLabel* title_ = nullptr;
@@ -135,6 +147,7 @@ private:
     QLabel* approvalTitle_ = nullptr;
     QLabel* approvalDetail_ = nullptr;
     QPlainTextEdit* prompt_ = nullptr;
+    ComposerMenu* composerMenu_ = nullptr;
     QLabel* material_ = nullptr;
     QPushButton* removeMaterial_ = nullptr;
     QPushButton* addMaterial_ = nullptr;
@@ -146,10 +159,12 @@ private:
     QPushButton* stop_ = nullptr;
     QString activeId_;
     QHash<QString, ComposerDraft> drafts_;
-    struct Submitted { QString id; quint64 revision; };
+    struct Submitted { QString id; quint64 revision; bool keptMaterial; HistoryExcerpt excerpt; };
     QHash<QString, Submitted> submissions_;
     QVector<Message> messages_;
+    QString transcriptSession_;
     Approval approval_;
+    QString pressedApproval_;
     ModelSettings modelSettings_;
     bool running_ = false;
     bool stopping_ = false;

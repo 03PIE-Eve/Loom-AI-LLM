@@ -5,6 +5,7 @@
 #include <QTextCodec>
 #include <QThread>
 #include <QTimer>
+#include <QUuid>
 #include <atomic>
 #include <mutex>
 #include <optional>
@@ -33,6 +34,11 @@ struct Call {
     }
 };
 
+struct PreparedRead {
+    QString materialId, callId, ticket;
+    bool approved = false;
+};
+
 struct Admission {
     ModelRequest baseline;
     QHash<QString, Material> materials;
@@ -42,6 +48,8 @@ struct Admission {
     bool completedStep = false;
     ModelUsage usage;
     QJsonArray verifiedPrefix, issuedTools;
+    QHash<QString, PreparedRead> reads;
+    QSet<QString> usedActions, reservedCalls, checkedCalls;
     QStringList verifiedReferences;
     std::shared_ptr<Call> call;
 };
@@ -74,7 +82,8 @@ QString continuation(const Admission& a, const ModelStep& step, ModelRequest& re
         const auto msg = step.continuation.at(size + i).toObject();
         if (msg.size() != 3 || msg.value("role") != "tool" || msg.value("tool_call_id") != call.value("id") ||
             !msg.value("content").isString() || fn.value("name") != "read_material" || !a.materials.contains(id) ||
-            !request.materialIds.contains(id) || args.size() != 1)
+            !request.materialIds.contains(id) || args.size() != 1 ||
+            !a.checkedCalls.contains(call.value("id").toString()))
             return QStringLiteral("Tool result does not match an admitted material call.");
         if (request.config.provider == ModelProvider::Vllm && !a.permitted.contains(id))
             return QStringLiteral("The selected endpoint cannot receive this material.");
@@ -151,6 +160,9 @@ struct ModelDispatch::State {
                 a->completedStep = true;
                 a->verifiedPrefix = call->submitted;
                 a->issuedTools = result.toolCalls;
+                a->reads.clear();
+                a->reservedCalls.clear();
+                a->checkedCalls.clear();
                 a->verifiedReferences = call->references;
                 if (!result.toolCalls.isEmpty()) {
                     a->verifiedPrefix.append(QJsonObject{{"role", "assistant"}, {"content", result.text},
@@ -234,6 +246,84 @@ void ModelDispatch::release(const QString& id)
     a->released = true;
     if (a->call) a->call->stop.requestCancel();
     else state_->runs.remove(id);
+}
+
+pr::Result<QString> ModelDispatch::prepare(const QString& run, const QString& action, const Material& metadata)
+{
+    using Result = pr::Result<QString>;
+    if (thread() != QThread::currentThread())
+        return Result::failure(pr::makeError(pr::ErrorCode::WrongThread, "Read preparation requires the owning thread"));
+    const auto a = state_->runs.value(run);
+    if (!a || a->released || a->stop.isCancellationRequested() || a->call || action.isEmpty() ||
+        a->usedActions.contains(action) || !metadata.bytes.isEmpty() || !a->baseline.materialIds.contains(metadata.id))
+        return Result::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "Material action is outside this Run"));
+    const auto material = a->materials.constFind(metadata.id);
+    if (material == a->materials.cend() || material->name != metadata.name || material->sha256 != metadata.sha256 ||
+        QCryptographicHash::hash(material->bytes, QCryptographicHash::Sha256).toHex() != metadata.sha256)
+        return Result::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "Unknown material snapshot"));
+    for (const auto& value : a->issuedTools) {
+        const auto call = value.toObject();
+        const auto callId = call.value("id").toString();
+        const auto fn = call.value("function").toObject();
+        const auto args = QJsonDocument::fromJson(fn.value("arguments").toString().toUtf8()).object();
+        if (fn.value("name") != "read_material" || args.size() != 1 || args.value("materialId") != metadata.id ||
+            callId.isEmpty() || a->reservedCalls.contains(callId)) continue;
+        const auto ticket = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        a->usedActions.insert(action);
+        a->reservedCalls.insert(callId);
+        a->reads.insert(action, {metadata.id, callId, ticket, false});
+        return Result::success(ticket);
+    }
+    return Result::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "No matching model read is pending"));
+}
+
+QString ModelDispatch::materialApprovalLabel(const QString& run, const QString& action) const
+{
+    if (thread() != QThread::currentThread()) return {};
+    const auto a = state_->runs.value(run);
+    if (!a || a->released || a->stop.isCancellationRequested()) return {};
+    const auto read = a->reads.constFind(action);
+    if (read == a->reads.cend()) return {};
+    const auto& mat = a->materials[read->materialId];
+    return QStringLiteral("%1（%2）\nSHA-256 %3").arg(mat.name, mat.id, QString::fromLatin1(mat.sha256));
+}
+
+bool ModelDispatch::approveMaterial(const QString& run, const QString& action, bool allow)
+{
+    if (thread() != QThread::currentThread()) return false;
+    const auto a = state_->runs.value(run);
+    if (!a || a->released || a->stop.isCancellationRequested()) return false;
+    auto read = a->reads.find(action);
+    if (read == a->reads.end()) return false;
+    if (allow) read->approved = true;
+    else a->reads.erase(read);
+    return true;
+}
+
+pr::Result<Material> ModelDispatch::checkout(const QString& run, const QString& action, const QString& ticket)
+{
+    using Result = pr::Result<Material>;
+    if (thread() != QThread::currentThread())
+        return Result::failure(pr::makeError(pr::ErrorCode::WrongThread, "Checkout requires the owning thread"));
+    const auto a = state_->runs.value(run);
+    if (!a || a->released || a->stop.isCancellationRequested())
+        return Result::failure(pr::makeError(pr::ErrorCode::OperationCancelled, "Material scope retired"));
+    const auto read = a->reads.find(action);
+    if (read == a->reads.end() || read->ticket != ticket || !read->approved)
+        return Result::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "Read has no matching owner approval"));
+    const auto mat = a->materials.value(read->materialId);
+    a->checkedCalls.insert(read->callId);
+    a->reads.erase(read);
+    return Result::success(mat);
+}
+
+void ModelDispatch::discard(const QString& run, const QString& action, const QString& ticket)
+{
+    if (thread() != QThread::currentThread()) return;
+    const auto a = state_->runs.value(run);
+    if (!a) return;
+    const auto read = a->reads.find(action);
+    if (read != a->reads.end() && read->ticket == ticket) a->reads.erase(read);
 }
 
 ports::Task ModelDispatch::generate(ports::ModelStep step, ports::Delta delta, std::shared_ptr<ports::ModelReply> output)

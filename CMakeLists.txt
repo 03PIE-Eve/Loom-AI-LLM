@@ -24,6 +24,7 @@ if(BUILD_TESTING)
     add_subdirectory(tests/model-dispatch)
     add_subdirectory(tests/ui)
     add_subdirectory(tests/session)
+    add_subdirectory(tests/local-wire)
 endif()
 plugin_runtime_add_qt_ui_plugin(loom_ai_llm SOURCE src/plugin.cpp
     MODULE_ID org.loom.ai.llm PLUGIN_ID loom.ai.llm MODULE_VERSION ${PROJECT_VERSION})

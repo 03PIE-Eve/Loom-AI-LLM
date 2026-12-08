@@ -14,6 +14,7 @@
 #include <QListWidget>
 #include <QMetaObject>
 #include <QMenu>
+#include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QToolButton>
@@ -280,6 +281,15 @@ void transcriptAndApproval(WorkbenchView& view)
     require(!card->isHidden(), "approval supplied by the executor shows inline");
     item<QPushButton>(view, "loomAiAllow")->click();
     require(approved == QStringLiteral("approval-1") && allow, "answer carries the current approval identifier");
+    approved.clear();
+    auto* allowButton = item<QPushButton>(view, "loomAiAllow");
+    QMouseEvent down(QEvent::MouseButtonPress, allowButton->rect().center(), Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(allowButton, &down);
+    require(allowButton->isDown(), "approval press started");
+    view.setApproval({"other-action","Another document","New scope"});
+    QMouseEvent up(QEvent::MouseButtonRelease, allowButton->rect().center(), Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+    QApplication::sendEvent(allowButton, &up);
+    require(approved.isEmpty(), "changing an approval between press and release cannot approve its replacement");
     view.setApproval({});
     require(card->isHidden(), "cleared request disappears");
 }
@@ -317,19 +327,34 @@ void presetFlow(WorkbenchView& view)
     auto* preset = item<QComboBox>(view,"loomAiAgentPreset");
     auto* prompt = item<QPlainTextEdit>(view,"loomAiPrompt");
     auto* send = item<QPushButton>(view,"loomAiSend");
-    QString conversation, selected, submitted;
+    QString conversation, selected, submitted, attachment, submissionId;
+    bool upload = false;
     QObject owner;
     QObject::connect(&view,&WorkbenchView::presetRequested,&owner,[&](const QString& id,const QString& value){
         conversation=id; selected=value;
     });
     QObject::connect(&view,&WorkbenchView::sendRequested,&owner,
-        [&](const QString&,const QString&,bool,bool,const QString&,const QString& value){submitted=value;});
+        [&](const QString&,const QString& path,bool allow,bool,const QString& token,const QString& value){
+            submitted=value; attachment=path; upload=allow; submissionId=token;
+        });
     view.setPresets(choices,"analysis");
     mode->setCurrentIndex(1);
     require(!preset->isHidden() && preset->currentData()=="analysis" && selected.isEmpty(),"saved selection restored silently");
     prompt->setPlainText("Analyze");
     send->click();
     require(submitted=="analysis","Run captures selected policy");
+    view.setModelSettings({"vllm","qwen35-4b","http://127.0.0.1:8000/v1/chat/completions",false});
+    item<QPushButton>(view, "loomAiAddMaterial")->click();
+    auto* picker = view.findChild<QFileDialog*>();
+    const QString sample = "D:/sample.md";
+    QMetaObject::invokeMethod(picker, "fileSelected", Qt::DirectConnection, Q_ARG(QString,sample));
+    picker->reject();
+    require(item<QCheckBox>(view,"loomAiAllowMaterialUpload")->isHidden() && send->isEnabled(),
+            "message-only preset does not solicit an unused material grant");
+    send->click();
+    require(attachment.isEmpty() && !upload, "analysis delivers only the message to the controller");
+    view.acceptSend("a",submissionId);
+    require(item<QLabel>(view,"loomAiMaterial")->text().contains("sample.md"), "unused attachment stays in draft");
     preset->setCurrentIndex(0);
     QMetaObject::invokeMethod(preset,"activated",Q_ARG(int,0));
     require(conversation=="a" && selected=="materials","selected policy targets originating session");

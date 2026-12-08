@@ -13,7 +13,7 @@
 namespace loom_ai {
 class SessionController final : public QObject {
 public:
-    explicit SessionController(QString directory);
+    explicit SessionController(QString directory, std::shared_ptr<ModelDispatch> model = {});
     std::unique_ptr<QWidget> createPage();
     void bindTo(plugin_runtime::CancellationToken token);
     void attachAgent(plugin_runtime::ServiceRef<ports::AgentPort> agent, plugin_runtime::CancellationToken token);
@@ -40,6 +40,7 @@ private:
     void cancelSelected();
     void poll();
     void update(const std::shared_ptr<Run>& run, const ports::PublicUpdate& update);
+    void decide(const QString& action, bool allow);
     void finish(const std::shared_ptr<Run>& run);
     QString directory_;
     QString selected_;

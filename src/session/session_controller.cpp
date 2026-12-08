@@ -33,6 +33,18 @@ HistoryMaterial snapshot(const QString& path, bool allowed, const QString& endpo
 
 QString prefsFile(const QString& directory) { return QDir(directory).filePath("models.ini"); }
 bool usesEndpoint(const ui::ModelSettings& settings) { return settings.provider == "vllm"; }
+
+QString activityTitle(const QString& kind)
+{
+    static const QHash<QString, QString> titles{
+        {"approval_requested", QObject::tr("等待读取审批")}, {"tool_completed", QObject::tr("资料读取完成")},
+        {"tool_denied", QObject::tr("已拒绝读取")}, {"tool_cancelled", QObject::tr("读取已取消")},
+        {"tool_failed", QObject::tr("资料读取失败")}, {"tool_unavailable", QObject::tr("读取服务不可用")},
+        {"decision_allowed", QObject::tr("用户允许本次读取")}, {"decision_denied", QObject::tr("用户拒绝本次读取")},
+        {"agent_preset", QObject::tr("本轮 Agent 预设")}
+    };
+    return titles.value(kind, kind);
+}
 }
 
 struct SessionController::Run {
@@ -44,14 +56,16 @@ struct SessionController::Run {
     pr::CancellationSource stop;
     QString draft;
     ui::Approval approval;
+    QHash<QString, QString> approvalScopes;
     std::optional<ports::Task> pending;
     std::shared_ptr<ports::AgentReply> answer = std::make_shared<ports::AgentReply>();
     std::shared_ptr<ports::ModelReply> direct = std::make_shared<ports::ModelReply>();
     bool settling = false;
 };
 
-SessionController::SessionController(QString directory)
-    : model_(std::make_shared<ModelDispatch>()), presets_(std::make_shared<PresetConnection>([this] { render(); })),
+SessionController::SessionController(QString directory, std::shared_ptr<ModelDispatch> model)
+    : model_(model ? std::move(model) : std::make_shared<ModelDispatch>()),
+      presets_(std::make_shared<PresetConnection>([this] { render(); })),
       scheduler_(std::make_shared<pr::qt::QtScheduler>(this))
 {
     timer_.setInterval(20);
@@ -103,17 +117,7 @@ std::unique_ptr<QWidget> SessionController::createPage()
     connect(page_, &View::sendRequested, this, &SessionController::submit);
     connect(page_, &View::stopRequested, this, &SessionController::cancelSelected);
     connect(page_, &View::modelSettingsRequested, this, &SessionController::saveSettings);
-    connect(page_, &View::approvalRequested, this, [this](const QString& action, bool allow) {
-        auto run = runs_.value(selected_);
-        if (!run || !agent_ || agentLifetime_.isCancellationRequested() || run->approval.id != action) return;
-        bool accepted = false;
-        auto result = agent_->withService([&](ports::AgentPort& port) {
-            accepted = port.answer(run->admission.runId, action, allow);
-        });
-        if (!result.hasValue() || !accepted) showError(tr("此审批已失效"));
-        run->approval = {};
-        render();
-    });
+    connect(page_, &View::approvalRequested, this, &SessionController::decide);
     render();
     return view;
 }
@@ -232,8 +236,14 @@ void SessionController::render()
         for (const auto& item : turn.materials) prompt.references.append({item.name, QString::fromUtf8(item.content), item.materialId});
         messages.append(prompt);
         for (const auto& event : events_) {
-            if (event.runId == turn.runId && (event.kind.startsWith("tool_") || event.kind.startsWith("approval_")))
-                messages.append({ui::Message::Kind::Tool, event.kind, event.text, {}});
+            if (event.runId != turn.runId) continue;
+            if (event.kind == "agent_preset") {
+                const auto label = event.text == "analysis" ? tr("仅分析消息") :
+                                   event.text == "materials" ? tr("按需读取资料") : event.text;
+                messages.append({ui::Message::Kind::Tool, activityTitle(event.kind), label, {}});
+            } else if (event.kind.startsWith("tool_") || event.kind.startsWith("approval_") || event.kind.startsWith("decision_")) {
+                messages.append({ui::Message::Kind::Tool, activityTitle(event.kind), event.text, {}});
+            }
         }
         if (turn.status == "completed") {
             ui::Message answer{ui::Message::Kind::Assistant, turn.text, {}, {}};
@@ -269,33 +279,53 @@ void SessionController::showError(const QString& message)
 void SessionController::submit(const QString& text, const QString& path, bool upload, bool agentMode,
                                const QString& submissionId, const QString& presetId)
 {
-    if (stopping_ || !open_ || !historyReady_ || text.trimmed().isEmpty() || runs_.contains(selected_) || admitting_.contains(selected_)) return;
-    if (agentMode && (!agent_ || agentLifetime_.isCancellationRequested())) {
-        showError(tr("Agent 当前不可用。请选择直接问答或重新启用插件。")); return;
-    }
-    if (usesEndpoint(settings_) && !path.isEmpty() && !upload) { showError(tr("请确认本轮材料的发送范围")); return; }
     const QString before = selected_;
+    auto reject = [&](const QString& why = {}) {
+        if (page_) page_->rejectSend(before, submissionId);
+        if (!why.isEmpty()) showError(why);
+    };
+    if (submissionId.isEmpty() || stopping_ || !open_ || !historyReady_ || text.trimmed().isEmpty() ||
+        runs_.contains(before) || admitting_.contains(before)) return reject();
+    if (agentMode && (!agent_ || agentLifetime_.isCancellationRequested())) {
+        return reject(tr("Agent 当前不可用。请选择直接问答或重新启用插件。"));
+    }
+    const auto excerpt = page_ ? page_->submittedExcerpt(before, submissionId) : ui::HistoryExcerpt{};
+    const bool withExcerpt = !excerpt.runId.isEmpty();
+    const bool withMaterial = withExcerpt || !path.isEmpty();
+    if (withExcerpt && !path.isEmpty()) return reject(tr("每次可选择一个文件或一段历史回答"));
+    if (agentMode && presetId == "analysis" && withMaterial) return reject(tr("仅分析消息预设只接收本轮文字"));
+    if (usesEndpoint(settings_) && withMaterial && !upload) return reject(tr("请确认本轮材料的发送范围"));
     auto run = std::make_shared<Run>();
-    if (submissionId.isEmpty()) return;
     run->input = {before, submissionId, text, settings_.provider, settings_.model,
         usesEndpoint(settings_) ? settings_.endpoint : QStringLiteral("local:replay"), {}, agentMode ? "agent" : "direct"};
     run->settings = settings_;
     run->presetId = presetId;
     run->input.presetId = presetId;
-    for (const auto& turn : turns_) {
-        if (turn.status == "completed") {
-            run->previous.append({"user", turn.prompt, {}, {}});
-            run->previous.append({"assistant", turn.text, {}, {}});
+    if (withExcerpt) {
+        const auto source = std::find_if(turns_.cbegin(), turns_.cend(), [&](const HistoryTurn& turn) {
+            return turn.runId == excerpt.runId && turn.status == "completed";
+        });
+        const auto content = source == turns_.cend() ? QString{} : excerpt.textFrom(source->text);
+        if (content.isEmpty()) return reject(tr("这段历史引用已失效，请重新选择"));
+        const auto bytes = content.toUtf8();
+        if (bytes.size() > 4 * 1024 * 1024) return reject(tr("请选择不超过 4 MiB 的历史片段"));
+        run->input.materials.append({excerpt.materialName(), bytes, true, run->input.endpoint, {}, {}});
+    } else {
+        for (const auto& turn : turns_) {
+            if (turn.status == "completed") {
+                run->previous.append({"user", turn.prompt, {}, {}});
+                run->previous.append({"assistant", turn.text, {}, {}});
+            }
         }
     }
-    if (usesEndpoint(settings_) && std::any_of(turns_.begin(), turns_.end(), [&](const HistoryTurn& turn) {
+    if (!withExcerpt && usesEndpoint(run->settings) && std::any_of(turns_.begin(), turns_.end(), [&](const HistoryTurn& turn) {
         return turn.status == "completed" && (!turn.materials.isEmpty() || turn.endpoint != settings_.endpoint);
     })) {
         const bool include = page_ && QMessageBox::question(page_, tr("本轮历史范围"),
             tr("将本会话以前已完成的问答文字一并发送到 %1？选择否将只发送本轮输入。").arg(settings_.endpoint),
             QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
         if (!include) run->previous.clear();
-        if (stopping_ || selected_ != before || !historyReady_ || runs_.contains(before) || admitting_.contains(before)) return;
+        if (stopping_ || selected_ != before || !historyReady_ || runs_.contains(before) || admitting_.contains(before)) return reject();
     }
     admit(run, path, upload);
 }
@@ -399,9 +429,12 @@ void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> 
     } else if (!agent_ || agentLifetime_.isCancellationRequested()) {
         run->pending = pr::failedTask(pr::makeError(pr::ErrorCode::DependencyMissing, "Agent unavailable"));
     } else {
-        ports::RunInput input{id, run->input.prompt, baseline.materialIds, materials, run->stop.token()};
+        QVector<ports::Material> descriptions;
+        for (const auto& m : materials)
+            if (baseline.materialIds.contains(m.id)) descriptions.append({m.id, m.name, {}, m.sha256});
+        ports::RunInput input{id, run->input.prompt, baseline.materialIds, descriptions, run->stop.token()};
         auto updates = [this, run](const ports::PublicUpdate& event) { update(run, event); };
-        if (!run->presetId.isEmpty()) {
+        if (!run->presetId.isEmpty() && (run->presetId != "materials" || presets_->available())) {
             run->pending = presets_->start(run->presetId, input, delta, updates, run->answer);
         } else {
             run->pending = agent_->invoke([input, run, delta, updates](ports::AgentPort& port) {
@@ -413,7 +446,19 @@ void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> 
 
 void SessionController::update(const std::shared_ptr<Run>& run, const ports::PublicUpdate& event)
 {
-    lane_.post([this, run, event](HistoryLane::Storage& db) {
+    if (event.kind.startsWith("decision_") || event.id.startsWith("llm.decision/")) return;
+    auto canonical = event;
+    if (event.kind == "approval_requested") {
+        canonical.text = run->approvalScopes.value(event.id);
+        if (canonical.text.isEmpty()) canonical.text = model_->materialApprovalLabel(run->admission.runId, event.id);
+        if (canonical.text.isEmpty()) {
+            run->stop.requestCancel();
+            showError(tr("无法核实本次读取的资料范围"));
+            return;
+        }
+        run->approvalScopes.insert(event.id, canonical.text);
+    }
+    lane_.post([this, run, event = std::move(canonical)](HistoryLane::Storage& db) {
         const bool inserted = db->appendPublicEvent(run->admission.runId, event.id, event.kind, event.text);
         return [this, run, event, inserted] {
             if (!inserted || runs_.value(run->admission.conversationId) != run) return;
@@ -422,6 +467,39 @@ void SessionController::update(const std::shared_ptr<Run>& run, const ports::Pub
             if (selected_ == run->admission.conversationId) load(selected_);
         };
     }, [this, run](const QString& error) { run->stop.requestCancel(); showError(error); });
+}
+
+void SessionController::decide(const QString& action, bool allow)
+{
+    const auto run = runs_.value(selected_);
+    if (!run || !agent_ || agentLifetime_.isCancellationRequested() || run->approval.id != action) return;
+    const auto scope = run->approval.detail;
+    run->approval = {};
+    render();
+    lane_.post([this, run, action, allow, scope](HistoryLane::Storage& db) {
+        const auto id = run->admission.runId;
+        const auto kind = allow ? QStringLiteral("decision_allowed") : QStringLiteral("decision_denied");
+        const bool inserted = db->appendPublicEvent(id, "llm.decision/" + action, kind, scope);
+        return [this, run, action, allow, id, inserted] {
+            if (!inserted || run->settling || run->stop.token().isCancellationRequested() ||
+                !agent_ || agentLifetime_.isCancellationRequested()) return;
+            if (!model_->approveMaterial(id, action, allow) && allow) {
+                run->stop.requestCancel();
+                showError(tr("该资料读取许可已失效"));
+                return;
+            }
+            bool accepted = false;
+            const auto result = agent_->withService([&](ports::AgentPort& port) {
+                accepted = port.answer(id, action, allow);
+            });
+            if (!result.hasValue() || !accepted) {
+                model_->approveMaterial(id, action, false);
+                run->stop.requestCancel();
+                showError(tr("此审批已失效"));
+            }
+            if (selected_ == run->admission.conversationId) load(selected_);
+        };
+    }, [this, run](const QString& reason) { run->stop.requestCancel(); showError(reason); });
 }
 
 void SessionController::cancelSelected()

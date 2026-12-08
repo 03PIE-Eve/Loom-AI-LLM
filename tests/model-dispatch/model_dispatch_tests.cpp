@@ -56,6 +56,25 @@ static void materials(bool allow)
     QJsonObject result{{"role","tool"}, {"tool_call_id","call-1"}, {"content","snapshot body"}};
     step.continuation = {assistant, result};
     step.referencedMaterials = QStringList{"M"};
+    CHECK(!dispatch.generate(step, {}, output).tryResult()->hasValue() && invoked == 1);
+    auto metadata = mat;
+    metadata.bytes.clear();
+    CHECK(!dispatch.prepare("run", "bad", mat).hasValue());
+    CHECK(!dispatch.prepare("other-run", "read", metadata).hasValue());
+    metadata.sha256 = "forged";
+    CHECK(!dispatch.prepare("run", "bad", metadata).hasValue());
+    metadata.sha256 = mat.sha256;
+    auto ticket = dispatch.prepare("run", "read", metadata);
+    CHECK(ticket.hasValue() && !ticket.value().isEmpty());
+    CHECK(dispatch.materialApprovalLabel("run", "read").contains(QString::fromLatin1(mat.sha256)));
+    CHECK(!dispatch.prepare("run", "duplicate", metadata).hasValue());
+    CHECK(!dispatch.checkout("run", "read", ticket.value()).hasValue());
+    CHECK(!dispatch.approveMaterial("other-run", "read", true));
+    CHECK(dispatch.approveMaterial("run", "read", true));
+    CHECK(!dispatch.checkout("run", "read", "forged").hasValue());
+    auto snapshot = dispatch.checkout("run", "read", ticket.value());
+    CHECK(snapshot.hasValue() && snapshot.value().bytes == bytes);
+    CHECK(!dispatch.checkout("run", "read", ticket.value()).hasValue());
 
     auto forged = step;
     auto message = result; message["content"] = "unknown private bytes";

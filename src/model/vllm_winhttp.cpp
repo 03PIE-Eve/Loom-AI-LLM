@@ -1,7 +1,11 @@
 #include "transport.hpp"
 #include "stream_decoder.hpp"
+#include "model_catalog.hpp"
 
 #include <QCryptographicHash>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSet>
 #include <windows.h>
 #include <wincred.h>
 #include <winhttp.h>
@@ -39,10 +43,11 @@ ModelResult errorMessage(const QString& message) { return {ModelStatus::Failed, 
 ModelResult cancelledResult() { return {ModelStatus::Cancelled, {}, {}, {}}; }
 
 // WinHTTP owns outstanding send/read buffers up to the session unload event.
+enum class RequestKind { Chat, Catalog };
 class Transfer {
 public:
-    Transfer(QByteArray body, const Cancelled& stopped)
-        : body_(std::move(body)), stopped_(stopped) {}
+    Transfer(RequestKind kind, QByteArray body, const Cancelled& stopped)
+        : kind_(kind), body_(std::move(body)), stopped_(stopped) {}
     ~Transfer() {
         request_.reset();
         connection_.reset();
@@ -69,7 +74,8 @@ public:
         connection_.reset(WinHttpConnect(session_.get(), host.c_str(), static_cast<INTERNET_PORT>(endpoint.port(secure ? 443 : 80)), 0));
         if (!connection_) return GetLastError();
         const auto path = endpoint.path(QUrl::FullyEncoded).toStdWString();
-        request_.reset(WinHttpOpenRequest(connection_.get(), L"POST", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+        request_.reset(WinHttpOpenRequest(connection_.get(), kind_ == RequestKind::Chat ? L"POST" : L"GET",
+                                           path.c_str(), nullptr, WINHTTP_NO_REFERER,
                                            WINHTTP_DEFAULT_ACCEPT_TYPES, (secure ? WINHTTP_FLAG_SECURE : 0) | WINHTTP_FLAG_ESCAPE_DISABLE));
         if (!request_) return GetLastError();
         DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
@@ -83,7 +89,8 @@ public:
     }
 
     DWORD start(const QByteArray& key, DWORD& status) {
-        std::wstring headers = L"Content-Type: application/json\r\nAccept: text/event-stream";
+        std::wstring headers = kind_ == RequestKind::Chat ? L"Content-Type: application/json\r\nAccept: text/event-stream"
+                                                          : L"Accept: application/json";
         if (!key.isEmpty()) {
             headers.append(L"\r\nAuthorization: Bearer ");
             headers.append(key.begin(), key.end());
@@ -95,7 +102,7 @@ public:
         if (stopped_ && stopped_()) return ERROR_CANCELLED;
         const auto size = static_cast<DWORD>(body_.size());
         DWORD error = wait(WinHttpSendRequest(request_.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
-                             body_.data(), size, size, reinterpret_cast<DWORD_PTR>(this)));
+                             size ? body_.data() : nullptr, size, size, reinterpret_cast<DWORD_PTR>(this)));
         if (error) return error;
         error = wait(WinHttpReceiveResponse(request_.get(), nullptr));
         if (error) return error;
@@ -129,6 +136,7 @@ private:
         }
     }
 
+    RequestKind kind_;
     QByteArray body_;
     const Cancelled& stopped_;
     InternetHandle session_{nullptr, WinHttpCloseHandle}, connection_{nullptr, WinHttpCloseHandle}, request_{nullptr, WinHttpCloseHandle};
@@ -141,6 +149,24 @@ ModelResult transferError(DWORD code)
 {
     if (code == ERROR_CANCELLED) return cancelledResult();
     return errorMessage(QStringLiteral("Model connection failed (WinHTTP %1).").arg(code));
+}
+
+ModelResult beginRequest(Transfer& transfer, const QUrl& target, const QUrl& credentialEndpoint,
+                         const std::optional<QByteArray>& keyOverride)
+{
+    CREDENTIALW* raw = nullptr;
+    if (!keyOverride && !CredReadW(credentialTarget(credentialEndpoint).c_str(), CRED_TYPE_GENERIC, 0, &raw)
+        && GetLastError() != ERROR_NOT_FOUND) return errorMessage(QStringLiteral("Could not check the local model credential."));
+    Credential credential(raw);
+    const QByteArray key = raw ? QByteArray::fromRawData(reinterpret_cast<const char*>(raw->CredentialBlob),
+                                                        static_cast<int>(raw->CredentialBlobSize))
+                               : keyOverride.value_or(QByteArray{});
+    if ((raw || !key.isEmpty()) && !validKey(key)) return errorMessage(QStringLiteral("Invalid model credential."));
+    if (const auto error = transfer.open(target)) return transferError(error);
+    DWORD status = 0;
+    if (const auto error = transfer.start(key, status)) return transferError(error);
+    if (status != 200) return errorMessage(QStringLiteral("Model endpoint returned HTTP %1.").arg(status));
+    return {ModelStatus::Completed, {}, {}, {}};
 }
 }
 
@@ -186,21 +212,9 @@ ModelResult detail::streamVllm(const QUrl& endpoint, QByteArray body, const Canc
 {
     if (stopped && stopped()) return cancelledResult();
     if (!isLocalModelEndpoint(endpoint)) return errorMessage(QStringLiteral("The vLLM endpoint must use loopback."));
-    CREDENTIALW* raw = nullptr;
-    if (!CredReadW(credentialTarget(endpoint).c_str(), CRED_TYPE_GENERIC, 0, &raw) && GetLastError() != ERROR_NOT_FOUND)
-        return errorMessage(QStringLiteral("Could not check the local model credential."));
-    Credential credential(raw);
-    QByteArray key;
-    if (raw) {
-        key = QByteArray::fromRawData(reinterpret_cast<const char*>(raw->CredentialBlob), static_cast<int>(raw->CredentialBlobSize));
-        if (!validKey(key)) return errorMessage(QStringLiteral("Invalid stored model credential."));
-    }
-    Transfer transfer(std::move(body), stopped);
-    if (const auto error = transfer.open(endpoint)) return transferError(error);
-    DWORD status = 0;
-    if (const auto error = transfer.start(key, status)) return transferError(error);
-    credential.reset();
-    if (status != 200) return errorMessage(QStringLiteral("Model endpoint returned HTTP %1.").arg(status));
+    Transfer transfer(RequestKind::Chat, std::move(body), stopped);
+    const auto started = beginRequest(transfer, endpoint, endpoint, std::nullopt);
+    if (started.status != ModelStatus::Completed) return started;
     StreamDecoder stream(delta);
     while (!stream.finished()) {
         if (stopped && stopped()) return cancelledResult();
@@ -210,5 +224,49 @@ ModelResult detail::streamVllm(const QUrl& endpoint, QByteArray body, const Canc
     }
     if (stopped && stopped()) return cancelledResult();
     return stream.result();
+}
+
+QUrl modelCatalogEndpoint(const QUrl& chatEndpoint)
+{
+    if (!isLocalModelEndpoint(chatEndpoint)) return {};
+    const QString suffix = QStringLiteral("/v1/chat/completions");
+    auto encoded = chatEndpoint.toEncoded();
+    if (!encoded.endsWith(suffix.toLatin1())) return {};
+    encoded.chop(suffix.size());
+    return QUrl::fromEncoded(encoded + "/v1/models", QUrl::StrictMode);
+}
+
+ModelCatalogResult discoverLocalModels(const QUrl& chatEndpoint, const std::optional<QByteArray>& keyOverride,
+                                       const Cancelled& stopped)
+{
+    const auto endpoint = modelCatalogEndpoint(chatEndpoint);
+    if (endpoint.isEmpty()) return {ModelStatus::Failed, QStringLiteral("请填写本机回环 /v1/chat/completions 端点。"), {}};
+    if (stopped && stopped()) return {ModelStatus::Cancelled, {}, {}};
+    Transfer transfer(RequestKind::Catalog, {}, stopped);
+    const auto started = beginRequest(transfer, endpoint, chatEndpoint, keyOverride);
+    if (started.status != ModelStatus::Completed) return {started.status, started.error, {}};
+    QByteArray response;
+    for (;;) {
+        QByteArray bytes;
+        if (const auto error = transfer.read(bytes)) {
+            const auto failed = transferError(error);
+            return {failed.status, failed.error, {}};
+        }
+        if (bytes.isEmpty()) break;
+        if (response.size() + bytes.size() > 1024 * 1024)
+            return {ModelStatus::Failed, QStringLiteral("模型目录超过 1 MiB。"), {}};
+        response += bytes;
+    }
+    if (stopped && stopped()) return {ModelStatus::Cancelled, {}, {}};
+    const auto data = QJsonDocument::fromJson(response).object().value("data");
+    if (!data.isArray()) return {ModelStatus::Failed, QStringLiteral("服务返回的模型目录格式无效。"), {}};
+    QStringList models;
+    QSet<QString> seen;
+    for (const auto& model : data.toArray()) {
+        const auto id = model.toObject().value("id").toString();
+        if (id.trimmed().isEmpty()) return {ModelStatus::Failed, QStringLiteral("模型目录缺少有效的模型 ID。"), {}};
+        if (!seen.contains(id)) { seen.insert(id); models.append(id); }
+    }
+    return {ModelStatus::Completed, {}, models};
 }
 }
