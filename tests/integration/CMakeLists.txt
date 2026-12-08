@@ -37,7 +37,8 @@ if(BUILD_TESTING)
         add_test(NAME ai.installed_four_packages_vllm_tool COMMAND loom_ai_installed_test ${installed_inputs} live-tool)
         add_test(NAME ai.installed_four_packages_vllm_plan COMMAND loom_ai_installed_test ${installed_inputs} live-plan)
         add_test(NAME ai.installed_llm_vllm_summary COMMAND loom_ai_installed_test ${installed_inputs} live-summary)
-        set_tests_properties(ai.installed_llm_vllm ai.installed_four_packages_vllm_tool
+        add_test(NAME ai.installed_llm_vllm_catalog COMMAND loom_ai_installed_test ${installed_inputs} live-catalog)
+        set_tests_properties(ai.installed_llm_vllm ai.installed_llm_vllm_catalog ai.installed_four_packages_vllm_tool
             ai.installed_four_packages_vllm_plan ai.installed_llm_vllm_summary
             PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 115)
     endif()

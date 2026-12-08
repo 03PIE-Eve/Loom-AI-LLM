@@ -6,6 +6,8 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QEventLoop>
+#include <QTimer>
 #include <QFileDialog>
 #include <QFile>
 #include <QInputDialog>
@@ -374,6 +376,46 @@ void presetFlow(WorkbenchView& view)
     require(preset->isHidden() && send->isEnabled(),"legacy Agent without optional interface is usable");
 }
 
+void historySearchScope(WorkbenchView& view)
+{
+    const QVector<WorkspaceSummary> groups{{"g", "Project"}};
+    view.setWorkspaces(groups, "g", false);
+    item<QPushButton>(view, "loomAiHistorySearch")->click();
+    auto* dialog = item<QDialog>(view, "loomAiHistorySearchDialog");
+    auto* query = item<QLineEdit>(*dialog, "loomAiHistoryQuery");
+    auto* list = item<QListWidget>(*dialog, "loomAiHistoryHits");
+    const QVector<HistorySearchHit> hits{{"c", "r", "visible title", "result", false}};
+    auto request = [&](const QString& term) {
+        QString token;
+        QEventLoop loop;
+        QObject::connect(&view, &WorkbenchView::historySearchRequested, &loop, [&](const QString& id, const QString& text) {
+            if (text == term) { token = id; loop.quit(); }
+        });
+        query->setText(term);
+        QTimer::singleShot(1500, &loop, &QEventLoop::quit);
+        loop.exec();
+        require(!token.isEmpty(), "content query missing after debounce");
+        return token;
+    };
+    const auto first = request("one");
+    view.setHistorySearchResults(first, hits);
+    require(list->count() == 1, "current content hit not displayed");
+    const auto second = request("two");
+    view.setHistorySearchResults(first, hits);
+    require(list->count() == 0, "obsolete content query repopulated the list");
+    view.setHistorySearchResults(second, hits);
+    require(list->count() == 1, "updated content query lost");
+    view.setWorkspaces(groups, {}, false);
+    require(!dialog->isVisible(), "scope change retained old hits");
+    view.setHistorySearchResults(second, hits);
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    item<QPushButton>(view, "loomAiHistorySearch")->click();
+    auto* reopened = item<QDialog>(view, "loomAiHistorySearchDialog");
+    view.setHistorySearchResults(second, hits);
+    require(item<QListWidget>(*reopened, "loomAiHistoryHits")->count() == 0, "old result delivered to a new window");
+    reopened->reject();
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -392,6 +434,7 @@ int main(int argc, char* argv[])
     QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     modelSettingsFlow(view);
     presetFlow(view);
+    historySearchScope(view);
     std::cout << "workbench interactions passed\n";
     return EXIT_SUCCESS;
 }

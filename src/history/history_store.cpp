@@ -52,6 +52,7 @@ public:
         check(db_, sqlite3_bind_blob(stmt_, index, value.constData(), value.size(), SQLITE_TRANSIENT));
     }
     void bind(int index, qint64 value) { check(db_, sqlite3_bind_int64(stmt_, index, value)); }
+    void bindNull(int index) { check(db_, sqlite3_bind_null(stmt_, index)); }
     bool next()
     {
         const int result = sqlite3_step(stmt_);
@@ -178,6 +179,43 @@ CREATE TABLE conversation_summaries(conversation TEXT PRIMARY KEY REFERENCES con
 PRAGMA user_version=6;
 )sql";
 
+constexpr const char* WorkspacesMigration = R"sql(
+CREATE TABLE workspaces(id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL UNIQUE);
+ALTER TABLE conversations ADD COLUMN workspace TEXT REFERENCES workspaces(id) ON DELETE SET NULL;
+ALTER TABLE first_submissions ADD COLUMN initial_workspace TEXT NOT NULL DEFAULT '';
+CREATE INDEX workspace_conversations ON conversations(workspace);
+CREATE INDEX task_runs ON runs(task);
+PRAGMA user_version=7;
+)sql";
+
+void bindWorkspaceFilter(Statement& statement, int index, const std::optional<QString>& workspace)
+{
+    if (workspace) statement.bind(index, *workspace);
+    else statement.bindNull(index);
+}
+
+HistoryConversation conversationRecord(const Statement& row)
+{
+    return {row.string(0), row.string(1), row.number(2) != 0, row.number(3) != 0,
+            row.string(4), row.string(5), row.string(6)};
+}
+
+QString matchSnippet(QString text, const QString& needle)
+{
+    text = text.simplified();
+    const int match = text.indexOf(needle, 0, Qt::CaseInsensitive);
+    if (match < 0) return {};
+    constexpr int excerptLength = 158; // Allow two additional ellipsis characters.
+    int begin = qMax(0, match - qMax(0, (excerptLength - needle.size()) / 2));
+    int end = qMin(text.size(), begin + excerptLength);
+    if (text.at(begin).isLowSurrogate()) ++begin;
+    if (text.at(end - 1).isHighSurrogate()) --end;
+    auto excerpt = text.mid(begin, end - begin);
+    if (begin > 0) excerpt.prepend(QChar(0x2026));
+    if (end < text.size()) excerpt.append(QChar(0x2026));
+    return excerpt;
+}
+
 qint64 scalar(sqlite3* db, const char* query)
 {
     Statement statement(db, query);
@@ -255,13 +293,14 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
     if (version == 0 && application == 0 && scalar(db, "SELECT count(*) FROM sqlite_schema") == 0) {
         execute(db, Schema);
     } else {
-        require(version >= 1 && version <= 6 && application == 1280266061, "Unsupported history database");
+        require(version >= 1 && version <= 7 && application == 1280266061, "Unsupported history database");
     }
     if (version < 2) execute(db, CatalogMigration);
     if (version < 3) execute(db, UsageMigration);
     if (version < 4) execute(db, PresetMigration);
     if (version < 5) execute(db, PlanProgressMigration);
     if (version < 6) execute(db, SummaryMigration);
+    if (version < 7) execute(db, WorkspacesMigration);
     execute(db, "INSERT INTO events(run,kind,text) SELECT id,'interrupted','' FROM runs"
                 " WHERE status IN ('running','cancelling');"
                 "UPDATE runs SET status='interrupted' WHERE status IN ('running','cancelling');");
@@ -270,13 +309,65 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
 
 HistoryStore::~HistoryStore() = default;
 
-QString HistoryStore::createConversation(const QString& title)
+QString HistoryStore::createWorkspace(const QString& name)
+{
+    const auto label = name.trimmed();
+    require(!label.isEmpty(), "Workspace requires a name");
+    const auto id = newId();
+    Statement insert(database_->handle, "INSERT INTO workspaces(id,name) VALUES(?,?)");
+    insert.bind(1, id);
+    insert.bind(2, label);
+    insert.next();
+    return id;
+}
+
+QVector<HistoryWorkspace> HistoryStore::workspaces() const
+{
+    Statement query(database_->handle, "SELECT id,name FROM workspaces ORDER BY rowid");
+    QVector<HistoryWorkspace> result;
+    while (query.next()) result.push_back({query.string(0), query.string(1)});
+    return result;
+}
+
+void HistoryStore::renameWorkspace(const QString& id, const QString& name)
+{
+    const auto label = name.trimmed();
+    require(!label.isEmpty(), "Workspace requires a name");
+    auto* db = database_->handle;
+    Statement update(db, "UPDATE workspaces SET name=? WHERE id=?");
+    update.bind(1, label);
+    update.bind(2, id);
+    update.next();
+    require(sqlite3_changes(db) == 1, "Unknown workspace");
+}
+
+void HistoryStore::removeWorkspace(const QString& id)
+{
+    auto* db = database_->handle;
+    Statement remove(db, "DELETE FROM workspaces WHERE id=?");
+    remove.bind(1, id);
+    remove.next();
+    require(sqlite3_changes(db) == 1, "Unknown workspace");
+}
+
+void HistoryStore::moveConversation(const QString& id, const QString& workspaceId)
+{
+    auto* db = database_->handle;
+    Statement update(db, "UPDATE conversations SET workspace=NULLIF(?, '') WHERE id=?");
+    update.bind(1, workspaceId);
+    update.bind(2, id);
+    update.next();
+    require(sqlite3_changes(db) == 1, "Unknown conversation");
+}
+
+QString HistoryStore::createConversation(const QString& title, const QString& workspaceId)
 {
     require(!title.trimmed().isEmpty(), "Conversation requires a title");
     const auto id = newId();
-    Statement insert(database_->handle, "INSERT INTO conversations(id,title) VALUES(?,?)");
+    Statement insert(database_->handle, "INSERT INTO conversations(id,title,workspace) VALUES(?,?,NULLIF(?, ''))");
     insert.bind(1, id);
     insert.bind(2, title);
+    insert.bind(3, workspaceId);
     insert.next();
     return id;
 }
@@ -286,18 +377,55 @@ QVector<HistoryConversation> HistoryStore::conversations() const
     return searchConversations({}, false);
 }
 
-QVector<HistoryConversation> HistoryStore::searchConversations(const QString& title, bool archived) const
+std::optional<HistoryConversation> HistoryStore::conversation(const QString& id) const
+{
+    Statement query(database_->handle, "SELECT id,title,pinned,archived,source_run,preferred_preset,workspace"
+                                       " FROM conversations WHERE id=?");
+    query.bind(1, id);
+    return query.next() ? std::optional<HistoryConversation>{conversationRecord(query)} : std::nullopt;
+}
+
+QVector<HistoryConversation> HistoryStore::searchConversations(const QString& title, bool archived,
+                                                               std::optional<QString> workspace) const
 {
     QVector<HistoryConversation> result;
-    Statement query(database_->handle, "SELECT id,title,pinned,archived,source_run,preferred_preset FROM conversations"
-                                       " WHERE archived=? ORDER BY pinned DESC,rowid DESC");
+    Statement query(database_->handle, R"sql(SELECT id,title,pinned,archived,source_run,preferred_preset,workspace
+        FROM conversations WHERE archived=?1 AND (?2 IS NULL OR ifnull(workspace, '')=?2)
+        ORDER BY pinned DESC,rowid DESC)sql");
     query.bind(1, qint64(archived));
+    bindWorkspaceFilter(query, 2, workspace);
     const auto needle = title.trimmed();
     while (query.next()) {
         const auto label = query.string(1);
         if (needle.isEmpty() || label.contains(needle, Qt::CaseInsensitive))
-            result.push_back({query.string(0), label, query.number(2) != 0, query.number(3) != 0,
-                              query.string(4), query.string(5)});
+            result.push_back(conversationRecord(query));
+    }
+    return result;
+}
+
+QVector<HistorySearchHit> HistoryStore::searchMessages(const QString& literal, bool archived,
+                                                      std::optional<QString> workspace) const
+{
+    QVector<HistorySearchHit> result;
+    const auto needle = literal.simplified();
+    if (needle.isEmpty()) return result;
+    constexpr int limit = 100;
+    Statement query(database_->handle, R"sql(SELECT c.id,c.title,c.workspace,r.id,
+        CASE WHEN r.rowid=(SELECT min(first.rowid) FROM runs first WHERE first.task=r.task) THEN t.prompt END,
+        CASE WHEN r.status='completed' THEN r.text END
+        FROM runs r JOIN tasks t ON t.id=r.task JOIN conversations c ON c.id=r.conversation
+        WHERE c.archived=?1 AND (?2 IS NULL OR ifnull(c.workspace, '')=?2)
+        ORDER BY r.rowid DESC)sql");
+    query.bind(1, qint64(archived));
+    bindWorkspaceFilter(query, 2, workspace);
+    while (result.size() < limit && query.next()) {
+        auto append = [&](int column, HistorySearchKind kind) {
+            const auto snippet = matchSnippet(query.string(column), needle);
+            if (!snippet.isEmpty()) result.push_back({query.string(0), query.string(1), query.string(2),
+                                                      query.string(3), snippet, kind});
+        };
+        append(4, HistorySearchKind::Prompt);
+        if (result.size() < limit) append(5, HistorySearchKind::Answer);
     }
     return result;
 }
@@ -350,14 +478,14 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
 {
     auto* db = database_->handle;
     Transaction transaction(db);
-    Statement source(db, R"sql(SELECT r.conversation,r.rowid,c.title,t.preset FROM runs r
+    Statement source(db, R"sql(SELECT r.conversation,r.rowid,c.title,t.preset,c.workspace FROM runs r
         JOIN conversations c ON c.id=r.conversation JOIN tasks t ON t.id=r.task WHERE r.id=? AND r.status='completed')sql");
     source.bind(1, completedRunId);
     require(source.next(), "A branch requires a completed turn");
     const auto sourceId = source.string(0);
     const auto through = source.number(1);
     const auto branchTitle = title.trimmed().isEmpty() ? QStringLiteral("%1 · 分支").arg(source.string(2)) : title.trimmed();
-    const auto branch = createConversation(branchTitle);
+    const auto branch = createConversation(branchTitle, source.string(4));
     Statement lineage(db, "UPDATE conversations SET source_run=?,preferred_preset=? WHERE id=?");
     lineage.bind(1, completedRunId);
     lineage.bind(2, source.string(3));
@@ -422,17 +550,19 @@ HistoryAdmission HistoryStore::submit(const HistorySubmission& input)
     const auto hash = fingerprint(input);
     QString conversation = input.conversationId;
     if (conversation.isEmpty()) {
-        Statement previous(db, "SELECT conversation FROM first_submissions WHERE request_key=?");
+        Statement previous(db, "SELECT conversation,initial_workspace FROM first_submissions WHERE request_key=?");
         previous.bind(1, input.requestKey);
         if (previous.next()) {
+            require(previous.string(1) == input.workspaceId, "Request key already used in a different workspace");
             conversation = previous.string(0);
         } else {
             auto title = input.prompt.simplified().left(64);
             if (title.at(title.size() - 1).isHighSurrogate()) title.chop(1);
-            conversation = createConversation(title);
-            Statement link(db, "INSERT INTO first_submissions(request_key,conversation) VALUES(?,?)");
+            conversation = createConversation(title, input.workspaceId);
+            Statement link(db, "INSERT INTO first_submissions(request_key,conversation,initial_workspace) VALUES(?,?,?)");
             link.bind(1, input.requestKey);
             link.bind(2, conversation);
+            link.bind(3, input.workspaceId);
             link.next();
         }
     }

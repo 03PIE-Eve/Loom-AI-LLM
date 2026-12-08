@@ -136,18 +136,19 @@ void WorkbenchView::buildPage()
     newSession_ = new QPushButton(tr("新建会话"), sidebar);
     newSession_->setObjectName(QStringLiteral("loomAiNew"));
     navigation->addWidget(newSession_);
+    buildWorkspaceSelector(*navigation, sidebar);
     auto* search = sessionSearch_ = new QLineEdit(sidebar);
     search->setObjectName("loomAiCatalogSearch");
     search->setPlaceholderText(tr("搜索会话标题"));
     search->setAccessibleName(tr("搜索会话标题"));
     search->setClearButtonEnabled(true);
     navigation->addWidget(search);
-    auto* archived = new QCheckBox(tr("已归档"), sidebar);
+    auto* archived = archivedSessions_ = new QCheckBox(tr("已归档"), sidebar);
     archived->setObjectName("loomAiCatalogArchived");
     navigation->addWidget(archived);
     auto filter = [this, search, archived] { emit catalogFilterRequested(search->text(), archived->isChecked()); };
     connect(search, &QLineEdit::textChanged, this, filter);
-    connect(archived, &QCheckBox::toggled, this, filter);
+    connect(archived, &QCheckBox::toggled, this, [this, filter] { closeHistorySearch(); filter(); });
     sessions_ = new QListWidget(sidebar);
     sessions_->setObjectName(QStringLiteral("loomAiSessions"));
     sessions_->setAccessibleName(tr("会话历史"));
@@ -279,6 +280,7 @@ void WorkbenchView::sessionMenu(const QPoint& point)
     });
     connect(pin, &QAction::triggered, this, [this, id, pinned] { emit pinSessionRequested(id, !pinned); });
     connect(archive, &QAction::triggered, this, [this, id, archived] { emit archiveSessionRequested(id, !archived); });
+    appendWorkspaceMoves(*menu, id, item->data(Qt::UserRole + 4).toString());
     menu->popup(sessions_->viewport()->mapToGlobal(point));
 }
 
@@ -442,14 +444,14 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
     connect(sendShortcut, &QShortcut::activated, this, &WorkbenchView::submit);
 }
 
-void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const QString& activeId)
+void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const QString& activeId, const QString& activeTitle)
 {
     const bool changed = activeId_ != activeId;
     activeId_ = activeId;
     const QSignalBlocker sidebarBlocker(sessions_);
     while (sessions_->count() > sessions.size()) delete sessions_->takeItem(sessions_->count() - 1);
     while (sessions_->count() < sessions.size()) new QListWidgetItem(sessions_);
-    title_->setText(tr("新会话"));
+    title_->setText(activeTitle.isEmpty() ? tr("新会话") : activeTitle);
     QListWidgetItem* selected = nullptr;
     for (int row = 0; row < sessions.size(); ++row) {
         const auto& session = sessions.at(row);
@@ -461,6 +463,7 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
         item->setData(Qt::UserRole + 1, displayTitle);
         item->setData(Qt::UserRole + 2, session.pinned);
         item->setData(Qt::UserRole + 3, session.archived);
+        item->setData(Qt::UserRole + 4, session.workspaceId);
         item->setToolTip(displayTitle);
         if (session.id == activeId_) {
             title_->setText(displayTitle);
@@ -631,6 +634,9 @@ void WorkbenchView::updateControls()
     upload_->setText(tr("允许本轮将所选资料发送至本机模型 %1").arg(modelSettings_.endpoint));
     openHistory_->setVisible(historyRequired_);
     newSession_->setEnabled(!historyRequired_);
+    workspaceSelector_->setEnabled(!historyRequired_);
+    workspaceActions_->setEnabled(!historyRequired_);
+    historySearch_->setEnabled(!historyRequired_);
     prompt_->setEnabled(!historyRequired_);
     addMaterial_->setEnabled(!historyRequired_);
     mode_->setEnabled(agentAvailable_ && !running_ && !historyRequired_);
@@ -787,7 +793,7 @@ TranscriptEntry WorkbenchView::addMessage(const Message& message, int index)
         body->setMaximumWidth(qBound(48, width, 680));
         auto* text = plainLabel(message.text, body);
         parts->addWidget(text);
-        entry = {QStringLiteral("question-%1").arg(index), HistoryExcerpt::displayText(message.text), text, true};
+        entry = {QStringLiteral("question-") + (message.runId.isEmpty() ? QString::number(index) : message.runId), HistoryExcerpt::displayText(message.text), text, true};
     } else if (message.kind == Message::Kind::Assistant) {
         PlanChecklist* checklist = nullptr;
         bool displayedByChecklist = false;

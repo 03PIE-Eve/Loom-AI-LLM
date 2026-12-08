@@ -10,6 +10,10 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFontDatabase>
+#include <QInputDialog>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMenu>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QLabel>
@@ -246,6 +250,65 @@ void exerciseLive(const Inputs& input, const QString& root)
             && answersWith(host, QStringLiteral("quartz")) == 1;
     }, "the isolated installed LLM did not receive the expected local vLLM response", 45000);
     host.capture(QDir(input.evidence).absoluteFilePath(QStringLiteral("vllm-llm-only.png")));
+    host.close();
+}
+
+void exerciseLiveCatalog(const Inputs& input, const QString& root, bool reopen)
+{
+    const QDir trial(root);
+    InstalledHost host(input.runtime, trial.absoluteFilePath(QStringLiteral("workspace")));
+    if (!reopen) {
+        install(host, input.llmPackage, llm);
+        host.configureHistory(prepareHistory(trial, QStringLiteral("vllm")));
+    }
+    host.showChat();
+    waitForDirectOnly(host);
+    const auto name = QStringLiteral("Quartz notebook");
+    auto* workspace = control<QComboBox>(host, "loomAiWorkspace");
+    if (!reopen) {
+        until([&] { return workspace->isEnabled(); }, "workspace catalog did not open");
+        control<QPushButton>(host, "loomAiWorkspaceActions")->click();
+        auto* action = host.chat()->findChild<QAction*>("loomAiCreateWorkspace");
+        verify(action != nullptr, "workspace creation action missing");
+        action->trigger();
+        auto* dialog = control<QInputDialog>(host, "loomAiWorkspaceName");
+        dialog->setTextValue(name);
+        dialog->accept();
+        for (auto* menu : host.chat()->findChildren<QMenu*>()) menu->close();
+        until([&] { return workspace->currentText() == name; }, "created workspace not selected");
+        auto* prompt = control<QPlainTextEdit>(host, "loomAiPrompt");
+        prompt->setPlainText(QStringLiteral("Reply with the single English word quartz."));
+        auto* send = control<QPushButton>(host, "loomAiSend");
+        until([&] { return send->isEnabled(); }, "new workspace did not accept first prompt");
+        send->click();
+        until([&] { return answersWith(host, "quartz") == 1 && control<QPushButton>(host, "loomAiStop")->isHidden(); },
+              "no completed local model answer in the named workspace", 45000);
+    }
+    until([&] { return workspace->currentText() == name && control<QListWidget>(host, "loomAiSessions")->count() == 1; },
+          "workspace or membership did not survive admission/reopen");
+    control<QPushButton>(host, "loomAiNew")->click();
+    until([&] { return answersWith(host, "quartz") == 0; }, "scratch conversation did not clear the transcript");
+    control<QPushButton>(host, "loomAiHistorySearch")->click();
+    control<QLineEdit>(host, "loomAiHistoryQuery")->setText("quartz");
+    auto* hits = control<QListWidget>(host, "loomAiHistoryHits");
+    until([&] { return hits->count() == 2; }, "expected searchable question and answer");
+    auto* item = hits->item(1);
+    verify(item->data(Qt::UserRole + 2).toBool(), "second result should be the completed answer");
+    const auto answerId = item->data(Qt::UserRole + 1).toString();
+    verify(QMetaObject::invokeMethod(hits, "itemActivated", Q_ARG(QListWidgetItem*, item)),
+           "cannot open installed history hit");
+    until([&] { return answersWith(host, "quartz") == 1 &&
+                       control<QComboBox>(host, "loomAiOutline")->currentData() == answerId; },
+          "history search did not navigate to the original model answer");
+    if (reopen) {
+        workspace->setCurrentIndex(1);
+        QMetaObject::invokeMethod(workspace, "activated", Q_ARG(int, 1));
+        until([&] { return control<QListWidget>(host, "loomAiSessions")->count() == 0; }, "workspace filter leaked a conversation");
+        control<QPushButton>(host, "loomAiHistorySearch")->click();
+        control<QLineEdit>(host, "loomAiHistoryQuery")->setText("quartz");
+        until([&] { return control<QLabel>(host, "loomAiHistorySearchStatus")->text() == QStringLiteral("没有匹配的消息"); },
+              "search included messages outside the selected workspace");
+    }
     host.close();
 }
 
@@ -527,12 +590,12 @@ int main(int argc, char** argv)
     try {
         auto arguments = app.arguments().mid(1);
         verify(arguments.size() == 6 || arguments.size() == 7 || arguments.size() == 8,
-            "usage: loom_ai_installed_test runtime llm agent harness materials evidence [live|live-tool|live-plan|live-summary]");
+            "usage: loom_ai_installed_test runtime llm agent harness materials evidence [live|live-tool|live-plan|live-summary|live-catalog]");
         const Inputs input{arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5]};
         if (arguments.size() <= 7) {
             const auto live = arguments.size() == 7 ? arguments.takeLast() : QString{};
             verify(live.isEmpty() || live == QStringLiteral("live") || live == QStringLiteral("live-tool")
-                || live == QStringLiteral("live-plan") || live == QStringLiteral("live-summary"),
+                || live == QStringLiteral("live-plan") || live == QStringLiteral("live-summary") || live == QStringLiteral("live-catalog"),
                 "unknown optional integration mode");
             verify(QDir().mkpath(input.evidence), "cannot create screenshot directory");
             QTemporaryDir runtimeCopy;
@@ -544,6 +607,7 @@ int main(int argc, char** argv)
             arguments[0] = runtimeCopy.path();
             if (!live.isEmpty()) {
                 child(arguments, live, trial.path());
+                if (live == QStringLiteral("live-catalog")) child(arguments, QStringLiteral("reopen-catalog"), trial.path());
                 if (live == QStringLiteral("live-plan")) child(arguments, QStringLiteral("reopen-plan"), trial.path());
                 if (live == QStringLiteral("live-summary")) child(arguments, QStringLiteral("reopen-summary"), trial.path());
                 return 0;
@@ -570,6 +634,8 @@ int main(int argc, char** argv)
         else if (phase == QStringLiteral("reopen")) exerciseReopen(input, root);
         else if (phase == QStringLiteral("reverse")) exerciseReverse(input, root);
         else if (phase == QStringLiteral("live")) exerciseLive(input, root);
+        else if (phase == QStringLiteral("live-catalog")) exerciseLiveCatalog(input, root, false);
+        else if (phase == QStringLiteral("reopen-catalog")) exerciseLiveCatalog(input, root, true);
         else if (phase == QStringLiteral("live-tool")) exerciseLiveTool(input, root);
         else if (phase == QStringLiteral("live-plan")) exerciseLivePlan(input, root);
         else if (phase == QStringLiteral("reopen-plan")) exercisePlanReopen(input, root);

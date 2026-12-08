@@ -76,27 +76,14 @@ std::unique_ptr<QWidget> SessionController::createPage()
 {
     auto view = std::make_unique<View>();
     page_ = view.get();
+    view->setCatalogFilter(filter_.title, filter_.archived);
     summaries_.bind(page_);
     connect(page_, &View::openHistoryRequested, this, [this] {
         if (!page_ || stopping_) return;
         auto dir = QFileDialog::getExistingDirectory(page_, tr("选择会话历史目录"), directory_);
         if (!dir.isEmpty()) openDirectory(dir);
     });
-    connect(page_, &View::sessionRequested, this, [this](const QString& id) { load(id); });
-    connect(page_, &View::newSessionRequested, this, [this] { load({}); });
-    connect(page_, &View::renameSessionRequested, this, [this](const QString& id, const QString& title) {
-        catalog({CatalogAction::Rename, id, title, false});
-    });
-    connect(page_, &View::pinSessionRequested, this, [this](const QString& id, bool enabled) {
-        catalog({CatalogAction::Pin, id, {}, enabled});
-    });
-    connect(page_, &View::archiveSessionRequested, this, [this](const QString& id, bool enabled) {
-        catalog({CatalogAction::Archive, id, {}, enabled});
-    });
-    connect(page_, &View::catalogFilterRequested, this, [this](const QString& title, bool archived) {
-        filter_ = {title, archived}; catalog({});
-    });
-    connect(page_, &View::branchRequested, this, [this](const QString& id) { catalog({CatalogAction::Branch, id}); });
+    bindCatalog(page_);
     connect(page_, &View::retryRequested, this, &SessionController::retry);
     connect(page_, &View::planStepCheckRequested, this,
             [this](const QString& conversation, const QString& id, const QString& step, bool checked) {
@@ -133,20 +120,28 @@ void SessionController::openDirectory(const QString& directory)
     lane_.post([this, directory](HistoryLane::Storage& db) {
         db.reset();
         db = std::make_unique<HistoryStore>(directory);
-        auto conversations = db->conversations();
         QSettings prefs(prefsFile(directory), QSettings::IniFormat);
+        std::optional<QString> workspace;
+        if (prefs.contains("catalog/workspace")) {
+            const auto saved = prefs.value("catalog/workspace").toString();
+            const auto groups = db->workspaces();
+            if (saved.isEmpty() || std::any_of(groups.cbegin(), groups.cend(), [&](const auto& g) { return g.id == saved; }))
+                workspace = saved;
+        }
+        auto conversations = db->searchConversations({}, false, workspace);
         Settings settings;
         settings.provider = prefs.value("provider", "vllm").toString();
         settings.model = prefs.value("model", "qwen35-4b").toString();
         settings.endpoint = prefs.value("endpoint", defaultVllmEndpoint().toString()).toString();
         settings.hasApiKey = hasModelCredential(QUrl(settings.endpoint));
-        return [this, directory, settings, conversations] {
+        return [this, directory, settings, conversations, workspace] {
             opening_ = false;
             if (stopping_) return;
             open_ = true;
             directory_ = directory;
             settings_ = settings;
             conversations_ = conversations;
+            filter_.workspace = workspace;
             load(conversations.isEmpty() ? QString{} : conversations.first().id);
         };
     }, [this](const QString& reason) { opening_ = false; showError(reason); render(); });
@@ -183,44 +178,38 @@ void SessionController::load(const QString& id)
     if (selected_ != id) {
         selected_ = id;
         summaries_.setHistory(id, {}, {});
-        turns_.clear(); transcript_.clear(); lastError_.clear(); selectedPreset_.clear(); statistics_ = {};
+        turns_.clear(); transcript_.clear(); lastError_.clear(); selectedPreset_.clear(); selectedTitle_.clear(); statistics_ = {};
     }
     render();
     const auto generation = ++refresh_;
     lane_.post([this, id, generation, filter = filter_](HistoryLane::Storage& db) {
-        auto conversations = db->searchConversations(filter.title, filter.archived);
-        auto turns = id.isEmpty() ? QVector<HistoryTurn>{} : db->turns(id);
-        auto transcript = projectTranscript(turns, id.isEmpty() ? QVector<HistoryEvent>{} : db->eventsAfter(id, 0));
-        auto stats = id.isEmpty() ? ConversationStatistics{} : db->statistics(id);
-        auto summary = id.isEmpty() ? std::optional<HistorySummary>{} : db->activeSummary(id);
-        return [this, generation, conversations, turns, transcript, stats, summary, id] {
+        auto conversations = db->searchConversations(filter.title, filter.archived, filter.workspace);
+        auto workspaces = db->workspaces();
+        auto active = db->conversation(id);
+        const bool visible = active && active->archived == filter.archived &&
+                             (!filter.workspace || active->workspaceId == *filter.workspace);
+        auto turns = !visible ? QVector<HistoryTurn>{} : db->turns(id);
+        auto transcript = projectTranscript(turns, !visible ? QVector<HistoryEvent>{} : db->eventsAfter(id, 0));
+        auto stats = !visible ? ConversationStatistics{} : db->statistics(id);
+        auto summary = !visible ? std::optional<HistorySummary>{} : db->activeSummary(id);
+        return [this, generation, conversations, turns, transcript, stats, summary, id, workspaces, visible, active] {
             if (stopping_ || generation != refresh_) return;
+            workspaces_ = workspaces;
+            if (!id.isEmpty() && !visible) { jump_.reset(); load({}); return; }
             historyReady_ = true;
             conversations_ = conversations; turns_ = turns; transcript_ = transcript;
             statistics_ = stats;
             summaries_.setHistory(id, turns, summary);
-            for (const auto& entry : conversations_)
-                if (entry.id == selected_) selectedPreset_ = entry.preferredPreset;
+            selectedPreset_ = active ? active->preferredPreset : QString{};
+            selectedTitle_ = active ? active->title : QString{};
             render();
+            if (jump_ && jump_->conversation == id && page_) {
+                const auto hit = *jump_;
+                jump_.reset();
+                page_->revealHistoryHit(id, hit.run, hit.answer);
+            }
         };
     }, [this, generation](const QString& reason) { if (generation == refresh_) showError(reason); });
-}
-
-void SessionController::catalog(const CatalogCommand& command)
-{
-    if (!open_ || stopping_) return;
-    const auto generation = ++refresh_;
-    lane_.post([this, command, filter = filter_, generation](HistoryLane::Storage& db) {
-        auto result = applyCatalog(*db, filter, command);
-        return [this, result, generation, command] {
-            if (stopping_ || generation != refresh_) return;
-            conversations_ = result.conversations;
-            QString next = selected_;
-            if (command.action == CatalogAction::Branch) next = result.branchedConversationId;
-            if (command.action == CatalogAction::Archive && command.id == selected_) next.clear();
-            load(next);
-        };
-    }, [this](const QString& error) { showError(error); });
 }
 
 void SessionController::render()
@@ -228,8 +217,11 @@ void SessionController::render()
     summaries_.setRoute(settings_, open_ && historyReady_ && !stopping_ && !runs_.contains(selected_) && !admitting_.contains(selected_));
     if (!page_) return;
     QVector<ui::SessionSummary> sessions;
-    for (const auto& item : conversations_) sessions.append({item.id, item.title, runs_.contains(item.id), item.pinned, item.archived});
-    page_->setSessions(sessions, selected_);
+    for (const auto& item : conversations_) sessions.append({item.id, item.title, runs_.contains(item.id), item.pinned, item.archived, item.workspaceId});
+    QVector<ui::WorkspaceSummary> groups;
+    for (const auto& group : workspaces_) groups.append({group.id, group.name});
+    page_->setWorkspaces(groups, filter_.workspace.value_or(QString{}), !filter_.workspace);
+    page_->setSessions(sessions, selected_, selectedTitle_);
     page_->setModelSettings(settings_);
     page_->setHistoryRequired(!open_);
     page_->setHistoryLoading(open_ && !historyReady_);
@@ -279,6 +271,7 @@ void SessionController::submit(const QString& text, const QString& path, bool up
     auto run = std::make_shared<Run>();
     run->input = {before, submissionId, text, settings_.provider, settings_.model,
         usesEndpoint(settings_) ? settings_.endpoint : QStringLiteral("local:replay"), {}, agentMode ? "agent" : "direct"};
+    if (before.isEmpty()) run->input.workspaceId = filter_.workspace.value_or(QString{});
     run->settings = settings_;
     run->acceptsMaterials = acceptsMaterials;
     run->presetId = agentMode ? presetId : QString{};
@@ -357,22 +350,26 @@ void SessionController::admit(std::shared_ptr<Run> run, const QString& path, boo
     admitting_.insert(before);
     lastError_.clear();
     render();
-    lane_.post([this, run, before, path, upload, retryTask](HistoryLane::Storage& db) {
+    lane_.post([this, run, before, path, upload, retryTask, scope = filter_.workspace, archived = filter_.archived](HistoryLane::Storage& db) {
         if (!path.isEmpty()) run->input.materials.append(snapshot(path, !usesEndpoint(run->settings) || upload, run->input.endpoint));
         run->admission = retryTask.isEmpty() ? db->submit(run->input) : db->retry(retryTask, run->input.requestKey);
         auto history = db->turns(run->admission.conversationId);
-        return [this, run, before, history] {
+        return [this, run, before, history, scope, archived] {
+            const bool follow = selected_ == before && filter_.workspace == scope && filter_.archived == archived;
             admitting_.remove(before);
             if (stopping_ || cancelledAdmissions_.remove(before)) run->stop.requestCancel();
             if (page_) page_->acceptSend(before, run->input.requestKey, run->admission.conversationId);
+            if (follow && before.isEmpty() && archived) {
+                filter_.archived = false;
+                if (page_) page_->setCatalogFilter(filter_.title, false);
+            }
             if (run->admission.replayed) {
-                if (selected_ == before) load(run->admission.conversationId);
+                if (follow) load(run->admission.conversationId);
                 return;
             }
             runs_.insert(run->admission.conversationId, run);
-            if (selected_ == before) {
-                load(run->admission.conversationId);
-            }
+            if (follow) load(run->admission.conversationId);
+            else load(selected_);
             dispatch(run, history);
         };
     }, [this, before, token = run->input.requestKey](const QString& error) {

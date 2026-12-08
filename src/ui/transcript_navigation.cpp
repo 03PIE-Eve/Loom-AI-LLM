@@ -50,13 +50,19 @@ TranscriptNavigation::TranscriptNavigation(QScrollArea* scroll, std::function<vo
         connect(shortcut, &QShortcut::activated, this, [this, direction]{ step(direction); });
     }
     connect(outline_, QOverload<int>::of(&QComboBox::activated), this, [this](int index) {
-        if (index < 0 || index >= entries_.size() || !entries_[index].body) return;
-        query_->clear();
-        outline_->setCurrentIndex(index);
-        anchored_ = entries_[index].id;
-        jump(entries_[index].body, 0);
+        reveal(outline_->itemData(index).toString());
     });
     updateCounter();
+}
+
+void TranscriptNavigation::reveal(const QString& id)
+{
+    const int index = outline_->findData(id);
+    if (index < 0 || !entries_[index].body) return;
+    query_->clear();
+    outline_->setCurrentIndex(index);
+    anchored_ = id;
+    jump(entries_[index].body, 0);
 }
 
 void TranscriptNavigation::focusQuery()

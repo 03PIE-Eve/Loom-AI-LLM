@@ -44,3 +44,5 @@ plugins:
 ```
 
 执行 `& "$run/runtime/workbench.exe" --workspace "$run/workspace" --bundle-fallback installer`，在 AI 页实际发送一条消息。完整组合在第二个临时工作区加入 Agent、Harness 和 Materials 对应的模块及实例，并用这一发行身份启动。在测试不同构建产物时重新生成发行身份，避免同版本的已安装记录盖过待测包。
+
+安装测试 `ai.installed_llm_vllm_catalog` 单装 LLM，在命名工作区发起一次 WSL vLLM 合成问答。它从新会话搜索两条公开消息并跳回原回答，在新进程重新载入工作区后重做定位，最后核验未分组范围没有这两条命中。

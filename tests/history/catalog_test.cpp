@@ -1,4 +1,5 @@
-#include "catalog.hpp"
+#include "schema_fixture.hpp"
+#include "history_store.hpp"
 #include <QCoreApplication>
 #include <QDir>
 #include <QTemporaryDir>
@@ -30,7 +31,7 @@ static void restoreV1Layout(const QString& dir)
     check(sqlite3_open_v2(path.constData(), &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK, "Fixture database not found");
     // v1 had exactly the same history tables. Remove every v2 catalog change
     // to exercise the production upgrade against committed conversations.
-    const int result = sqlite3_exec(db, R"sql(BEGIN;
+    const int result = sqlite3_exec(db, "BEGIN;" LOOM_TEST_REMOVE_WORKSPACES_SQL R"sql(
         DROP TABLE conversation_summaries;
         DROP TABLE checked_plan_steps;
         ALTER TABLE tasks DROP COLUMN preset;
@@ -78,6 +79,65 @@ static void presets(const QString& dir)
     check(preferred().isEmpty() && store.turns(id).first().presetId == "standard", "Clearing preset destroyed history");
 }
 
+static void workspaces()
+{
+    QTemporaryDir dir;
+    check(dir.isValid(), "Could not create workspace history");
+    QString group, id, firstRun, branch;
+    auto question = input({}, "scoped-initial-key");
+    question.prompt = QStringLiteral("Where is 蓝色 100%_?");
+    question.materials.front().content = "attachment-only-secret";
+    {
+        HistoryStore store(dir.path());
+        group = store.createWorkspace("project A");
+        const auto other = store.createWorkspace("project B");
+        store.renameWorkspace(group, "renamed project A");
+        rejected([&] { store.renameWorkspace(other, "renamed project A"); });
+        question.workspaceId = group;
+        const auto first = store.submit(question);
+        firstRun = first.runId;
+        id = first.conversationId;
+        check(store.finish(firstRun, first.attemptId, HistoryOutcome::Failed, "private-error"),
+              "failed first attempt fixture");
+        const auto retry = store.retry(first.taskId, "retry");
+        check(store.appendPublicEvent(retry.runId, "side", "tool_completed", "event-only"), "event fixture");
+        check(store.finish(retry.runId, retry.attemptId, HistoryOutcome::Completed,
+                           QString(220, 'a') + QStringLiteral(" BLUE\n\tresult ") + QString(160,'z')), "finish retry");
+        const auto prompts = store.searchMessages(QStringLiteral("蓝色 100%_?"), false, group);
+        const auto answers = store.searchMessages("blue result", false, group);
+        check(prompts.size() == 1 && prompts[0].runId == firstRun && prompts[0].kind == HistorySearchKind::Prompt,
+              "retried task should have one public prompt hit");
+        check(answers.size() == 1 && answers[0].runId == retry.runId && answers[0].kind == HistorySearchKind::Answer &&
+              answers[0].snippet.contains("BLUE result") && answers[0].snippet.size() <= 160, "answer match or snippet incorrect");
+        for (const auto term : {"private-error", "attachment-only-secret", "event-only", "  "})
+            check(store.searchMessages(term).isEmpty(), "search exposed a non-message");
+        check(store.searchMessages("blue result", false, other).isEmpty() && store.searchMessages("blue", false, QString{}).isEmpty(),
+              "unrelated scope exposed a result");
+        branch = store.branchFrom(retry.runId);
+        check(store.conversation(branch)->workspaceId == group, "branch lost group");
+        store.setArchived(branch, true);
+        check(store.searchMessages("blue", true, group).front().conversationId == branch &&
+              store.searchMessages("blue", false, group).size() == 1, "archive scope did not select real messages");
+        store.moveConversation(id, other);
+        check(store.searchConversations({}, false, group).isEmpty() && store.conversation(id)->workspaceId == other,
+              "move retained old membership");
+        check(store.submit(question).replayed, "original scoped request did not replay after move");
+        auto conflicting = question;
+        conflicting.workspaceId = other;
+        rejected([&] { store.submit(conflicting); });
+        store.removeWorkspace(group);
+        check(store.submit(question).replayed, "deleting initial group lost idempotency");
+        check(store.conversation(branch)->workspaceId.isEmpty(), "deleted group retained an orphan membership");
+        rejected([&] { store.moveConversation(id, group); });
+    }
+    HistoryStore reopened(dir.path());
+    check(reopened.workspaces().size() == 1 && reopened.conversation(id)->workspaceId == reopened.workspaces()[0].id,
+          "workspace move did not survive reopening");
+    const auto archived = reopened.searchMessages("blue", true, QString{});
+    check(archived.size() == 1 && archived[0].conversationId == branch && reopened.submit(question).runId == firstRun,
+          "ungrouped branch, hit identity or scoped receipt lost on reopen");
+}
+
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
@@ -101,16 +161,17 @@ int main(int argc, char** argv)
         restoreV1Layout(dir.path());
         {
             HistoryStore store(dir.path());
-            const auto initial = applyCatalog(store, {});
-            check(initial.conversations.size() == 1 && initial.conversations.front().id == original
-                  && !initial.conversations.front().pinned && !initial.conversations.front().archived,
+            const auto initial = store.conversations();
+            check(initial.size() == 1 && initial.front().id == original
+                  && !initial.front().pinned && !initial.front().archived,
                   "Migration lost existing conversation");
             check(store.turns(original).size() == 2, "Migration lost old turns");
-            applyCatalog(store, {}, {CatalogAction::Rename, original, QStringLiteral("  资料·Alpha%_  ")});
+            store.renameConversation(original, QStringLiteral("  资料·Alpha%_  "));
             store.createConversation("another");
-            check(applyCatalog(store, {QStringLiteral("ALPHA%_")}).conversations.size() == 1, "Literal title search failed");
-            check(applyCatalog(store, {QStringLiteral("资料")}).conversations.front().id == original, "Unicode title search failed");
-            check(applyCatalog(store, {}, {CatalogAction::Pin, original, {}, true}).conversations.front().id == original,
+            check(store.searchConversations(QStringLiteral("ALPHA%_")).size() == 1, "Literal title search failed");
+            check(store.searchConversations(QStringLiteral("资料")).front().id == original, "Unicode title search failed");
+            store.setPinned(original, true);
+            check(store.conversations().front().id == original,
                   "Pinned conversation did not sort first");
             auto later = store.submit(input(original, "later"));
             laterRun = later.runId;
@@ -118,15 +179,15 @@ int main(int argc, char** argv)
             rejected([&] { store.branchFrom(later.runId); });
             rejected([&] { store.branchFrom(failedRun); });
             check(store.finish(later.runId, later.attemptId, HistoryOutcome::Completed, "later"), "Could not settle source");
-            applyCatalog(store, {}, {CatalogAction::Archive, original, {}, true});
-            const auto archived = applyCatalog(store, {QStringLiteral("ALPHA"), true});
-            check(archived.conversations.size() == 1 && archived.conversations.front().archived
-                  && !archived.conversations.front().pinned && store.conversations().size() == 1,
+            store.setArchived(original, true);
+            const auto archived = store.searchConversations(QStringLiteral("ALPHA"), true);
+            check(archived.size() == 1 && archived.front().archived
+                  && !archived.front().pinned && store.conversations().size() == 1,
                   "Invalid archived or active listing");
             rejected([&] { store.retry(originalTask, "new-retry"); });
             rejected([&] { store.submit(input(original, "new")); });
             check(store.submit(input(original, "first")).runId == failedRun, "Archived replay lost original idempotency");
-            branch = applyCatalog(store, {}, {CatalogAction::Branch, completedRun, "branch"}).branchedConversationId;
+            branch = store.branchFrom(completedRun, "branch");
             check(!branch.isEmpty() && branch != original, "Branch shares conversation identity");
             const auto turns = store.turns(branch);
             check(turns.size() == 2 && turns[0].taskId == turns[1].taskId && turns[0].taskId != originalTask
@@ -148,7 +209,7 @@ int main(int argc, char** argv)
             const auto nestedEvents = store.eventsAfter(nested, 0);
             check(nestedEvents.size() == 7 && nestedEvents[3].kind == "branch_origin"
                   && nestedEvents[3].text == turns[1].runId, "Nested branch lost the immediate approval owner");
-            check(applyCatalog(store, {"branch"}).conversations.front().sourceRunId == completedRun,
+            check(store.searchConversations("branch").front().sourceRunId == completedRun,
                   "Branch lacks its provenance");
             check(!store.submit(input(branch, "first")).replayed, "Branch inherited an old request key");
             check(store.turns(original).size() == 3, "Branch mutation reached original");
@@ -162,6 +223,7 @@ int main(int argc, char** argv)
                   && reopened.turns(branch).back().status == "interrupted", "Branch catalog did not survive process reopen");
         }
         presets(dir.path());
+        workspaces();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

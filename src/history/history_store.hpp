@@ -16,6 +16,18 @@ struct HistoryConversation {
     bool archived = false;
     QString sourceRunId;
     QString preferredPreset;
+    QString workspaceId;
+};
+
+struct HistoryWorkspace {
+    QString id, name;
+};
+
+enum class HistorySearchKind { Prompt, Answer };
+
+struct HistorySearchHit {
+    QString conversationId, title, workspaceId, runId, snippet;
+    HistorySearchKind kind = HistorySearchKind::Prompt;
 };
 
 struct HistoryMaterial {
@@ -32,6 +44,7 @@ struct HistorySubmission {
     QVector<HistoryMaterial> materials;
     QString mode = QStringLiteral("direct");
     QString presetId;
+    QString workspaceId; // Used only on first submission, before a conversation exists.
 };
 
 struct HistoryAdmission {
@@ -75,9 +88,19 @@ public:
     HistoryStore(const HistoryStore&) = delete;
     HistoryStore& operator=(const HistoryStore&) = delete;
 
-    QString createConversation(const QString& title);
+    QString createWorkspace(const QString& name);
+    QVector<HistoryWorkspace> workspaces() const;
+    void renameWorkspace(const QString& id, const QString& name);
+    void removeWorkspace(const QString& id);
+    void moveConversation(const QString& conversationId, const QString& workspaceId);
+    QString createConversation(const QString& title, const QString& workspaceId = {});
+    std::optional<HistoryConversation> conversation(const QString& id) const;
     QVector<HistoryConversation> conversations() const;
-    QVector<HistoryConversation> searchConversations(const QString& title, bool archived = false) const;
+    // Nullopt selects every workspace; an empty ID selects unassigned conversations.
+    QVector<HistoryConversation> searchConversations(const QString& title, bool archived = false,
+                                                     std::optional<QString> workspace = {}) const;
+    QVector<HistorySearchHit> searchMessages(const QString& literal, bool archived = false,
+                                              std::optional<QString> workspace = {}) const;
     void renameConversation(const QString& id, const QString& title);
     void setPinned(const QString& id, bool pinned);
     void setArchived(const QString& id, bool archived);

@@ -1,3 +1,4 @@
+#include "schema_fixture.hpp"
 #include "history_store.hpp"
 #include "sqlite3.h"
 #include <QCoreApplication>
@@ -43,7 +44,7 @@ void exercise()
     sqlite3* old = nullptr;
     const auto path = QDir(root.path()).filePath("history.sqlite3").toUtf8();
     check(sqlite3_open_v2(path.constData(), &old, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK, "open fixture");
-    const int rc = sqlite3_exec(old, "DROP TABLE conversation_summaries; DROP TABLE checked_plan_steps; PRAGMA user_version=4",
+    const int rc = sqlite3_exec(old, LOOM_TEST_REMOVE_WORKSPACES_SQL "DROP TABLE conversation_summaries; DROP TABLE checked_plan_steps; PRAGMA user_version=4",
                                 nullptr, nullptr, nullptr);
     sqlite3_close(old);
     check(rc == SQLITE_OK, "create physical v4 fixture with completed plan");

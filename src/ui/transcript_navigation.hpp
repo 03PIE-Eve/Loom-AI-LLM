@@ -26,6 +26,7 @@ public:
     void replaceEntries(QVector<TranscriptEntry> entries);
     void resetConversation();
     void focusQuery();
+    void reveal(const QString& id);
     void clearHighlight();
     bool holdingPosition() const;
 

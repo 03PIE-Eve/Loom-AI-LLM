@@ -11,8 +11,10 @@
 class QCheckBox;
 class QComboBox;
 class QFrame;
+class QDialog;
 class QLabel;
 class QLineEdit;
+class QMenu;
 class QListWidget;
 class QPlainTextEdit;
 class QPushButton;
@@ -26,6 +28,7 @@ namespace loom::ai::ui {
 
 class ComposerMenu;
 class ContextSummaryDialog;
+
 class TranscriptNavigation;
 struct TranscriptEntry;
 
@@ -35,6 +38,16 @@ struct SessionSummary {
     bool running = false;
     bool pinned = false;
     bool archived = false;
+    QString workspaceId;
+};
+
+struct WorkspaceSummary {
+    QString id, title;
+};
+
+struct HistorySearchHit {
+    QString sessionId, runId, title, snippet;
+    bool answer = false;
 };
 
 struct Reference {
@@ -88,7 +101,11 @@ public:
     explicit WorkbenchView(QWidget* parent = nullptr);
     ~WorkbenchView() override;
 
-    void setSessions(const QVector<SessionSummary>& sessions, const QString& activeId);
+    void setSessions(const QVector<SessionSummary>& sessions, const QString& activeId, const QString& activeTitle = {});
+    void setCatalogFilter(const QString& title, bool archived);
+    void setWorkspaces(const QVector<WorkspaceSummary>& workspaces, const QString& selectedId, bool allWorkspaces);
+    void setHistorySearchResults(const QString& requestId, const QVector<HistorySearchHit>& hits, const QString& error = {});
+    void revealHistoryHit(const QString& sessionId, const QString& runId, bool answer);
     void setTranscript(const QVector<Message>& messages, const QString& draft = {});
     void setStreamingDraft(const QString& draft);
     void setRunState(bool running, bool stopping = false);
@@ -119,6 +136,13 @@ Q_SIGNALS:
     void contextSummaryApplyRequested(const QString& dialogId);
     void fullHistoryRequested(const QString& conversationId);
     void sessionRequested(const QString& id);
+    void workspaceRequested(const QString& id, bool allWorkspaces);
+    void createWorkspaceRequested(const QString& title);
+    void renameWorkspaceRequested(const QString& id, const QString& title);
+    void removeWorkspaceRequested(const QString& id);
+    void moveSessionRequested(const QString& sessionId, const QString& workspaceId);
+    void historySearchRequested(const QString& requestId, const QString& query);
+    void historyHitRequested(const QString& sessionId, const QString& runId, bool answer);
     void openHistoryRequested();
     void sendRequested(const QString& text, const QString& materialPath,
                        bool allowMaterialUpload, bool agentMode, const QString& submissionId, const QString& presetId);
@@ -150,6 +174,11 @@ private:
     void retireContextSummary();
     void validateContextSummarySource();
     void sessionMenu(const QPoint& point);
+    void buildWorkspaceSelector(QVBoxLayout& layout, QWidget* sidebar);
+    void showWorkspaceActions();
+    void appendWorkspaceMoves(QMenu& menu, const QString& sessionId, const QString& fromWorkspace);
+    void openHistorySearch();
+    void closeHistorySearch();
     void buildComposer(QVBoxLayout& layout);
     void buildApproval(QVBoxLayout& layout);
     void chooseMaterial();
@@ -165,6 +194,15 @@ private:
 
     QListWidget* sessions_ = nullptr;
     QLineEdit* sessionSearch_ = nullptr;
+    QCheckBox* archivedSessions_ = nullptr;
+    QComboBox* workspaceSelector_ = nullptr;
+    QPushButton* workspaceActions_ = nullptr;
+    QPushButton* historySearch_ = nullptr;
+    QPointer<QDialog> historySearchDialog_;
+    QString searchRequest_;
+    QVector<WorkspaceSummary> workspaces_;
+    QString selectedWorkspace_;
+    bool allWorkspaces_ = true;
     QPushButton* sidebarToggle_ = nullptr;
     QPushButton* newSession_ = nullptr;
     QPushButton* openHistory_ = nullptr;

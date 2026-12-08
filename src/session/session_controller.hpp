@@ -27,9 +27,14 @@ private:
     using View = loom::ai::ui::WorkbenchView;
     using Settings = loom::ai::ui::ModelSettings;
     struct Run;
+    struct SearchJump { QString conversation, run; bool answer = false; };
     void openDirectory(const QString& directory);
     void load(const QString& conversation);
     void catalog(const CatalogCommand& command);
+    void bindCatalog(View* page);
+    void selectWorkspace(std::optional<QString> workspace);
+    void searchHistory(const QString& request, const QString& text);
+    void openSearchHit(const QString& conversation, const QString& run, bool answer);
     void retry(const QString& taskId);
     void render();
     void showError(const QString& message);
@@ -50,6 +55,7 @@ private:
     CatalogFilter filter_;
     QString draftPreset_;
     QString selectedPreset_;
+    QString selectedTitle_;
     ConversationStatistics statistics_;
     bool open_ = false;
     bool opening_ = false;
@@ -57,7 +63,11 @@ private:
     bool stopping_ = false;
     bool closingLane_ = false;
     quint64 refresh_ = 0;
+    quint64 searchGeneration_ = 0;
+    std::optional<SearchJump> jump_;
     QPointer<View> page_;
+    QVector<HistoryWorkspace> workspaces_;
+    QVector<HistorySearchHit> searchHits_;
     QVector<HistoryConversation> conversations_;
     QVector<HistoryTurn> turns_;
     QVector<loom::ai::ui::Message> transcript_;

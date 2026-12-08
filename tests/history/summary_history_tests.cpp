@@ -1,3 +1,4 @@
+#include "schema_fixture.hpp"
 #include "history_store.hpp"
 #include "../../src/context_scope.hpp"
 #include "sqlite3.h"
@@ -31,7 +32,7 @@ void exercise()
     sqlite3* old = nullptr;
     const auto file = QDir(root.path()).filePath("history.sqlite3").toUtf8();
     check(sqlite3_open_v2(file.constData(), &old, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK, "fixture open");
-    const int rc = sqlite3_exec(old, "DROP TABLE conversation_summaries; PRAGMA user_version=5", nullptr, nullptr, nullptr);
+    const int rc = sqlite3_exec(old, LOOM_TEST_REMOVE_WORKSPACES_SQL "DROP TABLE conversation_summaries; PRAGMA user_version=5", nullptr, nullptr, nullptr);
     sqlite3_close(old);
     check(rc == SQLITE_OK, "physical v5 fixture");
     const auto id = first.conversationId;
