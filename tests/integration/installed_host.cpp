@@ -1,0 +1,249 @@
+#include "installed_host.hpp"
+
+#include <loom_ai/ports.hpp>
+#include <plugin_runtime/loader/qt_store.hpp>
+#include <QApplication>
+#include <QDir>
+#include <QElapsedTimer>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QThread>
+#include <QTreeView>
+#include <algorithm>
+#include <iostream>
+
+namespace pr = plugin_runtime;
+namespace wb = plugin_runtime::workbench;
+using pr::ui::ExtensionAction;
+
+void verify(bool condition, const char* message)
+{
+    if (!condition) throw std::runtime_error(message);
+}
+
+void until(std::function<bool()> condition, const char* message, int timeoutMs)
+{
+    QElapsedTimer limit;
+    limit.start();
+    while (!condition()) {
+        if (limit.elapsed() >= timeoutMs) throw std::runtime_error(message);
+        QApplication::processEvents(QEventLoop::AllEvents, 20);
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        QThread::msleep(2);
+    }
+}
+
+InstalledHost::InstalledHost(const QString& runtime, const QString& workspace)
+    : scheduler_(std::make_shared<pr::qt::QtScheduler>()), kernel_(std::make_shared<pr::Kernel>(scheduler_)),
+      bootstrap_(std::make_shared<wb::DesktopBootstrap>())
+{
+    const QDir work(workspace);
+    const QDir product(runtime);
+    verify(work.mkpath(QStringLiteral(".")), "failed to create isolated workbench directory");
+    bootstrap_->workspaceLabel = QStringLiteral("Loom AI Integration");
+    bootstrap_->preferencesFile = work.absoluteFilePath(QStringLiteral("desktop.json")).toStdString();
+    auto inputs = std::make_shared<wb::WorkspaceInputs>();
+    inputs->kernel = kernel_;
+    inputs->scheduler = scheduler_;
+    inputs->closing = [this] { return closing_; };
+    inputs->selected = [] { return QString{}; };
+    inputs->requested = [] { return pr::Result<QString>::success({}); };
+    inputs->loadQt = [this](const auto& package, auto) { return loadWorkspacePackage(package); };
+    inputs->platformVersion = QStringLiteral("1.0.0");
+    inputs->workbenchContract = QStringLiteral("6");
+    auto hostInputs = checked(kernel_->registerPlugin("test.installed.workbench.inputs",
+        [this, inputs](pr::Context context) {
+            checked(context.provide({wb::workspaceInputsKey}, inputs));
+            checked(context.provide({wb::desktopBootstrapKey}, bootstrap_));
+            checked(context.provide({wb::schedulerService},
+                std::make_shared<std::shared_ptr<pr::qt::QtScheduler>>(scheduler_)));
+            return pr::completedTask();
+        }, {},
+        {pr::ServiceOutput::of<wb::WorkspaceInputs>({wb::workspaceInputsKey}),
+         pr::ServiceOutput::of<wb::DesktopBootstrap>({wb::desktopBootstrapKey}),
+         pr::ServiceOutput::of<std::shared_ptr<pr::qt::QtScheduler>>({wb::schedulerService})}));
+    settled(checked(kernel_->mount(hostInputs)).ready());
+    const auto extensionsRuntime = mount(product.absoluteFilePath(QStringLiteral("system/workspace-extensions/module.json")),
+        wb::workspaceExtensionsContract());
+    const auto desktopRuntime = mount(product.absoluteFilePath(QStringLiteral("system/desktop/module.json")), wb::desktopContract());
+
+    const auto path = work.absoluteFilePath(QStringLiteral("session.yaml"));
+    auto disk = checked(pr::loader::readConfigurationFile(path));
+    const std::string initial = disk.version.exists ? disk.text : pr::loader::emptyWorkspaceYaml;
+    const auto target = checked(pr::loader::parseConfiguration(initial));
+    const auto extension = checked(kernel_->services().find<wb::WorkspaceExtensionSession>({wb::workspaceSessionKey}));
+    std::vector<pr::RuntimeId> protectedRuntimes;
+    checked(extension.withService([&](wb::WorkspaceExtensionSession& service) {
+        controls_ = service.controls();
+        if (!controls_) throw std::runtime_error("installed extension manager did not publish controls");
+        protectedRuntimes = service.prepare(target, std::nullopt);
+        // The driver constructor expects the same immutable schema used for apply and post-install reconciliation.
+        session_ = std::make_shared<pr::loader::ConfigurationSession>(scheduler_, service.driver(),
+            std::make_shared<pr::loader::QtConfigurationWriter>(path), disk);
+        service.bindSession(session_);
+    }));
+    protectedRuntimes.push_back(extensionsRuntime);
+    protectedRuntimes.push_back(desktopRuntime);
+    const auto desktop = bootstrap_->window.lock();
+    verify(bool(desktop), "installed desktop did not construct its window");
+    checked(desktop->bindWorkspace(kernel_, session_, initial, std::move(protectedRuntimes)));
+    const auto accepted = checked(session_->apply(checked(session_->preview(initial))));
+    const auto result = settled(accepted.settled);
+    verify(result.outcome == pr::loader::PlanOutcome::Applied
+        || result.outcome == pr::loader::PlanOutcome::Pending, "installed workspace did not apply");
+    checked(desktop->show());
+}
+
+InstalledHost::~InstalledHost()
+{
+    try { close(); }
+    catch (const std::exception& error) { std::cerr << "Host cleanup: " << error.what() << '\n'; }
+}
+
+pr::RuntimeId InstalledHost::mount(const QString& manifest, pr::module::QtPlugin contract)
+{
+    const auto file = QFileInfo(manifest);
+    const auto name = contract.id;
+    const auto loaded = pr::module::loadQtModule(file.absolutePath().toStdString(), manifest.toStdString());
+    if (!loaded.hasValue()) throw std::runtime_error(name + ": " + loaded.error().message);
+    const auto runtime = checked(pr::module::qtRuntime(loaded.value().generation, std::move(contract), scheduler_));
+    const auto registered = checked(kernel_->registerRuntime(name, runtime));
+    settled(checked(kernel_->mount(registered)).ready());
+    return registered.id();
+}
+
+pr::Result<wb::LoadedWorkspaceRuntime> InstalledHost::loadWorkspacePackage(const pr::extensions::Package& package)
+{
+    using Reply = pr::Result<wb::LoadedWorkspaceRuntime>;
+    try {
+        const auto manifest = QFileInfo(package.manifestPath);
+        const auto loaded = checked(pr::module::loadQtModule(
+            manifest.absolutePath().toStdString(), package.manifestPath.toStdString()));
+        const auto name = package.pluginId.toStdString();
+        const auto runtime = checked(pr::module::qtRuntime(loaded.generation, {name, {}, {}}, scheduler_));
+        const auto registered = checked(kernel_->registerRuntime(name, runtime));
+        const auto origin = checked(pr::module::ModuleManager().runtimeOrigin(registered.id()));
+        verify(origin.has_value() && origin->moduleId == package.moduleId.toStdString()
+            && origin->pluginId == name && origin->generation == loaded.generation,
+            "installed module did not match the reviewed package identity");
+        return Reply::success({registered, {registered.id(), loaded.generation, origin->moduleId,
+                                            package.version.toStdString(), origin->pluginId}});
+    } catch (const std::exception& error) {
+        return Reply::failure(pr::makeError(pr::ErrorCode::ModuleLoad, error.what()));
+    }
+}
+
+QString InstalledHost::install(const QString& package, const QString& expectedModuleId)
+{
+    const auto review = settled(controls_->preview(package));
+    verify(review.item.id == expectedModuleId && !review.sha256.isEmpty(),
+        "the package review did not identify the expected module");
+    settled(controls_->installReviewed(review));
+    verify(installed(expectedModuleId).packageHash == review.sha256, "reviewed archive digest was not installed");
+    return review.sha256;
+}
+
+pr::ui::ExtensionItem InstalledHost::installed(const QString& moduleId) const
+{
+    const auto inventory = checked(controls_->list());
+    const auto item = std::find_if(inventory.cbegin(), inventory.cend(),
+        [&](const auto& entry) { return entry.id == moduleId && !entry.missing && !entry.builtin; });
+    verify(item != inventory.cend(), "extension inventory is missing an installed package");
+    return *item;
+}
+
+void InstalledHost::setEnabled(const QString& moduleId, bool enabled)
+{
+    const auto current = installed(moduleId);
+    settled(controls_->apply(enabled ? ExtensionAction::Enable : ExtensionAction::Disable,
+        moduleId, {}, current.packageHash));
+}
+
+void InstalledHost::remove(const QString& moduleId)
+{
+    const auto current = installed(moduleId);
+    settled(controls_->apply(ExtensionAction::Uninstall, moduleId, {}, current.packageHash));
+}
+
+void InstalledHost::configureHistory(const QString& directory)
+{
+    const auto current = checked(session_->snapshot()).coordinator.desired;
+    verify(bool(current), "LLM installation did not leave a workspace configuration");
+    const QJsonObject settings{{"historyDir", directory}};
+    const auto draft = checked(pr::loader::setEntryConfiguration(current->source(), "loom.ai.llm",
+        QJsonDocument(settings).toJson(QJsonDocument::Compact).toStdString()));
+    const auto edit = checked(session_->apply(checked(session_->preview(draft.normalizedYaml()))));
+    const auto applied = settled(edit.settled);
+    verify(applied.outcome == pr::loader::PlanOutcome::Applied, "LLM history directory update failed");
+    const auto saved = settled(checked(session_->save(edit.revision)));
+    verify(saved.outcome == pr::loader::SaveOutcome::Written || saved.outcome == pr::loader::SaveOutcome::Unchanged,
+        "LLM history directory update was not persisted");
+}
+
+void InstalledHost::publishIncompatibleAgent()
+{
+    using namespace loom_ai::ports;
+    class WrongMajor final : public AgentPort {
+    public:
+        Task start(RunInput, Delta, Update, std::shared_ptr<AgentReply>) override
+        {
+            throw std::runtime_error("LLM invoked a provider registered under the wrong major version");
+        }
+        bool answer(const QString&, const QString&, bool) override { return false; }
+    };
+    const pr::ServiceKey key{agentKey, 2};
+    const auto fixture = checked(kernel_->registerPlugin("test.incompatible.agent",
+        [key](pr::Context context) {
+            checked(context.provide<AgentPort>(key, std::make_shared<WrongMajor>()));
+            return pr::completedTask();
+        }, {}, {pr::ServiceOutput::of<AgentPort>(key)}));
+    settled(checked(kernel_->mount(fixture)).ready());
+    verify(kernel_->services().find<AgentPort>(key).hasValue(), "the incompatible fixture did not publish");
+}
+
+QWidget* InstalledHost::chat() const
+{
+    for (auto* top : QApplication::topLevelWidgets()) {
+        if (auto* page = top->findChild<QWidget*>(QStringLiteral("loomAiWorkbench")); page && page->isVisible())
+            return page;
+    }
+    return nullptr;
+}
+
+void InstalledHost::showChat()
+{
+    if (chat()) return;
+    QTreeView* navigation = nullptr;
+    until([&] {
+        for (auto* top : QApplication::topLevelWidgets()) {
+            auto* tree = top->findChild<QTreeView*>(QStringLiteral("ElaNavigationView"));
+            if (tree && tree->model()->rowCount() >= 2) {
+                navigation = tree;
+                return true;
+            }
+        }
+        return false;
+    }, "installed LLM did not contribute navigation");
+    // Ela's navigation model deliberately returns no DisplayRole. Only the LLM
+    // contributes a business page in this test, appended after the built-in home.
+    navigation->setCurrentIndex(navigation->model()->index(navigation->model()->rowCount() - 1, 0));
+    until([&] { return chat() != nullptr; }, "installed LLM navigation did not open the contributed UI");
+}
+
+void InstalledHost::capture(const QString& path) const
+{
+    auto* page = chat();
+    verify(page != nullptr && page->window()->grab().save(path), "failed to capture the installed Loom desktop");
+}
+
+void InstalledHost::close()
+{
+    if (closed_) return;
+    closing_ = true;
+    controls_.reset();
+    if (session_) settled(session_->close());
+    const auto closed = settled(kernel_->close());
+    verify(closed.quiescent && closed.errors.empty(), "installed host retained resources after shutdown");
+    checked(scheduler_->close());
+    closed_ = true;
+}

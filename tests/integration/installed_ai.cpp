@@ -1,0 +1,385 @@
+#include "installed_host.hpp"
+
+#include <loom_ai/ports.hpp>
+#include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDir>
+#include <QDirIterator>
+#include <QFile>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFontDatabase>
+#include <QLibrary>
+#include <QPlainTextEdit>
+#include <QProcess>
+#include <QPushButton>
+#include <QSettings>
+#include <QStandardPaths>
+#include <QTemporaryDir>
+#include <QTextBrowser>
+#include <QToolButton>
+#include <algorithm>
+#include <iostream>
+
+namespace ports = loom_ai::ports;
+
+namespace {
+const auto llm = QStringLiteral("org.loom.ai.llm");
+const auto agent = QStringLiteral("org.loom.ai.agent");
+const auto harness = QStringLiteral("org.loom.ai.harness");
+const auto materials = QStringLiteral("org.loom.ai.tool.materials");
+const auto marker = QStringLiteral("LOOM_AI_APPROVED_SOURCE_2026");
+const auto direct = QStringLiteral("LOOM_LLM_ONLY_FIRST_TURN");
+const auto follow = QStringLiteral("LOOM_LLM_ONLY_FOLLOW_UP");
+
+struct Inputs {
+    QString runtime, llmPackage, agentPackage, harnessPackage, materialPackage, evidence;
+};
+
+template<class T>
+T* control(const InstalledHost& host, const char* name)
+{
+    auto* page = host.chat();
+    verify(page != nullptr, "expected installed conversation UI to remain open");
+    auto* widget = page->findChild<T*>(QString::fromLatin1(name));
+    verify(widget != nullptr, name);
+    return widget;
+}
+
+bool modeAvailable(const InstalledHost& host)
+{
+    return control<QComboBox>(host, "loomAiMode")->isEnabled();
+}
+
+int answersWith(const InstalledHost& host, const QString& text)
+{
+    if (!host.chat()) return 0;
+    int count = 0;
+    for (const auto* browser : host.chat()->findChildren<QTextBrowser*>()) {
+        if (browser->toPlainText().contains(text)) ++count;
+    }
+    return count;
+}
+
+void submit(InstalledHost& host, const QString& text, bool enhanced = false)
+{
+    auto* mode = control<QComboBox>(host, "loomAiMode");
+    verify(!enhanced || mode->isEnabled(), "Agent requested without a ready service");
+    mode->setCurrentIndex(enhanced ? 1 : 0);
+    control<QPlainTextEdit>(host, "loomAiPrompt")->setPlainText(text);
+    auto* send = control<QPushButton>(host, "loomAiSend");
+    verify(send->isEnabled(), "submit should be available for the selected input");
+    send->click();
+}
+
+void chooseMaterial(InstalledHost& host, const QString& path)
+{
+    control<QPushButton>(host, "loomAiAddMaterial")->click();
+    auto* picker = host.chat()->findChild<QFileDialog*>();
+    verify(picker != nullptr, "material selection should open the owned file dialog");
+    verify(QMetaObject::invokeMethod(picker, "fileSelected", Qt::DirectConnection, Q_ARG(QString, path)),
+        "test could not select its controlled material file");
+    picker->reject();
+}
+
+void expectPendingApproval(InstalledHost& host, int timeoutMs = 10000)
+{
+    until([&] { return !control<QFrame>(host, "loomAiApproval")->isHidden(); },
+        "the selected model never requested real Harness approval", timeoutMs);
+}
+
+void install(InstalledHost& host, const QString& package, const QString& moduleId)
+{
+    const auto digest = host.install(package, moduleId);
+    std::cout << moduleId.toStdString() << ' ' << digest.toStdString() << '\n';
+}
+
+void waitForDirectOnly(InstalledHost& host)
+{
+    until([&] { return !host.published<ports::AgentPort>(ports::agentKey) && !modeAvailable(host); },
+        "agent availability remained visible after a required plugin was absent");
+    verify(control<QComboBox>(host, "loomAiMode")->currentIndex() == 0, "composer did not fall back to direct Q&A");
+}
+
+QString prepareHistory(const QDir& trial, const QString& provider = QStringLiteral("replay"))
+{
+    verify(trial.mkpath(QStringLiteral("history")), "cannot create isolated history directory");
+    const auto history = trial.absoluteFilePath(QStringLiteral("history"));
+    QSettings models(QDir(history).absoluteFilePath(QStringLiteral("models.ini")), QSettings::IniFormat);
+    models.setValue(QStringLiteral("provider"), provider);
+    if (provider == QStringLiteral("vllm")) {
+        const auto endpoint = qEnvironmentVariable("LOOM_AI_VLLM_ENDPOINT");
+        const auto model = qEnvironmentVariable("LOOM_AI_VLLM_MODEL");
+        if (!endpoint.isEmpty()) models.setValue(QStringLiteral("endpoint"), endpoint);
+        if (!model.isEmpty()) models.setValue(QStringLiteral("model"), model);
+    }
+    models.sync();
+    verify(models.status() == QSettings::NoError, "could not set the isolated model provider");
+    return history;
+}
+
+QString prepareMaterial(const QDir& trial, const QString& name, const QByteArray& contents)
+{
+    const auto path = trial.absoluteFilePath(name);
+    QFile material(path);
+    verify(material.open(QIODevice::WriteOnly) && material.write(contents) == contents.size() && material.flush(),
+        "cannot prepare the test material");
+    return path;
+}
+
+void exerciseForward(const Inputs& input, const QString& root)
+{
+    const QDir trial(root);
+    const auto history = prepareHistory(trial);
+    const auto material = prepareMaterial(trial, QStringLiteral("review.md"), marker.toUtf8());
+
+    InstalledHost host(input.runtime, trial.absoluteFilePath(QStringLiteral("workspace")));
+    install(host, input.llmPackage, llm);
+    host.configureHistory(history);
+    host.showChat();
+    until([&] { return control<QPushButton>(host, "loomAiOpenHistory")->isHidden(); },
+        "configured history did not open");
+    waitForDirectOnly(host);
+    submit(host, direct);
+    until([&] { return answersWith(host, direct) == 1; }, "LLM-only route did not complete a replay response");
+    host.publishIncompatibleAgent();
+    waitForDirectOnly(host);
+    submit(host, follow);
+    until([&] { return answersWith(host, follow) == 1; }, "LLM-only conversation lost its follow-up");
+
+    install(host, input.agentPackage, agent);
+    waitForDirectOnly(host);
+    install(host, input.harnessPackage, harness);
+    until([&] { return modeAvailable(host); }, "compatible Agent and Harness never enabled Agent mode");
+    install(host, input.materialPackage, materials);
+    until([&] { return host.published<ports::MaterialToolPort>(ports::materialsKey); },
+        "material plugin did not publish its installed service");
+    chooseMaterial(host, material);
+    submit(host, QStringLiteral("Read the selected material."), true);
+    expectPendingApproval(host);
+    verify(answersWith(host, marker) == 0, "material appeared in a model response before approval");
+    host.capture(QDir(input.evidence).absoluteFilePath(QStringLiteral("approval.png")));
+    control<QPushButton>(host, "loomAiAllow")->click();
+    until([&] { return answersWith(host, marker) == 1; }, "approved material response did not reach the public history");
+    verify(!host.chat()->findChildren<QToolButton*>(QStringLiteral("loomAiToolProcess")).isEmpty(),
+        "public tool activity was not rendered");
+    host.capture(QDir(input.evidence).absoluteFilePath(QStringLiteral("conversation.png")));
+
+    chooseMaterial(host, material);
+    submit(host, QStringLiteral("Begin another read."), true);
+    expectPendingApproval(host);
+    host.setEnabled(harness, false);
+    until([&] {
+        return control<QFrame>(host, "loomAiApproval")->isHidden()
+            && control<QPushButton>(host, "loomAiStop")->isHidden();
+    }, "retiring Harness retained an in-flight approval or turn");
+    waitForDirectOnly(host);
+    verify(answersWith(host, marker) == 1, "retired Harness dispatched the unapproved read");
+    host.setEnabled(harness, true);
+    until([&] { return modeAvailable(host); }, "reactivating Harness did not re-enable Agent mode");
+    host.setEnabled(agent, false);
+    waitForDirectOnly(host);
+    verify(host.published<ports::HarnessPort>(ports::harnessKey), "Harness vanished with Agent");
+    host.remove(agent);
+    host.remove(harness);
+    host.remove(materials);
+    waitForDirectOnly(host);
+    host.close();
+}
+
+void exerciseReopen(const Inputs& input, const QString& root)
+{
+    InstalledHost host(input.runtime, QDir(root).absoluteFilePath(QStringLiteral("workspace")));
+    host.showChat();
+    waitForDirectOnly(host);
+    until([&] {
+        return answersWith(host, direct) == 1 && answersWith(host, follow) == 1 && answersWith(host, marker) == 1;
+    }, "cold LLM-only reopen did not restore committed replies and the approved material result");
+    verify(!host.chat()->findChildren<QToolButton*>(QStringLiteral("loomAiToolProcess")).isEmpty(),
+        "cold LLM-only reopen lost committed tool history");
+    host.capture(QDir(input.evidence).absoluteFilePath(QStringLiteral("reopened-llm-only.png")));
+    host.setEnabled(llm, false);
+    until([&] { return !host.chat() && !host.published<ports::ModelPort>(ports::modelKey); },
+        "stopping LLM did not withdraw its model and UI registrations");
+    host.close();
+}
+
+void exerciseReverse(const Inputs& input, const QString& root)
+{
+    const QDir trial(root);
+    const auto history = prepareHistory(trial);
+    InstalledHost host(input.runtime, trial.absoluteFilePath(QStringLiteral("workspace")));
+    install(host, input.materialPackage, materials);
+    install(host, input.harnessPackage, harness);
+    install(host, input.agentPackage, agent);
+    verify(host.published<ports::HarnessPort>(ports::harnessKey)
+        && !host.published<ports::ModelPort>(ports::modelKey) && !host.published<ports::AgentPort>(ports::agentKey),
+        "independent services did not wait for the model dependency");
+    install(host, input.llmPackage, llm);
+    host.configureHistory(history);
+    host.showChat();
+    until([&] { return modeAvailable(host); }, "reverse installation order did not assemble the service graph");
+    submit(host, QStringLiteral("LOOM_AGENT_REVERSE_ORDER"), true);
+    until([&] { return answersWith(host, QStringLiteral("LOOM_AGENT_REVERSE_ORDER")) == 1; },
+        "Agent did not complete a replay response after reverse installation");
+    host.close();
+}
+
+void exerciseLive(const Inputs& input, const QString& root)
+{
+    const QDir trial(root);
+    const auto history = prepareHistory(trial, QStringLiteral("vllm"));
+    InstalledHost host(input.runtime, trial.absoluteFilePath(QStringLiteral("workspace")));
+    install(host, input.llmPackage, llm);
+    host.configureHistory(history);
+    host.showChat();
+    waitForDirectOnly(host);
+    submit(host, QStringLiteral("Reply with the single English word quartz."));
+    until([&] {
+        return control<QPushButton>(host, "loomAiStop")->isHidden()
+            && answersWith(host, QStringLiteral("quartz")) == 1;
+    }, "the isolated installed LLM did not receive the expected local vLLM response", 45000);
+    host.capture(QDir(input.evidence).absoluteFilePath(QStringLiteral("vllm-llm-only.png")));
+    host.close();
+}
+
+void exerciseLiveTool(const Inputs& input, const QString& root)
+{
+    const QDir trial(root);
+    const auto history = prepareHistory(trial, QStringLiteral("vllm"));
+    const auto digits = QStringLiteral("7294816350627");
+    const auto name = QStringLiteral("vllm-test-code.md");
+    const auto path = prepareMaterial(trial, name, "The verification code is " + digits.toUtf8() + ".\n");
+
+    InstalledHost host(input.runtime, trial.absoluteFilePath(QStringLiteral("workspace")));
+    install(host, input.materialPackage, materials);
+    install(host, input.harnessPackage, harness);
+    install(host, input.agentPackage, agent);
+    install(host, input.llmPackage, llm);
+    host.configureHistory(history);
+    host.showChat();
+    until([&] {
+        return modeAvailable(host) && host.published<ports::MaterialToolPort>(ports::materialsKey);
+    }, "the installed tool chain did not become ready");
+
+    chooseMaterial(host, path);
+    auto* upload = control<QCheckBox>(host, "loomAiAllowMaterialUpload");
+    verify(upload->isVisible() && !upload->isChecked(), "synthetic material model permission was not gated");
+    upload->click();
+    submit(host, QStringLiteral("Call read_material with the supplied MaterialId. After the tool returns, "
+        "reply with only the verification code from the material. Do not guess the digits."), true);
+    expectPendingApproval(host, 45000);
+    verify(answersWith(host, digits) == 0, "the model showed the material bytes before Harness approval");
+    host.capture(QDir(input.evidence).absoluteFilePath(QStringLiteral("vllm-tool-approval.png")));
+    control<QPushButton>(host, "loomAiAllow")->click();
+    until([&] {
+        const auto citations = host.chat()->findChildren<QPushButton*>(QStringLiteral("loomAiReference"));
+        const auto copies = std::count_if(citations.cbegin(), citations.cend(), [&](const auto* citation) {
+            return citation->text() == name;
+        });
+        return control<QFrame>(host, "loomAiApproval")->isHidden()
+            && control<QPushButton>(host, "loomAiStop")->isHidden()
+            && answersWith(host, digits) == 1 && copies == 2;
+    }, "approved vLLM tool result did not produce a completed answer and an assistant citation", 45000);
+    host.capture(QDir(input.evidence).absoluteFilePath(QStringLiteral("vllm-tool-completed.png")));
+    host.close();
+}
+
+void child(const QStringList& original, const QString& phase, const QString& directory)
+{
+    QProcess process;
+    process.setProcessChannelMode(QProcess::ForwardedChannels);
+    const QDir runtime(original.first());
+    process.setWorkingDirectory(runtime.absolutePath());
+    const auto executable = QFileInfo(QCoreApplication::applicationFilePath()).fileName();
+    process.start(runtime.absoluteFilePath(executable), original + QStringList{phase, directory});
+    verify(process.waitForStarted(), "failed to launch an isolated test process");
+    if (!process.waitForFinished(phase.startsWith(QStringLiteral("live")) ? 105000 : 30000)) {
+        process.kill();
+        process.waitForFinished();
+        throw std::runtime_error("installed integration test process exceeded its deadline");
+    }
+    verify(process.exitStatus() == QProcess::NormalExit && process.exitCode() == 0,
+        "installed integration test process failed");
+}
+
+void stageRuntime(const QString& source, const QString& destination)
+{
+    const QDir input(source);
+    const QDir output(destination);
+    verify(QFileInfo(input.absoluteFilePath(QStringLiteral("workbench.exe"))).isFile(),
+        "Loom installed runtime directory does not contain workbench.exe");
+    QDirIterator files(source, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
+    while (files.hasNext()) {
+        const QString path = files.next();
+        const auto copy = output.absoluteFilePath(input.relativeFilePath(path));
+        verify(output.mkpath(QFileInfo(copy).absolutePath()) && QFile::copy(path, copy),
+            "failed to stage private release copy");
+    }
+    // The product loader searches the application's directory for its shared
+    // SDK libraries. The probe runs alongside the unmodified release binary.
+    const auto executable = QCoreApplication::applicationFilePath();
+    verify(QFile::copy(executable, output.absoluteFilePath(QFileInfo(executable).fileName())),
+        "failed to stage integration probe");
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+    QApplication app(argc, argv);
+    QCoreApplication::setOrganizationName(QStringLiteral("LoomAiIntegration"));
+    QStandardPaths::setTestModeEnabled(true);
+    try {
+        auto arguments = app.arguments().mid(1);
+        verify(arguments.size() == 6 || arguments.size() == 7 || arguments.size() == 8,
+            "usage: loom_ai_installed_test runtime llm agent harness materials evidence [live|live-tool]");
+        const Inputs input{arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5]};
+        if (arguments.size() <= 7) {
+            const auto live = arguments.size() == 7 ? arguments.takeLast() : QString{};
+            verify(live.isEmpty() || live == QStringLiteral("live") || live == QStringLiteral("live-tool"),
+                "unknown optional integration mode");
+            verify(QDir().mkpath(input.evidence), "cannot create screenshot directory");
+            QTemporaryDir runtimeCopy;
+            QTemporaryDir trial;
+            QTemporaryDir reverse;
+            verify(runtimeCopy.isValid() && trial.isValid() && reverse.isValid(),
+                "cannot allocate isolated workspaces");
+            stageRuntime(input.runtime, runtimeCopy.path());
+            arguments[0] = runtimeCopy.path();
+            if (!live.isEmpty()) {
+                child(arguments, live, trial.path());
+                return 0;
+            }
+            child(arguments, QStringLiteral("forward"), trial.path());
+            child(arguments, QStringLiteral("reopen"), trial.path());
+            child(arguments, QStringLiteral("reverse"), reverse.path());
+            return 0;
+        }
+        const auto& phase = arguments[6];
+        const auto root = QFileInfo(arguments[7]).absoluteFilePath();
+        QCoreApplication::setApplicationName(QStringLiteral("LoomAiIntegration-") + QFileInfo(root).fileName());
+        QCoreApplication::addLibraryPath(input.runtime);
+        // Qt's offscreen platform does not discover the Windows font collection.
+        const auto font = QFontDatabase::addApplicationFont(
+            QDir(qEnvironmentVariable("WINDIR")).absoluteFilePath(QStringLiteral("Fonts/msyh.ttc")));
+        verify(font != -1 && !QFontDatabase::applicationFontFamilies(font).isEmpty(),
+            "could not load the installed Chinese UI font for screenshot evidence");
+        app.setFont(QFont(QFontDatabase::applicationFontFamilies(font).first()));
+        QLibrary uiRuntime(QDir(input.runtime).absoluteFilePath(QStringLiteral("plugin_runtime_ui.dll")));
+        uiRuntime.setLoadHints(QLibrary::PreventUnloadHint);
+        if (!uiRuntime.load()) throw std::runtime_error(uiRuntime.errorString().toStdString());
+        if (phase == QStringLiteral("forward")) exerciseForward(input, root);
+        else if (phase == QStringLiteral("reopen")) exerciseReopen(input, root);
+        else if (phase == QStringLiteral("reverse")) exerciseReverse(input, root);
+        else if (phase == QStringLiteral("live")) exerciseLive(input, root);
+        else if (phase == QStringLiteral("live-tool")) exerciseLiveTool(input, root);
+        else throw std::runtime_error("unknown integration phase");
+        std::cout << phase.toStdString() << " passed\n";
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

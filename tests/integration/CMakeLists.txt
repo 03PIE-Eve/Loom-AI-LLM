@@ -1,0 +1,41 @@
+cmake_minimum_required(VERSION 3.21)
+project(LoomAiInstalledIntegration LANGUAGES CXX)
+
+find_package(WorkbenchHost CONFIG REQUIRED)
+find_package(LoomAiContracts 1 CONFIG REQUIRED)
+find_package(Qt5 5.15.2 EXACT CONFIG REQUIRED COMPONENTS Widgets)
+include(CTest)
+
+set(LOOM_AI_TEST_RUNTIME "" CACHE PATH "Loom release directory with system bundles and runtime DLLs")
+set(LOOM_AI_TEST_MODULE_BUILD "" CACHE PATH "Loom Release build directory containing src/module private host libraries")
+option(LOOM_AI_TEST_LIVE_VLLM "Run synthetic direct and tool-assisted questions using local vLLM" OFF)
+foreach(role IN ITEMS LLM AGENT HARNESS MATERIALS)
+    set(LOOM_AI_TEST_${role} "" CACHE FILEPATH "Installed integration input for ${role}")
+endforeach()
+
+foreach(module_lib IN ITEMS qt native requests abi)
+    find_library(LOOM_AI_MODULE_${module_lib} NAMES plugin_runtime_module_${module_lib}
+        PATHS "${LOOM_AI_TEST_MODULE_BUILD}/src/module" NO_DEFAULT_PATH REQUIRED)
+endforeach()
+
+add_executable(loom_ai_installed_test installed_ai.cpp installed_host.cpp)
+target_compile_features(loom_ai_installed_test PRIVATE cxx_std_17)
+target_compile_options(loom_ai_installed_test PRIVATE /utf-8 /permissive-)
+target_link_libraries(loom_ai_installed_test PRIVATE
+    LoomAi::Contracts PluginRuntime::Qt Qt5::Widgets WorkbenchHost::ExtensionPackage WorkbenchHost::ConfigKernel
+    WorkbenchHost::ConfigSession WorkbenchHost::ConfigStoreQt
+    "${LOOM_AI_MODULE_qt}" "${LOOM_AI_MODULE_native}" "${LOOM_AI_MODULE_requests}" "${LOOM_AI_MODULE_abi}")
+
+if(BUILD_TESTING)
+    set(installed_inputs
+        "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "${LOOM_AI_TEST_AGENT}"
+        "${LOOM_AI_TEST_HARNESS}" "${LOOM_AI_TEST_MATERIALS}" "${CMAKE_BINARY_DIR}/artifacts")
+    add_test(NAME ai.installed_four_packages COMMAND loom_ai_installed_test ${installed_inputs})
+    set_tests_properties(ai.installed_four_packages PROPERTIES TIMEOUT 100)
+    if(LOOM_AI_TEST_LIVE_VLLM)
+        add_test(NAME ai.installed_llm_vllm COMMAND loom_ai_installed_test ${installed_inputs} live)
+        add_test(NAME ai.installed_four_packages_vllm_tool COMMAND loom_ai_installed_test ${installed_inputs} live-tool)
+        set_tests_properties(ai.installed_llm_vllm ai.installed_four_packages_vllm_tool
+            PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 115)
+    endif()
+endif()
