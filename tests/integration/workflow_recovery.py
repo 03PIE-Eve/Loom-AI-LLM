@@ -5,6 +5,7 @@ import http.client
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -56,11 +57,20 @@ def only_file(directory):
 
 
 def history(root):
-    uri = (root / "history" / "history.sqlite3").as_uri() + "?mode=ro"
-    with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
-        runs = db.execute("SELECT task,id,status FROM runs ORDER BY rowid").fetchall()
-        events = db.execute("SELECT run,update_id,kind FROM events ORDER BY seq").fetchall()
-    return runs, events
+    # All host processes have exited. SQLite may need to roll back a hot journal
+    # before reading. Inspect a copy so the next host sees the exact crash state.
+    with tempfile.TemporaryDirectory(prefix="loom-history-copy-") as scratch:
+        snapshot = Path(scratch) / "history.sqlite3"
+        source = root / "history" / snapshot.name
+        shutil.copyfile(source, snapshot)
+        for suffix in ("-journal", "-wal"):
+            journal = source.with_name(source.name + suffix)
+            if journal.is_file():
+                shutil.copyfile(journal, snapshot.parent / journal.name)
+        with contextlib.closing(sqlite3.connect(snapshot.as_uri() + "?mode=rw", uri=True)) as db:
+            runs = db.execute("SELECT task,id,status FROM runs ORDER BY rowid").fetchall()
+            events = db.execute("SELECT run,update_id,kind FROM events ORDER BY seq").fetchall()
+        return runs, events
 
 
 def test(exe, inputs, root, gate):
