@@ -35,6 +35,8 @@ const auto materials = QStringLiteral("org.loom.ai.tool.materials");
 const auto marker = QStringLiteral("LOOM_AI_APPROVED_SOURCE_2026");
 const auto direct = QStringLiteral("LOOM_LLM_ONLY_FIRST_TURN");
 const auto follow = QStringLiteral("LOOM_LLM_ONLY_FOLLOW_UP");
+const auto summaryFirst = QStringLiteral("sequoia");
+const auto summaryRecent = QStringLiteral("violet");
 
 struct Inputs {
     QString runtime, llmPackage, agentPackage, harnessPackage, materialPackage, evidence;
@@ -380,6 +382,103 @@ void exercisePlanReopen(const Inputs& input, const QString& root)
     host.close();
 }
 
+QDialog* openSummary(InstalledHost& host)
+{
+    auto* marker = control<QPushButton>(host, "loomAiContextSummary");
+    until([&] { return marker->isVisible() && marker->isEnabled(); }, "summary command was not available in the installed LLM");
+    marker->click();
+    QDialog* dialog = nullptr;
+    until([&] {
+        dialog = host.chat()->findChild<QDialog*>(QStringLiteral("loomAiSummaryDialog"));
+        return dialog && dialog->isVisible();
+    }, "the installed LLM did not open the context summary editor");
+    return dialog;
+}
+
+void expectOriginalSummaryTurns(InstalledHost& host)
+{
+    until([&] { return answersWith(host, summaryFirst) == 1 && answersWith(host, summaryRecent) == 1; },
+        "the two original answers were unavailable in the public transcript");
+}
+
+void exerciseLiveSummary(const Inputs& input, const QString& root)
+{
+    const QDir trial(root);
+    const auto history = prepareHistory(trial, QStringLiteral("vllm"));
+    InstalledHost host(input.runtime, trial.absoluteFilePath(QStringLiteral("workspace")));
+    install(host, input.llmPackage, llm);
+    host.configureHistory(history);
+    host.showChat();
+    waitForDirectOnly(host);
+    submit(host, QStringLiteral("This fictional storage exercise concerns a blue cabinet in the north room. The blue "
+        "cabinet has three shelves. The ordinary records are kept on its lower shelf, the reusable metal clips are "
+        "behind the empty boxes on its middle shelf, and unused paper labels sit in a tray on its upper shelf. For "
+        "this synthetic conversation, acknowledge the storage instructions with only the word sequoia."));
+    until([&] {
+        return answersWith(host, summaryFirst) == 1 && control<QPushButton>(host, "loomAiStop")->isHidden();
+    }, "the installed LLM did not complete the first synthetic history turn", 45000);
+    submit(host, QStringLiteral("For the second entry only, acknowledge with the single lowercase word violet."));
+    until([&] {
+        return answersWith(host, summaryRecent) == 1 && control<QPushButton>(host, "loomAiStop")->isHidden();
+    }, "the installed LLM did not complete the recent synthetic history turn", 45000);
+
+    auto* dialog = openSummary(host);
+    auto* generate = dialog->findChild<QPushButton*>(QStringLiteral("loomAiSummaryGenerate"));
+    auto* apply = dialog->findChild<QPushButton*>(QStringLiteral("loomAiSummaryApply"));
+    const auto* source = dialog->findChild<QPlainTextEdit*>(QStringLiteral("loomAiSummarySource"));
+    const auto* target = dialog->findChild<QLabel*>(QStringLiteral("loomAiSummaryTarget"));
+    const auto* preview = dialog->findChild<QPlainTextEdit*>(QStringLiteral("loomAiSummaryPreview"));
+    verify(generate && apply && source && target && preview, "the summary editor did not expose its user controls");
+    verify(generate->isEnabled() && apply->isHidden() && preview->toPlainText().isEmpty(),
+        "opening the summary editor did not preserve the explicit generate and apply steps");
+    const auto original = source->toPlainText();
+    verify(original.contains(QStringLiteral("blue cabinet")) && original.contains(summaryFirst) && !original.contains(summaryRecent),
+        "the summary's selected public prefix included the wrong turns");
+    verify(target->text().contains(qEnvironmentVariable("LOOM_AI_VLLM_MODEL", "qwen35-4b"))
+        && target->text().contains(qEnvironmentVariable("LOOM_AI_VLLM_ENDPOINT", "http://127.0.0.1:8000/v1/chat/completions")),
+        "the summary editor did not show the selected local model and receiving endpoint");
+    generate->click();
+    until([&] { return apply->isVisible() && apply->isEnabled(); }, "local vLLM did not generate a summary preview", 45000);
+    const auto text = preview->toPlainText();
+    verify(!text.trimmed().isEmpty() && text.toUtf8().size() < original.toUtf8().size(),
+        "the model did not generate a shorter preview of the selected public turns");
+    verify(control<QPushButton>(host, "loomAiContextSummary")->text() == QStringLiteral("会话摘要"),
+        "the summary preview became active before the explicit apply action");
+    verify(dialog->grab().save(QDir(input.evidence).absoluteFilePath(QStringLiteral("vllm-summary-preview.png"))),
+        "failed to capture the real summary preview dialog");
+    apply->click();
+    until([&] { return control<QPushButton>(host, "loomAiContextSummary")->text() == QStringLiteral("摘要已启用"); },
+        "the installed LLM did not display the saved active summary");
+    expectOriginalSummaryTurns(host);
+    writeFixtureFile(trial, QStringLiteral("summary-proof.txt"), text.toUtf8());
+    host.close();
+}
+
+void exerciseSummaryReopen(const Inputs& input, const QString& root)
+{
+    const QDir trial(root);
+    InstalledHost host(input.runtime, trial.absoluteFilePath(QStringLiteral("workspace")));
+    host.showChat();
+    waitForDirectOnly(host);
+    expectOriginalSummaryTurns(host);
+    verify(control<QPushButton>(host, "loomAiContextSummary")->text() == QStringLiteral("摘要已启用"),
+        "a fresh installed LLM process did not recover the active summary marker");
+    host.capture(QDir(input.evidence).absoluteFilePath(QStringLiteral("vllm-summary-reopened.png")));
+
+    QFile checkpoint(trial.absoluteFilePath(QStringLiteral("summary-proof.txt")));
+    verify(checkpoint.open(QIODevice::ReadOnly), "the original local vLLM summary evidence is unavailable");
+    auto* dialog = openSummary(host);
+    const auto* saved = dialog->findChild<QPlainTextEdit*>(QStringLiteral("loomAiSavedSummary"));
+    auto* restore = dialog->findChild<QPushButton*>(QStringLiteral("loomAiRestoreFullHistory"));
+    verify(saved && saved->toPlainText().toUtf8() == checkpoint.readAll() && restore && restore->isEnabled(),
+        "the reopened summary text differs from the preview or cannot be restored");
+    restore->click();
+    until([&] { return control<QPushButton>(host, "loomAiContextSummary")->text() == QStringLiteral("会话摘要"); },
+        "restoring the full context did not remove the active summary marker");
+    expectOriginalSummaryTurns(host);
+    host.close();
+}
+
 void child(const QStringList& original, const QString& phase, const QString& directory)
 {
     QProcess process;
@@ -428,11 +527,12 @@ int main(int argc, char** argv)
     try {
         auto arguments = app.arguments().mid(1);
         verify(arguments.size() == 6 || arguments.size() == 7 || arguments.size() == 8,
-            "usage: loom_ai_installed_test runtime llm agent harness materials evidence [live|live-tool|live-plan]");
+            "usage: loom_ai_installed_test runtime llm agent harness materials evidence [live|live-tool|live-plan|live-summary]");
         const Inputs input{arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5]};
         if (arguments.size() <= 7) {
             const auto live = arguments.size() == 7 ? arguments.takeLast() : QString{};
-            verify(live.isEmpty() || live == QStringLiteral("live") || live == QStringLiteral("live-tool") || live == QStringLiteral("live-plan"),
+            verify(live.isEmpty() || live == QStringLiteral("live") || live == QStringLiteral("live-tool")
+                || live == QStringLiteral("live-plan") || live == QStringLiteral("live-summary"),
                 "unknown optional integration mode");
             verify(QDir().mkpath(input.evidence), "cannot create screenshot directory");
             QTemporaryDir runtimeCopy;
@@ -445,6 +545,7 @@ int main(int argc, char** argv)
             if (!live.isEmpty()) {
                 child(arguments, live, trial.path());
                 if (live == QStringLiteral("live-plan")) child(arguments, QStringLiteral("reopen-plan"), trial.path());
+                if (live == QStringLiteral("live-summary")) child(arguments, QStringLiteral("reopen-summary"), trial.path());
                 return 0;
             }
             child(arguments, QStringLiteral("forward"), trial.path());
@@ -472,6 +573,8 @@ int main(int argc, char** argv)
         else if (phase == QStringLiteral("live-tool")) exerciseLiveTool(input, root);
         else if (phase == QStringLiteral("live-plan")) exerciseLivePlan(input, root);
         else if (phase == QStringLiteral("reopen-plan")) exercisePlanReopen(input, root);
+        else if (phase == QStringLiteral("live-summary")) exerciseLiveSummary(input, root);
+        else if (phase == QStringLiteral("reopen-summary")) exerciseSummaryReopen(input, root);
         else throw std::runtime_error("unknown integration phase");
         std::cout << phase.toStdString() << " passed\n";
         return 0;

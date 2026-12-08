@@ -8,7 +8,7 @@ include(CTest)
 
 set(LOOM_AI_TEST_RUNTIME "" CACHE PATH "Loom release directory with system bundles and runtime DLLs")
 set(LOOM_AI_TEST_MODULE_BUILD "" CACHE PATH "Loom Release build directory containing src/module private host libraries")
-option(LOOM_AI_TEST_LIVE_VLLM "Run synthetic direct, tool-assisted, and planning questions using local vLLM" OFF)
+option(LOOM_AI_TEST_LIVE_VLLM "Run installed chat, tools, planning, and context summary cases using local vLLM" OFF)
 foreach(role IN ITEMS LLM AGENT HARNESS MATERIALS)
     set(LOOM_AI_TEST_${role} "" CACHE FILEPATH "Installed integration input for ${role}")
 endforeach()
@@ -36,8 +36,9 @@ if(BUILD_TESTING)
         add_test(NAME ai.installed_llm_vllm COMMAND loom_ai_installed_test ${installed_inputs} live)
         add_test(NAME ai.installed_four_packages_vllm_tool COMMAND loom_ai_installed_test ${installed_inputs} live-tool)
         add_test(NAME ai.installed_four_packages_vllm_plan COMMAND loom_ai_installed_test ${installed_inputs} live-plan)
+        add_test(NAME ai.installed_llm_vllm_summary COMMAND loom_ai_installed_test ${installed_inputs} live-summary)
         set_tests_properties(ai.installed_llm_vllm ai.installed_four_packages_vllm_tool
-            ai.installed_four_packages_vllm_plan
+            ai.installed_four_packages_vllm_plan ai.installed_llm_vllm_summary
             PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 115)
     endif()
 endif()
