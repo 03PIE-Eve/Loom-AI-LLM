@@ -2,6 +2,8 @@
 
 #include "model_gateway.hpp"
 #include <loom_ai/material_source.hpp>
+#include <loom_ai/workflow_material.hpp>
+#include <loom_ai/action_receipts.hpp>
 #include <loom_ai/planning.hpp>
 #include <QObject>
 #include <QSet>
@@ -15,8 +17,13 @@ public:
     ModelDispatch(Runner runner, QObject* parent);
     ~ModelDispatch() override;
 
+    struct WorkflowTask {
+        QString taskId;
+        QSet<QString> runs;
+        QHash<QString, QSet<QString>> priorApprovals;
+    };
     void admit(const QString& runId, ModelRequest baseline, QVector<ports::Material> materials,
-               QSet<QString> remotelyPermitted, plugin_runtime::CancellationToken stop, QString presetId = {});
+               QSet<QString> remotelyPermitted, plugin_runtime::CancellationToken stop, QString presetId = {}, WorkflowTask task = {});
     void release(const QString& runId);
     ModelUsage usage(const QString& runId) const;
     bool approveMaterial(const QString& runId, const QString& actionId, bool allow);
@@ -32,9 +39,14 @@ public:
     ports::Task shutdown();
 
 private:
+    friend class MaterialWorkflow;
     ports::Task send(ports::ModelStep, ports::Delta, std::shared_ptr<ports::ModelReply>, std::shared_ptr<ports::PlanReply>);
     struct State;
     std::shared_ptr<State> state_;
 };
+
+using ReceiptLookup = std::function<ports::ActionReceipt(const QString&, const QString&)>;
+std::shared_ptr<ports::WorkflowMaterialPort> materialWorkflow(std::shared_ptr<ModelDispatch> owner, ReceiptLookup lookup,
+                                                            plugin_runtime::CancellationToken binding = {});
 
 } // namespace loom_ai

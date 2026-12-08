@@ -41,6 +41,7 @@ struct SessionController::Run {
     HistorySubmission input;
     Settings settings;
     QString presetId;
+    ModelDispatch::WorkflowTask workflow;
     bool acceptsMaterials = true;
     QVector<ModelMessage> previous;
     pr::CancellationSource stop;
@@ -354,6 +355,17 @@ void SessionController::admit(std::shared_ptr<Run> run, const QString& path, boo
         if (!path.isEmpty()) run->input.materials.append(snapshot(path, !usesEndpoint(run->settings) || upload, run->input.endpoint));
         run->admission = retryTask.isEmpty() ? db->submit(run->input) : db->retry(retryTask, run->input.requestKey);
         auto history = db->turns(run->admission.conversationId);
+        if (run->presetId == "material-workflow") {
+            run->workflow.taskId = run->admission.taskId;
+            for (const auto& turn : history)
+                if (turn.taskId == run->workflow.taskId) run->workflow.runs.insert(turn.runId);
+            if (!retryTask.isEmpty()) {
+                const QString prefix = QStringLiteral("llm.decision/");
+                for (const auto& event : db->eventsAfter(run->admission.conversationId, 0))
+                    if (event.taskId == retryTask && event.kind == "decision_allowed" && event.updateId.startsWith(prefix))
+                        run->workflow.priorApprovals[event.runId].insert(event.updateId.mid(prefix.size()));
+            }
+        }
         return [this, run, before, history, scope, archived] {
             const bool follow = selected_ == before && filter_.workspace == scope && filter_.archived == archived;
             admitting_.remove(before);
@@ -412,7 +424,7 @@ void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> 
         if (page_ && selected_ == run->admission.conversationId) page_->setStreamingDraft(run->draft);
     };
     model_->admit(id, baseline, run->acceptsMaterials ? materials : QVector<ports::Material>{},
-                  run->acceptsMaterials ? permitted : QSet<QString>{}, run->stop.token(), run->presetId);
+                  run->acceptsMaterials ? permitted : QSet<QString>{}, run->stop.token(), run->presetId, std::move(run->workflow));
     if (run->stop.token().isCancellationRequested()) {
         run->pending = pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Cancelled"));
     } else if (!enhanced) {

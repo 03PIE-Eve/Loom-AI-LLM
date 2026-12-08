@@ -28,6 +28,7 @@ struct Call {
     Delta delta;
     std::shared_ptr<ModelReply> output;
     std::shared_ptr<PlanReply> plan;
+    std::shared_ptr<AgentReply> workflowReply;
     QJsonArray submitted;
     QSet<QString> offered;
     QStringList references;
@@ -56,7 +57,9 @@ struct PreparedRead {
 
 struct Admission {
     ModelRequest baseline;
-    bool planning = false;
+    QString preset;
+    ModelDispatch::WorkflowTask workflowTask;
+    QString proposedRead;
     QHash<QString, Material> materials;
     QSet<QString> permitted;
     pr::CancellationToken stop;
@@ -172,6 +175,29 @@ struct ModelDispatch::State {
     bool closing = false;
     pr::Promise<void> drained;
 
+    Task start(const std::shared_ptr<Admission>& a, const std::shared_ptr<Call>& call, ModelRequest request)
+    {
+        try {
+            call->worker = std::thread([call, request = std::move(request), runner = runner] {
+                try {
+                    call->result = runner(request, [call] { return call->cancelled(); }, [call](const QString& chunk) {
+                        if (!call->delta) return;
+                        std::lock_guard<std::mutex> guard(call->mutex);
+                        call->chunks += chunk;
+                    });
+                } catch (...) {
+                    call->result = {ModelStatus::Failed, QStringLiteral("Model worker failed."), {}, {}};
+                }
+                call->finished.store(true, std::memory_order_release);
+            });
+        } catch (const std::system_error&) {
+            return pr::failedTask(pr::makeError(pr::ErrorCode::ActivationFailed, "Could not start model worker"));
+        }
+        a->call = call;
+        if (!timer.isActive()) timer.start();
+        return call->done.task();
+    }
+
     void tick()
     {
         // A UI callback may release a Run or admit a separate conversation.
@@ -199,6 +225,8 @@ struct ModelDispatch::State {
                 call->done.reject(pr::makeError(pr::ErrorCode::CallbackFailed, result.error.toStdString()));
             } else if (!validReturnedTools(*call)) {
                 call->done.reject(pr::makeError(pr::ErrorCode::AbiProtocol, "Model returned an ambiguous or unavailable tool call"));
+            } else if (call->workflowReply && result.text.trimmed().isEmpty()) {
+                call->done.reject(pr::makeError(pr::ErrorCode::AbiProtocol, "Material workflow returned an empty summary"));
             } else if (call->plan && !decodePlan(result.text, *call->plan)) {
                 call->done.reject(pr::makeError(pr::ErrorCode::AbiProtocol, "Model returned an invalid plan"));
             } else {
@@ -210,6 +238,7 @@ struct ModelDispatch::State {
                     a->usage.totalTokens += result.usage->totalTokens;
                 }
                 if (call->output) *call->output = {result.text, result.toolCalls};
+                if (call->workflowReply) *call->workflowReply = {result.text, call->references};
                 a->completedStep = true;
                 a->verifiedPrefix = call->submitted;
                 a->issuedTools = result.toolCalls;
@@ -272,12 +301,13 @@ ModelDispatch::~ModelDispatch()
 }
 
 void ModelDispatch::admit(const QString& id, ModelRequest baseline, QVector<ports::Material> materials,
-                          QSet<QString> permitted, pr::CancellationToken stop, QString presetId)
+                          QSet<QString> permitted, pr::CancellationToken stop, QString presetId, WorkflowTask task)
 {
     if (state_->closing || id.isEmpty() || state_->runs.contains(id)) return;
     auto a = std::make_shared<Admission>();
     a->baseline = std::move(baseline);
-    a->planning = presetId == QStringLiteral("plan");
+    a->preset = std::move(presetId);
+    a->workflowTask = std::move(task);
     a->permitted = std::move(permitted);
     a->stop = std::move(stop);
     for (const auto& material : materials) {
@@ -315,6 +345,15 @@ pr::Result<QString> ModelDispatch::prepare(const QString& run, const QString& ac
     if (material == a->materials.cend() || material->name != metadata.name || material->sha256 != metadata.sha256 ||
         QCryptographicHash::hash(material->bytes, QCryptographicHash::Sha256).toHex() != metadata.sha256)
         return Result::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "Unknown material snapshot"));
+    auto reserve = [&](const QString& callId) {
+        const auto ticket = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        a->usedActions.insert(action);
+        a->reservedCalls.insert(callId);
+        a->reads.insert(action, {metadata.id, callId, ticket, false});
+        return Result::success(ticket);
+    };
+    if (a->preset == "material-workflow" && a->proposedRead == action)
+        return reserve(action);
     for (const auto& value : a->issuedTools) {
         const auto call = value.toObject();
         const auto callId = call.value("id").toString();
@@ -322,11 +361,7 @@ pr::Result<QString> ModelDispatch::prepare(const QString& run, const QString& ac
         const auto args = QJsonDocument::fromJson(fn.value("arguments").toString().toUtf8()).object();
         if (fn.value("name") != "read_material" || args.size() != 1 || args.value("materialId") != metadata.id ||
             callId.isEmpty() || a->reservedCalls.contains(callId)) continue;
-        const auto ticket = QUuid::createUuid().toString(QUuid::WithoutBraces);
-        a->usedActions.insert(action);
-        a->reservedCalls.insert(callId);
-        a->reads.insert(action, {metadata.id, callId, ticket, false});
-        return Result::success(ticket);
+        return reserve(callId);
     }
     return Result::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "No matching model read is pending"));
 }
@@ -399,7 +434,7 @@ ports::Task ModelDispatch::send(ports::ModelStep step, ports::Delta delta, std::
     if (thread() != QThread::currentThread())
         return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "Model call requires the owning thread"));
     auto a = state_->runs.value(step.runId);
-    if (!a || a->released || state_->closing || (!output && !plan) || a->planning != static_cast<bool>(plan))
+    if (!a || a->released || state_->closing || (!output && !plan) || a->preset == "material-workflow" || (a->preset == "plan") != static_cast<bool>(plan))
         return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Model Run is not admitted"));
     if (a->stop.isCancellationRequested() || step.cancel.isCancellationRequested())
         return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Model request cancelled"));
@@ -416,25 +451,95 @@ ports::Task ModelDispatch::send(ports::ModelStep step, ports::Delta delta, std::
     call->submitted = std::move(step.continuation);
     for (const auto& tool : step.tools) call->offered.insert(tool.name);
     call->references = std::move(step.referencedMaterials);
-    try {
-        call->worker = std::thread([call, request = std::move(request), runner = state_->runner] {
-            try {
-                call->result = runner(request, [call] { return call->cancelled(); }, [call](const QString& chunk) {
-                    if (!call->delta) return;
-                    std::lock_guard<std::mutex> guard(call->mutex);
-                    call->chunks += chunk;
-                });
-            } catch (...) {
-                call->result = {ModelStatus::Failed, QStringLiteral("Model worker failed."), {}, {}};
-            }
-            call->finished.store(true, std::memory_order_release);
-        });
-    } catch (const std::system_error&) {
-        return pr::failedTask(pr::makeError(pr::ErrorCode::ActivationFailed, "Could not start model worker"));
+    return state_->start(a, call, std::move(request));
+}
+
+class MaterialWorkflow final : public WorkflowMaterialPort {
+public:
+    MaterialWorkflow(std::shared_ptr<ModelDispatch> owner, ReceiptLookup lookup, pr::CancellationToken binding)
+        : owner_(std::move(owner)), lookup_(std::move(lookup)), binding_(std::move(binding)) {}
+
+    pr::Result<WorkflowScope> scope(const QString& run) const override
+    {
+        using Result = pr::Result<WorkflowScope>;
+        if (owner_->thread() != QThread::currentThread())
+            return Result::failure(pr::makeError(pr::ErrorCode::WrongThread, "Workflow requires the owner's thread"));
+        const auto a = owner_->state_->runs.value(run);
+        if (!a || binding_.isCancellationRequested() || a->released || a->stop.isCancellationRequested() || a->preset != "material-workflow" ||
+            a->workflowTask.taskId.isEmpty() || !a->workflowTask.runs.contains(run) || a->materials.size() != 1 ||
+            !a->baseline.materials.isEmpty() || !a->baseline.tools.isEmpty())
+            return Result::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "No active single-material workflow"));
+        const auto& material = a->materials.cbegin().value();
+        if (a->baseline.materialIds != QStringList{material.id})
+            return Result::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "Workflow material scope mismatch"));
+        return Result::success({a->workflowTask.taskId, {material.id, material.name, {}, material.sha256}});
     }
-    a->call = call;
-    if (!state_->timer.isActive()) state_->timer.start();
-    return call->done.task();
+
+    pr::Result<void> proposeRead(const QString& run, const QString& action) override
+    {
+        auto current = scope(run);
+        if (!current.hasValue()) return pr::Result<void>::failure(current.error());
+        const auto a = owner_->state_->runs.value(run);
+        if (action.isEmpty() || !a->proposedRead.isEmpty() || a->call || a->completedStep)
+            return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::ConfigConflict, "Another workflow action exists"));
+        a->proposedRead = action;
+        return pr::Result<void>::success();
+    }
+
+    Task summarize(const QString& run, const QString& receiptRun, const QString& action, Delta delta,
+                   std::shared_ptr<AgentReply> output) override
+    {
+        const auto current = scope(run);
+        if (!current.hasValue()) return pr::failedTask(current.error());
+        const auto a = owner_->state_->runs.value(run);
+        const auto& metadata = current.value().material;
+        const bool reused = receiptRun != run;
+        const bool ownerApproved = reused
+            ? a->proposedRead.isEmpty() && a->workflowTask.priorApprovals.value(receiptRun).contains(action)
+            : a->proposedRead == action && a->checkedCalls.contains(action);
+        if (!output || action.isEmpty() || a->call || a->completedStep || !a->workflowTask.runs.contains(receiptRun) ||
+            !ownerApproved)
+            return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Workflow read is outside the admitted task"));
+        auto request = a->baseline;
+        if (request.messages.isEmpty() || request.messages.last().role != "user" ||
+            (request.config.provider == ModelProvider::Vllm && (!a->permitted.contains(metadata.id) ||
+             request.config.endpoint != request.approvedEndpoint || !isLocalModelEndpoint(request.config.endpoint))))
+            return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Workflow destination or input not authorized"));
+        const auto receipt = lookup_(receiptRun, action);
+        QString body;
+        const auto error = snapshotBody(a->materials.value(metadata.id), body);
+        const auto refs = QStringList{metadata.id};
+        if (!error.isEmpty() || receipt.status != ActionReceiptStatus::Completed || receipt.runId != receiptRun ||
+            receipt.actionId != action || receipt.toolName != "read_material" || receipt.generation.isEmpty() ||
+            !receipt.harnessApproved || !receipt.ownerCheckout || receipt.materialId != metadata.id ||
+            receipt.references != refs || receipt.snapshotSha256 != metadata.sha256 ||
+            receipt.resultSha256 != QCryptographicHash::hash(body.toUtf8(), QCryptographicHash::Sha256).toHex())
+            return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Receipt does not prove the selected material read"));
+        // Receipt lookup enters another plugin. Recheck the admission after that callback.
+        if (binding_.isCancellationRequested() || a->released || a->stop.isCancellationRequested() || a->call || a->completedStep)
+            return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Workflow admission changed"));
+        request.messages.prepend({"system", QStringLiteral("Summarize the selected material for the user's request. "
+            "Use the attached snapshot as source material. Respond in the user's language.")});
+        request.materialIds.clear();
+        request.materials.append({metadata.name, body, true});
+        auto call = std::make_shared<Call>();
+        call->ownerStop = a->stop;
+        call->stepStop = binding_;
+        call->delta = std::move(delta);
+        call->workflowReply = std::move(output);
+        call->references = refs;
+        return owner_->state_->start(a, call, std::move(request));
+    }
+private:
+    std::shared_ptr<ModelDispatch> owner_;
+    ReceiptLookup lookup_;
+    pr::CancellationToken binding_;
+};
+
+std::shared_ptr<WorkflowMaterialPort> materialWorkflow(std::shared_ptr<ModelDispatch> owner, ReceiptLookup lookup,
+                                                       pr::CancellationToken binding)
+{
+    return std::make_shared<MaterialWorkflow>(std::move(owner), std::move(lookup), std::move(binding));
 }
 
 ports::Task ModelDispatch::shutdown()

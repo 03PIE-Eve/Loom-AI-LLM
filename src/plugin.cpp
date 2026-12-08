@@ -28,6 +28,25 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     auto modelChild = root.inject(model);
     if (!modelChild.hasValue()) return pr::Result<void>::failure(modelChild.error());
 
+    pr::Runtime workflow([session](pr::Context context) {
+        auto receipts = context.consume<ActionReceiptPort>({actionReceiptsKey});
+        if (!receipts.hasValue()) return pr::failedTask(receipts.error());
+        auto publish = context.effect([context, session, ref = receipts.value()](pr::EffectSetupContext setup) {
+            auto lookup = [ref](const QString& run, const QString& action) {
+                ActionReceipt receipt;
+                const auto access = ref.withService([&](ActionReceiptPort& port) { receipt = port.lookup(run, action); });
+                return access.hasValue() ? receipt : ActionReceipt{};
+            };
+            auto gateway = loom_ai::materialWorkflow(session->model(), std::move(lookup), setup.cancellation());
+            auto result = context.provide<WorkflowMaterialPort>({workflowMaterialKey}, gateway);
+            return result.hasValue() ? pr::completedTask() : pr::failedTask(result.error());
+        }, "loom.ai.workflow.receipts");
+        return publish.hasValue() ? publish.value().ready() : pr::failedTask(publish.error());
+    }, {pr::ServiceRequirement::of<ActionReceiptPort>({actionReceiptsKey})},
+       {pr::ServiceOutput::of<WorkflowMaterialPort>({workflowMaterialKey})});
+    auto workflowChild = root.inject(workflow);
+    if (!workflowChild.hasValue()) return pr::Result<void>::failure(workflowChild.error());
+
     pr::Runtime planning([session](pr::Context context) {
         auto port = context.provide<PlanningPort>({planningKey}, session->model());
         return port.hasValue() ? pr::completedTask() : pr::failedTask(port.error());
