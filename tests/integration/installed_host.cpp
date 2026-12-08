@@ -240,6 +240,17 @@ void InstalledHost::capture(const QString& path) const
     verify(page != nullptr && page->window()->grab().save(path), "failed to capture the installed Loom desktop");
 }
 
+QStringList InstalledHost::notificationTexts() const
+{
+    QStringList texts;
+    const auto service = checked(kernel_->services().find<pr::ui::NotificationService>({wb::notificationsService}));
+    checked(service.withService([&](pr::ui::NotificationService& notifications) {
+        for (const auto& item : checked(notifications.snapshot()))
+            texts.append(QString::fromStdString(item.notification.text));
+    }));
+    return texts;
+}
+
 void InstalledHost::close()
 {
     if (closed_) return;

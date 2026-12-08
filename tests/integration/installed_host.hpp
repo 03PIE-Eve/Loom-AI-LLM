@@ -46,6 +46,7 @@ public:
     void showChat();
     QWidget* chat() const;
     void capture(const QString& path) const;
+    QStringList notificationTexts() const;
     void close();
 
     template<class T>

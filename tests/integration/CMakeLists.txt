@@ -2,6 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 project(LoomAiInstalledIntegration LANGUAGES CXX)
 
 find_package(WorkbenchHost CONFIG REQUIRED)
+find_package(PluginRuntime CONFIG REQUIRED COMPONENTS Ui)
 find_package(LoomAiContracts 1 CONFIG REQUIRED)
 find_package(Qt5 5.15.2 EXACT CONFIG REQUIRED COMPONENTS Widgets)
 include(CTest)
@@ -12,6 +13,7 @@ option(LOOM_AI_TEST_LIVE_VLLM "Run installed chat, tools, planning, and context 
 option(LOOM_AI_TEST_DELEGATED_REVIEW "Verify installed delegated-review providers and cold report recovery" OFF)
 option(LOOM_AI_TEST_SKILLS "Verify installed Wuwe skills, command activation and current-text model scope" OFF)
 option(LOOM_AI_TEST_FILE_SEARCH "Verify file search and preview after upgrading the installed Files plugin" OFF)
+option(LOOM_AI_TEST_REMINDERS "Verify durable scoped conversation reminders without model calls" OFF)
 set(LOOM_AI_TEST_FILES "" CACHE FILEPATH "Optional installed Files package for the local workspace browser")
 set(LOOM_AI_TEST_PRIOR_FILES "" CACHE FILEPATH "Earlier Files package providing workspace browsing")
 foreach(role IN ITEMS LLM AGENT HARNESS MATERIALS)
@@ -23,11 +25,11 @@ foreach(module_lib IN ITEMS qt native requests abi)
         PATHS "${LOOM_AI_TEST_MODULE_BUILD}/src/module" NO_DEFAULT_PATH REQUIRED)
 endforeach()
 
-add_executable(loom_ai_installed_test installed_ai.cpp installed_host.cpp installed_chat.cpp installed_files.cpp installed_skills.cpp)
+add_executable(loom_ai_installed_test installed_ai.cpp installed_host.cpp installed_chat.cpp installed_files.cpp installed_skills.cpp installed_reminders.cpp)
 target_compile_features(loom_ai_installed_test PRIVATE cxx_std_17)
 target_compile_options(loom_ai_installed_test PRIVATE /utf-8 /permissive-)
 target_link_libraries(loom_ai_installed_test PRIVATE
-    LoomAi::Contracts PluginRuntime::Qt Qt5::Widgets WorkbenchHost::ExtensionPackage WorkbenchHost::ConfigKernel
+    LoomAi::Contracts PluginRuntime::Qt PluginRuntime::Ui Qt5::Widgets WorkbenchHost::ExtensionPackage WorkbenchHost::ConfigKernel
     WorkbenchHost::ConfigSession WorkbenchHost::ConfigStoreQt
     "${LOOM_AI_MODULE_qt}" "${LOOM_AI_MODULE_native}" "${LOOM_AI_MODULE_requests}" "${LOOM_AI_MODULE_abi}")
 
@@ -44,8 +46,15 @@ if(BUILD_TESTING)
             $<TARGET_FILE:loom_ai_installed_test> ${installed_inputs} upgrade)
         set_tests_properties(ai.installed_package_upgrade PROPERTIES TIMEOUT 120)
     endif()
-    if(LOOM_AI_TEST_LIVE_VLLM)
+    if(LOOM_AI_TEST_LIVE_VLLM OR LOOM_AI_TEST_REMINDERS)
         find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
+    endif()
+    if(LOOM_AI_TEST_REMINDERS)
+        add_test(NAME ai.installed_reminders COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/reminder_delivery.py" $<TARGET_FILE:loom_ai_installed_test> ${installed_inputs})
+        set_tests_properties(ai.installed_reminders PROPERTIES TIMEOUT 150)
+    endif()
+    if(LOOM_AI_TEST_LIVE_VLLM)
         add_test(NAME ai.installed_llm_vllm COMMAND loom_ai_installed_test ${installed_inputs} live)
         add_test(NAME ai.installed_four_packages_vllm_tool COMMAND loom_ai_installed_test ${installed_inputs} live-tool)
         add_test(NAME ai.installed_four_packages_vllm_plan COMMAND loom_ai_installed_test ${installed_inputs} live-plan)

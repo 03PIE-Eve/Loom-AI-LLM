@@ -46,6 +46,10 @@ ctest --preset msvc-release --no-tests=error
 
 测试在临时目录写入原生 Wuwe 清单和一份仅含文字的 `SKILL.md`，清单记录文件字节数和 SHA-256，再将目录作为已安装 Agent 实例的 `skillsDir`。在有历史附件的同一会话，经编辑器 `/` 菜单选择外部技能，经预设选择器调用内置「结构化摘要」。回环代理核对两次技能提交的角色、指令摘要及本轮输入，将通过检查的请求转发至本机 WSL vLLM。冷启动复查已选技能和公开激活记录，再移除目录配置，检查外部命令消失、内置技能可用，以及退出技能后的普通问答。菜单与最终摘要的截图分别在 `artifacts/skills-command.png` 和 `artifacts/skills-summary-report.png`。
 
+## 会话提醒
+
+配置 `-DLOOM_AI_TEST_REMINDERS=ON` 后，以安装好的 LLM 和 Harness 运行 `ctest --preset msvc-release -R installed_reminders --no-tests=error`。用例让宿主初始化 SQLite，在关闭的主历史库中放入空会话。用户创建提醒并退出后，复制实际数据库到另一个工作区，保留同一个会话标识和数据库内记录的随机种子。两个工作区共用测试用的 Harness 提醒目录，到期后先启动副本，验证原提醒仍待投递。原工作区重开时核对收件箱与桌面铃铛，再复查取消、冷启动及加入草稿。测试端点始终拒绝模型请求，并核对请求总数为零。
+
 ## 正式启动入口验收
 
 在 Loom 平台源码目录中，用独立发行身份构建主入口。发行身份决定应用数据目录。测试使用新的 `dataDirectory`，避免启动时复用已有扩展目录与偏好。
