@@ -37,6 +37,7 @@ public:
     ~InstalledHost();
 
     QString install(const QString& package, const QString& expectedModuleId);
+    plugin_runtime::ui::ExtensionItem installed(const QString& moduleId) const;
     void setEnabled(const QString& moduleId, bool enabled);
     void remove(const QString& moduleId);
     void configureHistory(const QString& directory);
@@ -57,7 +58,6 @@ private:
     plugin_runtime::RuntimeId mount(const QString& manifest, plugin_runtime::module::QtPlugin contract);
     plugin_runtime::Result<plugin_runtime::workbench::LoadedWorkspaceRuntime> loadWorkspacePackage(
         const plugin_runtime::extensions::Package& package);
-    plugin_runtime::ui::ExtensionItem installed(const QString& moduleId) const;
 
     std::shared_ptr<plugin_runtime::qt::QtScheduler> scheduler_;
     std::shared_ptr<plugin_runtime::Kernel> kernel_;

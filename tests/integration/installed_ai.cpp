@@ -29,6 +29,7 @@
 #include <QTemporaryDir>
 #include <QTextBrowser>
 #include <QToolButton>
+#include <QVersionNumber>
 #include <algorithm>
 #include <iostream>
 
@@ -214,6 +215,52 @@ void exerciseReopen(const Inputs& input, const QString& root)
     host.setEnabled(llm, false);
     until([&] { return !host.chat() && !host.published<ports::ModelPort>(ports::modelKey); },
         "stopping LLM did not withdraw its model and UI registrations");
+    host.close();
+}
+
+void exerciseUpgrade(const Inputs& input, const QString& root, const QString& phase)
+{
+    const QDir trial(root);
+    InstalledHost host(input.runtime, trial.filePath("workspace"));
+    if (phase == "upgrade-seed") {
+        install(host, input.materialPackage, materials);
+        install(host, input.harnessPackage, harness);
+        install(host, input.agentPackage, agent);
+        install(host, input.llmPackage, llm);
+        host.configureHistory(prepareHistory(trial));
+        host.showChat();
+        until([&] { return modeAvailable(host); }, "previous Agent did not activate");
+        submit(host, direct);
+        until([&] { return answersWith(host, direct) == 1; }, "previous LLM did not save its answer");
+        chooseMaterial(host, writeFixtureFile(trial, "upgrade.md", marker.toUtf8()));
+        submit(host, "Read the selected material.", true);
+        expectPendingApproval(host);
+        control<QPushButton>(host, "loomAiAllow")->click();
+        until([&] { return answersWith(host, marker) == 1; }, "previous tool result was not saved");
+    } else if (phase == "upgrade-install") {
+        // Each replacement is reviewed and installed into the existing extension catalog.
+        const auto replace = [&](const QString& file, const QString& id) {
+            const auto previous = host.installed(id);
+            const auto digest = host.install(file, id);
+            const auto current = host.installed(id);
+            verify(digest != previous.packageHash && QVersionNumber::fromString(current.version) >
+                QVersionNumber::fromString(previous.version), "replacement did not advance its release identity");
+            std::cout << id.toStdString() << ' ' << previous.version.toStdString() << " -> "
+                      << current.version.toStdString() << ' ' << digest.toStdString() << '\n';
+        };
+        replace(input.harnessPackage, harness);
+        replace(input.agentPackage, agent);
+        replace(input.llmPackage, llm);
+    } else {
+        host.showChat();
+        until([&] { return modeAvailable(host) && answersWith(host, direct) == 1 &&
+            answersWith(host, marker) == 1; }, "upgrade lost history or the active Agent");
+        chooseMaterial(host, writeFixtureFile(trial, "after-upgrade.md", follow.toUtf8()));
+        submit(host, "Read the selected material again.", true);
+        expectPendingApproval(host);
+        control<QPushButton>(host, "loomAiAllow")->click();
+        until([&] { return answersWith(host, follow) == 1; }, "upgraded Wuwe and Harness could not complete a new read");
+    }
     host.close();
 }
 
@@ -769,7 +816,7 @@ int main(int argc, char** argv)
         if (arguments.size() <= 7) {
             const auto live = arguments.size() == 7 ? arguments.takeLast() : QString{};
             const QStringList workflowPhases{"live-workflow","workflow-deny","workflow-crash","workflow-unknown","workflow-retry"};
-            verify(live.isEmpty() || workflowPhases.contains(live) || live == "live-files" || live == "live-delegation" ||
+            verify(live.isEmpty() || workflowPhases.contains(live) || live == "upgrade" || live == "live-files" || live == "live-delegation" ||
                 live == QStringLiteral("live") || live == QStringLiteral("live-tool")
                 || live == QStringLiteral("live-plan") || live == QStringLiteral("live-summary") || live == QStringLiteral("live-catalog"),
                 "unknown optional integration mode");
@@ -786,6 +833,18 @@ int main(int argc, char** argv)
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated delegation trial");
                 child(arguments, live, shared);
                 child(arguments, "reopen-delegation", shared);
+                return 0;
+            }
+            if (live == "upgrade") {
+                const QDir earlier(qEnvironmentVariable("LOOM_AI_TEST_PRIOR_PACKAGES"));
+                verify(earlier.isAbsolute() && earlier.exists(), "missing earlier package set");
+                auto previous = arguments;
+                previous[1] = earlier.filePath("loom_ai_llm.pluginpkg");
+                previous[2] = earlier.filePath("loom_ai_agent.pluginpkg");
+                previous[3] = earlier.filePath("loom_ai_harness.pluginpkg");
+                child(previous, "upgrade-seed", trial.path());
+                child(arguments, "upgrade-install", trial.path());
+                child(arguments, "upgrade-reopen", trial.path());
                 return 0;
             }
             if (live.startsWith("workflow-")) {
@@ -822,6 +881,8 @@ int main(int argc, char** argv)
         uiRuntime.setLoadHints(QLibrary::PreventUnloadHint);
         if (!uiRuntime.load()) throw std::runtime_error(uiRuntime.errorString().toStdString());
         if (phase == QStringLiteral("forward")) exerciseForward(input, root);
+        else if (phase == "upgrade-seed" || phase == "upgrade-install" || phase == "upgrade-reopen")
+            exerciseUpgrade(input, root, phase);
         else if (phase == QStringLiteral("reopen")) exerciseReopen(input, root);
         else if (phase == QStringLiteral("reverse")) exerciseReverse(input, root);
         else if (phase == QStringLiteral("live")) exerciseLive(input, root);

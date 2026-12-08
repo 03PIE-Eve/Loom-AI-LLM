@@ -12,6 +12,8 @@ ctest --preset msvc-release --no-tests=error
 
 成功时会在对应构建目录的 `artifacts` 下留下宿主截图。包输入和 Loom 发行目录只读，工作区、历史库与扩展目录均使用本次测试独立的目录。
 
+验证实际升级时，把 `LOOM_AI_TEST_PRIOR_PACKAGES` 设为保留原发布包的绝对目录，其中包括 `loom_ai_llm.pluginpkg`、`loom_ai_agent.pluginpkg` 和 `loom_ai_harness.pluginpkg`。其他参数仍指向本次候选包。用例 `ai.installed_package_upgrade` 先安装旧版并写入问答和批准读取记录，再从同一工作区分别审核、安装三个新版本。第三个进程打开原会话，验证历史和新的审批读取。工作区扩展管理器按模块 ID 与版本保留已安装包的指纹，变更包内容时需递增业务版本。
+
 已启动本机 vLLM 时，可以追加 `-DLOOM_AI_TEST_LIVE_VLLM=ON`，再执行 `ctest --preset msvc-release -L live --no-tests=error`。一项测试只安装 LLM 包，在临时历史库发起固定合成问答。另一项安装全部四包，请求模型调用 `read_material`，验证审批后完成回答并显示资料引用。该用例要求本机模型与解析器支持 Chat Completions 工具调用。计划用例选择「制定计划」预设并勾选一项，在全新进程核对计划步骤、已勾选状态和原 Markdown 报告，并检查全过程无需资料、工具或审批。摘要用例验证单 LLM 预览并应用选定问答的真实模型摘要，重启后比对已存摘要和原始问答，再恢复完整历史。可通过 `LOOM_AI_VLLM_ENDPOINT` 和 `LOOM_AI_VLLM_MODEL` 指定本机部署，默认使用插件的本地地址和模型配置。
 
 ## 已安装的 Wuwe 资料工作流

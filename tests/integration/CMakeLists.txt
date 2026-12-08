@@ -34,6 +34,13 @@ if(BUILD_TESTING)
         "${LOOM_AI_TEST_HARNESS}" "${LOOM_AI_TEST_MATERIALS}" "${CMAKE_BINARY_DIR}/artifacts")
     add_test(NAME ai.installed_four_packages COMMAND loom_ai_installed_test ${installed_inputs})
     set_tests_properties(ai.installed_four_packages PROPERTIES TIMEOUT 100)
+    set(LOOM_AI_TEST_PRIOR_PACKAGES "" CACHE PATH "Earlier LLM, Agent and Harness packages for in-place upgrade testing")
+    if(LOOM_AI_TEST_PRIOR_PACKAGES)
+        add_test(NAME ai.installed_package_upgrade COMMAND "${CMAKE_COMMAND}" -E env
+            "LOOM_AI_TEST_PRIOR_PACKAGES=${LOOM_AI_TEST_PRIOR_PACKAGES}"
+            $<TARGET_FILE:loom_ai_installed_test> ${installed_inputs} upgrade)
+        set_tests_properties(ai.installed_package_upgrade PROPERTIES TIMEOUT 120)
+    endif()
     if(LOOM_AI_TEST_LIVE_VLLM)
         find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
         add_test(NAME ai.installed_llm_vllm COMMAND loom_ai_installed_test ${installed_inputs} live)
