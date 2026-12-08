@@ -1,4 +1,5 @@
 #include "history_store.hpp"
+#include "workspace_review_metadata.hpp"
 #include "../context_scope.hpp"
 
 #include <QCryptographicHash>
@@ -116,9 +117,13 @@ QByteArray fingerprint(const HistorySubmission& input)
         field(material.approvedEndpoint);
         field(material.materialId);
     }
-    if (input.presetId.isEmpty()) return QByteArrayLiteral("submit:") + digest(data);
-    field(input.presetId);
-    return QByteArrayLiteral("submit-preset:") + digest(data);
+    QByteArray tag = QByteArrayLiteral("submit:");
+    if (!input.presetId.isEmpty()) {
+        field(input.presetId);
+        tag = QByteArrayLiteral("submit-preset:");
+    }
+    if (input.reviewFiles) tag.prepend("review-");
+    return tag + digest(data);
 }
 
 constexpr const char* Schema = R"sql(
@@ -620,7 +625,8 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
         // that exact identity addressable even after several nested branches.
         storeEvent(db, runId, QStringLiteral("branch_origin"), sourceRun);
         Statement events(db, R"sql(INSERT INTO events(run,update_id,kind,text)
-            SELECT ?,update_id,kind,text FROM events WHERE run=? AND kind<>'branch_origin' ORDER BY seq)sql");
+            SELECT ?,update_id,kind,text FROM events WHERE run=? AND kind<>'branch_origin'
+            AND (update_id IS NULL OR kind NOT IN ('workspace_review_requested','workspace_review')) ORDER BY seq)sql");
         events.bind(1, runId);
         events.bind(2, sourceRun);
         events.next();
@@ -686,6 +692,7 @@ HistoryAdmission HistoryStore::submit(const HistorySubmission& input)
         snapshot.next();
     }
     const auto admitted = createRun(db, conversation, taskId, input.requestKey, hash);
+    if (input.reviewFiles) storeEvent(db, admitted.runId, QStringLiteral("workspace_review_requested"), {});
     transaction.commit();
     return admitted;
 }
@@ -720,7 +727,7 @@ bool HistoryStore::requestCancel(const QString& runId)
 }
 
 bool HistoryStore::finish(const QString& runId, const QString& attemptId, HistoryOutcome outcome, const QString& text,
-                          const QStringList& references, const ModelUsage& usage)
+                          const QStringList& references, const ModelUsage& usage, const QString& reviewMetadata)
 {
     auto* db = database_->handle;
     Transaction transaction(db);
@@ -736,6 +743,16 @@ bool HistoryStore::finish(const QString& runId, const QString& attemptId, Histor
     update.bind(5, qint64(cancelled));
     update.next();
     if (sqlite3_changes(db) == 0) return false;
+    Statement review(db, "SELECT 1 FROM events WHERE run=? AND update_id IS NULL AND kind='workspace_review_requested'");
+    review.bind(1, runId);
+    if (review.next()) {
+        const auto unavailable = QStringLiteral(R"({"files":[],"state":"unavailable"})");
+        const auto data = reviewMetadata.isEmpty() ? unavailable : compactWorkspaceReviewMetadata(reviewMetadata);
+        require(!data.isEmpty(), "Invalid workspace review metadata");
+        require(outcome == HistoryOutcome::Completed || data == unavailable,
+                "An unfinished review cannot carry observed file changes");
+        storeEvent(db, runId, QStringLiteral("workspace_review"), data);
+    } else require(reviewMetadata.isEmpty(), "Workspace review was not requested for this attempt");
     require(usage.completedCalls >= 0 && usage.reportedCalls >= 0 && usage.reportedCalls <= usage.completedCalls
             && usage.inputTokens >= 0 && usage.outputTokens >= 0 && usage.totalTokens >= usage.inputTokens
             && usage.totalTokens - usage.inputTokens == usage.outputTokens
@@ -775,7 +792,8 @@ bool HistoryStore::appendPublicEvent(const QString& runId, const QString& update
 {
     require(!updateId.isEmpty() && !kind.isEmpty(), "Public event requires kind and update identity");
     static const QSet<QString> ownedKinds{"running", "cancelling", "cancelled", "completed",
-                                         "failed", "interrupted", "reference", "branch_origin", "model_usage", "plan_progress"};
+                                         "failed", "interrupted", "reference", "branch_origin", "model_usage", "plan_progress",
+                                         "workspace_review_requested", "workspace_review"};
     require(!ownedKinds.contains(kind), "Run transitions and report references must be committed by the history owner");
     auto* db = database_->handle;
     Transaction transaction(db);
@@ -911,7 +929,8 @@ QVector<HistoryEvent> HistoryStore::eventsAfter(const QString& conversationId, q
 {
     Statement query(database_->handle, R"sql(SELECT e.seq,r.task,r.id,e.kind,e.text,e.update_id,p.step IS NOT NULL
         FROM events e JOIN runs r ON r.id=e.run LEFT JOIN checked_plan_steps p ON p.run=e.run AND p.step=e.update_id
-        WHERE r.conversation=? AND e.seq>? ORDER BY e.seq)sql");
+        WHERE r.conversation=? AND e.seq>? AND (e.update_id IS NULL OR e.kind NOT IN ('workspace_review_requested','workspace_review'))
+        ORDER BY e.seq)sql");
     query.bind(1, conversationId);
     query.bind(2, cursor);
     QVector<HistoryEvent> result;

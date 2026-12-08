@@ -45,6 +45,7 @@ struct HistorySubmission {
     QString mode = QStringLiteral("direct");
     QString presetId;
     QString workspaceId; // Used only on first submission, before a conversation exists.
+    bool reviewFiles = false;
 };
 
 struct HistoryAdmission {
@@ -117,7 +118,7 @@ public:
     HistoryAdmission retry(const QString& taskId, const QString& requestKey);
     bool requestCancel(const QString& runId);
     bool finish(const QString& runId, const QString& attemptId, HistoryOutcome outcome, const QString& text,
-                const QStringList& references = {}, const ModelUsage& usage = {});
+                const QStringList& references = {}, const ModelUsage& usage = {}, const QString& reviewMetadata = {});
     ConversationStatistics statistics(const QString& conversationId) const;
     bool appendPublicEvent(const QString& runId, const QString& updateId, const QString& kind, const QString& text);
     void setPlanStepChecked(const QString& conversationId, const QString& runId, const QString& stepId, bool checked);
