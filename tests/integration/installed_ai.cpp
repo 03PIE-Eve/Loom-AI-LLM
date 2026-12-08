@@ -1,4 +1,5 @@
 #include "installed_host.hpp"
+#include "installed_files.hpp"
 
 #include <loom_ai/ports.hpp>
 #include <QApplication>
@@ -693,7 +694,7 @@ int main(int argc, char** argv)
         if (arguments.size() <= 7) {
             const auto live = arguments.size() == 7 ? arguments.takeLast() : QString{};
             const QStringList workflowPhases{"live-workflow","workflow-deny","workflow-crash","workflow-unknown","workflow-retry"};
-            verify(live.isEmpty() || workflowPhases.contains(live) || live == QStringLiteral("live") || live == QStringLiteral("live-tool")
+            verify(live.isEmpty() || workflowPhases.contains(live) || live == "live-files" || live == QStringLiteral("live") || live == QStringLiteral("live-tool")
                 || live == QStringLiteral("live-plan") || live == QStringLiteral("live-summary") || live == QStringLiteral("live-catalog"),
                 "unknown optional integration mode");
             verify(QDir().mkpath(input.evidence), "cannot create screenshot directory");
@@ -713,6 +714,7 @@ int main(int argc, char** argv)
             if (!live.isEmpty()) {
                 child(arguments, live, trial.path());
                 if (live == "live-workflow") child(arguments, "reopen-workflow", trial.path());
+                if (live == "live-files") child(arguments, "reopen-files", trial.path());
                 if (live == QStringLiteral("live-catalog")) child(arguments, QStringLiteral("reopen-catalog"), trial.path());
                 if (live == QStringLiteral("live-plan")) child(arguments, QStringLiteral("reopen-plan"), trial.path());
                 if (live == QStringLiteral("live-summary")) child(arguments, QStringLiteral("reopen-summary"), trial.path());
@@ -742,7 +744,19 @@ int main(int argc, char** argv)
         else if (phase == QStringLiteral("live")) exerciseLive(input, root);
         else if (phase == QStringLiteral("live-catalog")) exerciseLiveCatalog(input, root, false);
         else if (phase == QStringLiteral("reopen-catalog")) exerciseLiveCatalog(input, root, true);
-        else if (phase == QStringLiteral("live-tool")) exerciseLiveTool(input, root);
+        else if (phase == "live-files" || phase == "reopen-files") {
+            const QDir trial(root);
+            InstalledHost host(input.runtime, trial.absoluteFilePath("workspace"));
+            if (phase == "live-files") {
+                install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+            }
+            host.showChat();
+            waitForDirectOnly(host);
+            exerciseInstalledFiles(host, qEnvironmentVariable("LOOM_AI_TEST_FILES_PACKAGE"), root,
+                                   input.evidence, phase == "reopen-files");
+            host.close();
+        } else if (phase == QStringLiteral("live-tool")) exerciseLiveTool(input, root);
         else if (phase == "live-workflow" || phase == "reopen-workflow" || phase.startsWith("workflow-"))
             exerciseWorkflow(input, root, phase);
         else if (phase == QStringLiteral("live-plan")) exerciseLivePlan(input, root);

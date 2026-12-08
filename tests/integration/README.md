@@ -22,6 +22,12 @@ ctest --preset msvc-release --no-tests=error
 
 仅运行这两项可用 `ctest --preset msvc-release -R installed_workflow --no-tests=error`。四个输入包的实际摘要会写入 CTest 日志，界面截图写入 `artifacts/workflow-*.png`。
 
+## 已安装的工作区文件浏览器
+
+验证工作区文件浏览时，再向安装测试的 CMake 配置传入 `-DLOOM_AI_TEST_FILES=<独立的 Files 插件包>` 和 `-DLOOM_AI_TEST_LIVE_VLLM=ON`。用 `ctest --preset msvc-release -R installed_workspace_files --no-tests=error` 运行。此用例在隔离的工作台中先单装 LLM 完成问答，再安装 Files，分别为两个具名工作区选择本地测试目录。在文件树中预览和切换文件后，只把最后明确加入本轮、获准发送的文件交给本机 WSL vLLM。
+
+回环测试端点核对两次用户提交的实际请求。浏览、预览、重开及切换工作区期间的额外请求会使测试失败。第二个工作台进程复查工作区关联，并用同名新目录替换原根目录，验证旧授权不能读取替换后的目录。成功截图在 `artifacts/files-local-preview.png` 和 `artifacts/files-reopened.png`。
+
 ## 正式启动入口验收
 
 在 Loom 平台源码目录中，用独立发行身份构建主入口。发行身份决定应用数据目录。测试使用新的 `dataDirectory`，避免启动时复用已有扩展目录与偏好。

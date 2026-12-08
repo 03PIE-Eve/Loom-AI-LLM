@@ -9,6 +9,7 @@ include(CTest)
 set(LOOM_AI_TEST_RUNTIME "" CACHE PATH "Loom release directory with system bundles and runtime DLLs")
 set(LOOM_AI_TEST_MODULE_BUILD "" CACHE PATH "Loom Release build directory containing src/module private host libraries")
 option(LOOM_AI_TEST_LIVE_VLLM "Run installed chat, tools, planning, and context summary cases using local vLLM" OFF)
+set(LOOM_AI_TEST_FILES "" CACHE FILEPATH "Optional installed Files package for the local workspace browser")
 foreach(role IN ITEMS LLM AGENT HARNESS MATERIALS)
     set(LOOM_AI_TEST_${role} "" CACHE FILEPATH "Installed integration input for ${role}")
 endforeach()
@@ -18,7 +19,7 @@ foreach(module_lib IN ITEMS qt native requests abi)
         PATHS "${LOOM_AI_TEST_MODULE_BUILD}/src/module" NO_DEFAULT_PATH REQUIRED)
 endforeach()
 
-add_executable(loom_ai_installed_test installed_ai.cpp installed_host.cpp)
+add_executable(loom_ai_installed_test installed_ai.cpp installed_host.cpp installed_files.cpp)
 target_compile_features(loom_ai_installed_test PRIVATE cxx_std_17)
 target_compile_options(loom_ai_installed_test PRIVATE /utf-8 /permissive-)
 target_link_libraries(loom_ai_installed_test PRIVATE
@@ -43,6 +44,12 @@ if(BUILD_TESTING)
         add_test(NAME ai.installed_workflow_recovery COMMAND "${Python3_EXECUTABLE}"
             "${CMAKE_CURRENT_SOURCE_DIR}/workflow_recovery.py" $<TARGET_FILE:loom_ai_installed_test> ${installed_inputs})
         set_tests_properties(ai.installed_workflow_recovery PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 240)
+        if(LOOM_AI_TEST_FILES)
+            add_test(NAME ai.installed_workspace_files COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/files_wire.py" "${LOOM_AI_TEST_FILES}"
+                $<TARGET_FILE:loom_ai_installed_test> ${installed_inputs})
+            set_tests_properties(ai.installed_workspace_files PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 200)
+        endif()
         set_tests_properties(ai.installed_llm_vllm ai.installed_llm_vllm_catalog ai.installed_four_packages_vllm_tool
             ai.installed_four_packages_vllm_plan ai.installed_llm_vllm_summary ai.installed_workflow_vllm
             PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 115)
