@@ -774,7 +774,8 @@ int main(int argc, char** argv)
             const auto live = arguments.size() == 7 ? arguments.takeLast() : QString{};
             const QStringList workflowPhases{"live-workflow","workflow-deny","workflow-crash","workflow-unknown","workflow-retry"};
             const QStringList reminderPhases{"reminder-init", "reminder-init-other", "reminder-create", "reminder-check-other",
-                                            "reminder-deliver", "reminder-reopen"};
+                                            "reminder-deliver", "reminder-reopen", "calendar-old", "calendar-create",
+                                            "calendar-reopen", "calendar-deliver", "calendar-final"};
             verify(live.isEmpty() || workflowPhases.contains(live) || reminderPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-delegation" || live == "live-skills" ||
                 live == QStringLiteral("live") || live == QStringLiteral("live-tool")
@@ -808,7 +809,7 @@ int main(int argc, char** argv)
                 return 0;
             }
             if (live.startsWith("workflow-") || reminderPhases.contains(live)) {
-                const auto shared = qEnvironmentVariable(live.startsWith("reminder-") ? "LOOM_AI_REMINDER_TRIAL" : "LOOM_AI_WORKFLOW_TRIAL");
+                const auto shared = qEnvironmentVariable(reminderPhases.contains(live) ? "LOOM_AI_REMINDER_TRIAL" : "LOOM_AI_WORKFLOW_TRIAL");
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated installation trial");
                 child(arguments, live, shared);
                 return 0;
@@ -851,7 +852,7 @@ int main(int argc, char** argv)
         else if (phase == QStringLiteral("reopen-catalog")) exerciseLiveCatalog(input, root, true);
         else if (phase == "live-delegation" || phase == "reopen-delegation")
             exerciseDelegatedReview(input, root, phase == "reopen-delegation");
-        else if (phase.startsWith("reminder-")) {
+        else if (phase.startsWith("reminder-") || phase.startsWith("calendar-")) {
             const QDir trial(root);
             const QDir site(trial.filePath(phase.endsWith("-other") ? "other" : "primary"));
             InstalledHost host(input.runtime, site.filePath("workspace"));
@@ -862,7 +863,17 @@ int main(int argc, char** argv)
                 host.configureEntry("loom.ai.harness", {{"reminderDir", trial.filePath("schedule")}});
             }
             host.showChat();
-            exerciseInstalledReminders(host, root, input.evidence, phase);
+            if (phase.startsWith("calendar-")) {
+                exerciseInstalledCalendar(host, root, input.evidence, phase);
+                if (phase == "calendar-old") {
+                    const auto prior = host.installed(harness);
+                    const auto hash = host.install(input.harnessPackage, harness);
+                    verify(hash != prior.packageHash && QVersionNumber::fromString(host.installed(harness).version) >
+                        QVersionNumber::fromString(prior.version), "calendar Harness did not replace the previous installed version");
+                }
+            } else {
+                exerciseInstalledReminders(host, root, input.evidence, phase);
+            }
             host.close();
         }
         else if (phase == "live-skills" || phase == "reopen-skills") {

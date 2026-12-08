@@ -68,6 +68,12 @@ QListWidget* waitForInbox(InstalledHost& host, const QJsonObject& expected)
 }
 } // namespace
 
+QDialog* openInstalledReminders(InstalledHost& host)
+{
+    selectConversation(host);
+    return openDialog(host);
+}
+
 void exerciseInstalledReminders(InstalledHost& host, const QString& root, const QString& evidence, const QString& phase)
 {
     if (phase.startsWith("reminder-init")) {
@@ -75,8 +81,7 @@ void exerciseInstalledReminders(InstalledHost& host, const QString& root, const 
         return;
     }
     const QDir trial(root);
-    selectConversation(host);
-    auto* dialog = openDialog(host);
+    auto* dialog = openInstalledReminders(host);
     auto* schedules = control<QListWidget>(host, "loomAiReminderSchedules");
     const QString bell = QStringLiteral("会话提醒 · ") + deliveredTitle;
     if (phase == "reminder-check-other") {
