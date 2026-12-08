@@ -56,9 +56,14 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
         ui::Message answer{ui::Message::Kind::Assistant, turn.text};
         answer.runId = turn.runId;
         const bool completed = turn.status == "completed";
+        QString workspaceReview;
         for (const auto* event : byRun.value(turn.runId)) {
             const auto& kind = event->kind;
-            if (kind == "reference") {
+            if (kind == "workspace_review_requested") {
+                workspaceReview = QStringLiteral(R"({"state":"unavailable","files":[]})");
+            } else if (kind == "workspace_review") {
+                workspaceReview = event->text;
+            } else if (kind == "reference") {
                 const auto it = materials.constFind(event->text);
                 if (it != materials.cend()) answer.references.append(it.value());
             } else if (kind == "plan_step" && completed) {
@@ -74,12 +79,15 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
             }
         }
         if (completed) {
+            answer.workspaceReview = workspaceReview;
             result.append(std::move(answer));
         } else if (turn.status != "running" && turn.status != "cancelling") {
             const auto status = turn.status == "cancelled" ? QObject::tr("已停止") :
                                 turn.status == "interrupted" ? QObject::tr("运行已中断") : QObject::tr("运行失败");
             const auto reason = turn.text.isEmpty() || turn.text == status ? status : status + "\n" + turn.text;
-            result.append({ui::Message::Kind::System, reason, {}, {}, {}, turn.taskId});
+            ui::Message end{ui::Message::Kind::System, reason, {}, {}, turn.runId, turn.taskId};
+            end.workspaceReview = workspaceReview;
+            result.append(std::move(end));
         }
     }
     return result;

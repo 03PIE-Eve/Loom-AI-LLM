@@ -95,6 +95,10 @@ void SessionController::selectWorkspace(std::optional<QString> workspace)
 void SessionController::catalog(const CatalogCommand& command)
 {
     if (!open_ || stopping_) return;
+    if (command.action == CatalogAction::RemoveWorkspace) fileReview_.invalidate(command.id);
+    if (command.action == CatalogAction::MoveSession) {
+        cancelReviewFor(command.id);
+    }
     lane_.post([this, command, origin = selected_, scope = filter_.workspace, archived = filter_.archived](HistoryLane::Storage& db) {
         auto created = applyCatalog(*db, command);
         return [this, created, command, origin, scope, archived] {

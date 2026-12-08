@@ -98,6 +98,21 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     auto searchChild = root.inject(search);
     if (!searchChild.hasValue()) return pr::Result<void>::failure(searchChild.error());
 
+    pr::Runtime fileReview([session](pr::Context context) {
+        auto route = context.consume<WorkspaceReviewPort>({workspaceReviewKey});
+        if (!route.hasValue()) return pr::failedTask(route.error());
+        auto effect = context.effect([session, ref = route.value()](pr::EffectSetupContext setup) {
+            session->fileReview().attach(ref, setup.cancellation());
+            return status(setup.addCleanup([session] {
+                session->fileReview().detach();
+                return pr::completedTask();
+            }));
+        }, "loom.ai.workspace-review.connection");
+        return effect.hasValue() ? effect.value().ready() : pr::failedTask(effect.error());
+    }, {pr::ServiceRequirement::of<WorkspaceReviewPort>({workspaceReviewKey})});
+    auto fileReviewChild = root.inject(fileReview);
+    if (!fileReviewChild.hasValue()) return pr::Result<void>::failure(fileReviewChild.error());
+
     pr::Runtime connection([session](pr::Context context) {
         auto route = context.consume<AgentPort>({agentKey});
         if (!route.hasValue()) return pr::failedTask(route.error());

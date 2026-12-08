@@ -2,6 +2,7 @@
 
 #include "history_excerpt.hpp"
 #include "workspace_browser.hpp"
+#include "workspace_review_pane.hpp"
 
 #include <QHash>
 #include <QPointer>
@@ -73,6 +74,7 @@ struct Message {
     QString runId;
     QString retryTaskId;
     QVector<PlanStep> planSteps;
+    QString workspaceReview;
 };
 
 struct Approval {
@@ -131,6 +133,9 @@ public:
     void appendReminderDraft(const QString& session, const QString& text);
     WorkspaceBrowser* fileBrowser() const { return fileBrowser_; }
     void setFileScope(const QString& workspace, const files::WorkspaceRoot& root, bool available);
+    void setReviewScope(WorkspaceReviewScope scope);
+    WorkspaceReviewScope submittedReview(const QString& originSession, const QString& submissionId) const;
+    void openWorkspaceReview(const QString& metadata, std::shared_ptr<const ReviewReport> report);
     WorkspaceFileDraft submittedFile(const QString& originSession, const QString& submissionId) const;
     HistoryExcerpt submittedExcerpt(const QString& originSession, const QString& submissionId) const;
 
@@ -164,6 +169,7 @@ Q_SIGNALS:
     void catalogFilterRequested(const QString& literalTitle, bool archived);
     void branchRequested(const QString& runId);
     void remindersRequested();
+    void workspaceReviewRequested(const QString& conversation, const QString& run);
     void retryRequested(const QString& taskId);
 
 private:
@@ -205,6 +211,9 @@ private:
     QCheckBox* archivedSessions_ = nullptr;
     QComboBox* workspaceSelector_ = nullptr;
     WorkspaceBrowser* fileBrowser_ = nullptr;
+    WorkspaceReviewPane* reviewPane_ = nullptr;
+    QCheckBox* reviewTurn_ = nullptr;
+    WorkspaceReviewScope reviewRoot_;
     QPushButton* browseFiles_ = nullptr;
     QPushButton* workspaceActions_ = nullptr;
     QPushButton* historySearch_ = nullptr;
@@ -247,7 +256,7 @@ private:
     QPushButton* stop_ = nullptr;
     QString activeId_;
     QHash<QString, ComposerDraft> drafts_;
-    struct Submitted { QString id; quint64 revision; bool keptMaterial; HistoryExcerpt excerpt; WorkspaceFileDraft file; };
+    struct Submitted { QString id; quint64 revision; bool keptMaterial; HistoryExcerpt excerpt; WorkspaceFileDraft file; WorkspaceReviewScope review; };
     QHash<QString, Submitted> submissions_;
     QVector<Message> messages_;
     QString transcriptSession_;

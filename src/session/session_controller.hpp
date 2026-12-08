@@ -1,6 +1,7 @@
 #pragma once
 #include "history_lane.hpp"
 #include "workspace_files_connection.hpp"
+#include "workspace_review_connection.hpp"
 #include "workspace_search_connection.hpp"
 #include "reminder_controller.hpp"
 #include "catalog.hpp"
@@ -23,6 +24,7 @@ public:
     void attachAgent(plugin_runtime::ServiceRef<ports::AgentPort> agent, plugin_runtime::CancellationToken token);
     void detachAgent();
     ReminderController& reminders() { return reminders_; }
+    WorkspaceReviewConnection& fileReview() { return fileReview_; }
     WorkspaceFilesConnection& files() { return files_; }
     WorkspaceSearchConnection& fileSearch() { return fileSearch_; }
     std::shared_ptr<ModelDispatch> model() const { return model_; }
@@ -52,10 +54,13 @@ private:
     void rejectAdmission(const QString& before, const QString& token, const QString& reason);
     void dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> history);
     void cancelSelected();
+    void cancelReviewFor(const QString& conversation);
     void poll();
     void update(const std::shared_ptr<Run>& run, const ports::PublicUpdate& update);
     void decide(const QString& action, bool allow);
     void finish(const std::shared_ptr<Run>& run);
+    void settle(const std::shared_ptr<Run>& run, HistoryOutcome outcome, QString text, ModelUsage usage,
+                std::shared_ptr<ports::WorkspaceReviewReport> report);
     QString directory_;
     QString selected_;
     QString lastError_;
@@ -63,7 +68,7 @@ private:
     CatalogFilter filter_;
     QString draftPreset_;
     QString selectedPreset_;
-    QString selectedTitle_;
+    QString selectedTitle_, selectedWorkspaceId_;
     ConversationStatistics statistics_;
     bool open_ = false;
     bool opening_ = false;
@@ -85,6 +90,7 @@ private:
     ReminderController reminders_;
     WorkspaceFilesConnection files_;
     WorkspaceSearchConnection fileSearch_;
+    WorkspaceReviewConnection fileReview_;
     SummaryController summaries_;
     std::shared_ptr<ModelDispatch> model_;
     std::shared_ptr<PresetConnection> presets_;

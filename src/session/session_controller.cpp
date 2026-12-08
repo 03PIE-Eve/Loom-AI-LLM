@@ -49,6 +49,7 @@ struct SessionController::Run {
     QString presetId;
     ui::WorkspaceFileDraft file;
     QByteArray workspaceBytes;
+    WorkspaceReviewConnection::Job review;
     CatalogFilter originFilter;
     ModelDispatch::WorkflowTask workflow;
     bool acceptsMaterials = true;
@@ -66,12 +67,13 @@ struct SessionController::Run {
 SessionController::SessionController(QString directory, std::shared_ptr<ModelDispatch> model)
     : reminders_(lane_), files_([this] { render(); }, [this](HistoryWorkspace expected, ports::WorkspaceRoot root) {
           if (stopping_ || !open_) return;
+          fileReview_.invalidate(expected.id);
           lane_.post([this, expected, root](HistoryLane::Storage& db) {
               db->changeWorkspaceRoot(expected, root.path, root.identity);
               return [this] { load(selected_); };
           }, [this](const QString& reason) { showError(reason); load(selected_); });
       }, [this](QString error) { showError(error); }),
-      fileSearch_([this] { render(); }),
+      fileSearch_([this] { render(); }), fileReview_([this] { render(); }),
       summaries_(lane_, [this](const QString& id) { if (selected_ == id) { historyReady_ = false; render(); } },
                  [this](const QString& id) { if (selected_ == id) load(id); },
                  [this](const QString& reason) { showError(reason); }),
@@ -105,6 +107,16 @@ std::unique_ptr<QWidget> SessionController::createPage()
     reminders_.bind(page_);
     files_.bind(page_->fileBrowser());
     fileSearch_.bind(page_->fileBrowser());
+    connect(page_->fileBrowser(), &ui::WorkspaceBrowser::rootRequested, this, [this] {
+        if (page_) fileReview_.invalidate(page_->fileBrowser()->workspace());
+        render();
+    });
+    connect(page_, &View::workspaceReviewRequested, this, [this](const QString& conversation, const QString& run) {
+        if (!page_ || conversation != selected_ || !historyReady_) return;
+        for (const auto& message : transcript_) if (message.runId == run && !message.workspaceReview.isEmpty()) {
+            page_->openWorkspaceReview(message.workspaceReview, fileReview_.find(run)); return;
+        }
+    });
     connect(page_, &View::retryRequested, this, &SessionController::retry);
     connect(page_, &View::planStepCheckRequested, this,
             [this](const QString& conversation, const QString& id, const QString& step, bool checked) {
@@ -201,7 +213,7 @@ void SessionController::load(const QString& id)
     if (selected_ != id) {
         selected_ = id;
         summaries_.setHistory(id, {}, {});
-        turns_.clear(); transcript_.clear(); lastError_.clear(); selectedPreset_.clear(); selectedTitle_.clear(); statistics_ = {};
+        turns_.clear(); transcript_.clear(); lastError_.clear(); selectedPreset_.clear(); selectedTitle_.clear(); selectedWorkspaceId_.clear(); statistics_ = {};
     }
     render();
     const auto generation = ++refresh_;
@@ -225,6 +237,7 @@ void SessionController::load(const QString& id)
             summaries_.setHistory(id, turns, summary);
             selectedPreset_ = active ? active->preferredPreset : QString{};
             selectedTitle_ = active ? active->title : QString{};
+            selectedWorkspaceId_ = active ? active->workspaceId : QString{};
             render();
             if (jump_ && jump_->conversation == id && page_) {
                 const auto hit = *jump_;
@@ -244,15 +257,20 @@ void SessionController::render()
     for (const auto& item : conversations_) sessions.append({item.id, item.title, runs_.contains(item.id), item.pinned, item.archived, item.workspaceId});
     QVector<ui::WorkspaceSummary> groups;
     HistoryWorkspace fileGroup;
+    ui::WorkspaceReviewScope reviewScope;
+    const auto owner = selected_.isEmpty() ? filter_.workspace.value_or(QString{}) : selectedWorkspaceId_;
     for (const auto& group : workspaces_) {
         groups.append({group.id, group.name});
         if (filter_.workspace && group.id == *filter_.workspace) fileGroup = group;
+        if (group.id == owner && !group.rootIdentity.isEmpty() && !group.rootPath.isEmpty() && fileReview_.available() && !files_.changingRoot(owner) && !stopping_)
+            reviewScope = {group.id, {group.rootPath, group.rootIdentity}};
     }
     files_.setWorkspace(fileGroup);
     page_->setFileScope(fileGroup.id, {fileGroup.rootPath, fileGroup.rootIdentity}, files_.available() && !stopping_);
     page_->setWorkspaces(groups, filter_.workspace.value_or(QString{}), !filter_.workspace);
     page_->fileBrowser()->setSearchAvailable(fileSearch_.available() && !stopping_);
     page_->setSessions(sessions, selected_, selectedTitle_);
+    page_->setReviewScope(reviewScope);
     page_->setModelSettings(settings_);
     page_->setHistoryRequired(!open_);
     page_->setHistoryLoading(open_ && !historyReady_);
@@ -262,7 +280,8 @@ void SessionController::render()
     page_->setPresets(choices, selected_.isEmpty() ? draftPreset_ : selectedPreset_);
     auto run = runs_.value(selected_);
     page_->setTranscript(transcript_, run ? run->draft : QString{});
-    page_->setRunState(bool(run) || admitting_.contains(selected_), run && run->stop.token().isCancellationRequested());
+    page_->setRunState(bool(run) || admitting_.contains(selected_), run && (run->stop.token().isCancellationRequested() ||
+        (run->settling && run->review && run->review->stop.token().isCancellationRequested())));
     page_->setApproval(run ? run->approval : ui::Approval{});
     QString status = lastError_;
     if (status.isEmpty() && statistics_.usage.completedCalls) {
@@ -310,6 +329,11 @@ void SessionController::submit(const QString& text, const QString& path, bool up
         usesEndpoint(settings_) ? settings_.endpoint : QStringLiteral("local:replay"), {}, agentMode ? "agent" : "direct"};
     if (before.isEmpty()) run->input.workspaceId = filter_.workspace.value_or(QString{});
     run->file = file;
+    const auto review = page_ ? page_->submittedReview(before, submissionId) : ui::WorkspaceReviewScope{};
+    if (!review.workspace.isEmpty()) {
+        run->review = fileReview_.request(review);
+        run->input.reviewFiles = true;
+    }
     run->settings = settings_;
     run->acceptsMaterials = acceptsMaterials;
     run->presetId = agentMode ? presetId : QString{};
@@ -407,6 +431,13 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
 {
     const auto before = run->input.conversationId;
     lane_.post([this, run, before, path, upload, retryTask, scope = run->originFilter.workspace, archived = run->originFilter.archived](HistoryLane::Storage& db) {
+        if (run->review) {
+            const auto& scope = run->review->scope;
+            const auto owner = before.isEmpty() ? run->input.workspaceId :
+                db->conversation(before).value_or(HistoryConversation{}).workspaceId;
+            if (owner != scope.workspace || !db->workspaceRootMatches(scope.workspace, scope.root.path, scope.root.identity))
+                run->review->stop.requestCancel();
+        }
         if (!run->file.digest.isEmpty()) {
             const auto& file = run->file;
             const auto conversation = before.isEmpty() ? std::optional<HistoryConversation>{} : db->conversation(before);
@@ -449,7 +480,9 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
             runs_.insert(run->admission.conversationId, run);
             if (follow) load(run->admission.conversationId);
             else load(selected_);
-            dispatch(run, history);
+            if (run->review && !run->stop.token().isCancellationRequested())
+                fileReview_.begin(run->review, [this, run, history] { dispatch(run, history); });
+            else dispatch(run, history);
         };
     }, [this, before, token = run->input.requestKey](const QString& error) {
         rejectAdmission(before, token, error);
@@ -526,6 +559,7 @@ void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> 
 
 void SessionController::update(const std::shared_ptr<Run>& run, const ports::PublicUpdate& event)
 {
+    if (event.kind.startsWith("workspace_review")) return;
     if (event.kind.startsWith("decision_") || event.id.startsWith("llm.decision/")) return;
     auto canonical = event;
     if (event.kind == "delegation_started" || event.kind == "delegation_completed") {
@@ -593,11 +627,19 @@ void SessionController::decide(const QString& action, bool allow)
     }, [this, run](const QString& reason) { run->stop.requestCancel(); showError(reason); });
 }
 
+void SessionController::cancelReviewFor(const QString& conversation)
+{
+    for (const auto& run : {runs_.value(conversation), admitting_.value(conversation)})
+        if (run && run->review) run->review->stop.requestCancel();
+}
+
 void SessionController::cancelSelected()
 {
     if (const auto pending = admitting_.value(selected_)) pending->stop.requestCancel();
     auto run = runs_.value(selected_);
-    if (!run || run->settling) return;
+    if (!run) return;
+    if (run->review) run->review->stop.requestCancel();
+    if (run->settling) { render(); return; }
     run->stop.requestCancel();
     run->approval = {};
     lane_.post([run](HistoryLane::Storage& db) {
@@ -630,11 +672,29 @@ void SessionController::finish(const std::shared_ptr<Run>& run)
     }
     const auto usage = model_->usage(run->admission.runId);
     model_->release(run->admission.runId);
-    lane_.post([this, run, outcome, text, usage](HistoryLane::Storage& db) {
+    if (run->review && outcome == HistoryOutcome::Completed) {
+        fileReview_.end(run->review, [this, run, outcome, text, usage](auto report) {
+            settle(run, outcome, text, usage, std::move(report));
+        });
+    } else settle(run, outcome, text, usage, {});
+}
+void SessionController::settle(const std::shared_ptr<Run>& run, HistoryOutcome outcome, QString text, ModelUsage usage,
+                               std::shared_ptr<ports::WorkspaceReviewReport> report)
+{
+    lane_.post([this, run, outcome, text, usage, report = std::move(report)](HistoryLane::Storage& db) mutable {
+        QString metadata;
+        if (run->review) {
+            const auto& scope = run->review->scope;
+            if (run->review->stop.token().isCancellationRequested() ||
+                db->conversation(run->admission.conversationId).value_or(HistoryConversation{}).workspaceId != scope.workspace ||
+                !db->workspaceRootMatches(scope.workspace, scope.root.path, scope.root.identity)) report.reset();
+            metadata = WorkspaceReviewConnection::metadata(report, run->review->startedAt, run->review->endedAt);
+        }
         const auto references = outcome == HistoryOutcome::Completed ? run->answer->references : QStringList{};
-        if (!db->finish(run->admission.runId, run->admission.attemptId, outcome, text, references, usage))
+        if (!db->finish(run->admission.runId, run->admission.attemptId, outcome, text, references, usage, metadata))
             throw std::runtime_error("The public history rejected the run settlement.");
-        return [this, run] {
+        return [this, run, report] {
+            fileReview_.remember(run->admission.runId, report);
             runs_.remove(run->admission.conversationId);
             load(selected_);
         };
@@ -650,8 +710,10 @@ void SessionController::poll()
     summaries_.poll();
     if (!stopping_ && lifetime_.isCancellationRequested()) stop();
     if (agent_ && agentLifetime_.isCancellationRequested()) detachAgent();
-    for (const auto& run : runs_.values())
+    for (const auto& run : runs_.values()) {
+        if (run->review && run->stop.token().isCancellationRequested()) run->review->stop.requestCancel();
         if (!run->settling && run->pending && run->pending->isReady()) finish(run);
+    }
     if (stopping_ && !closingLane_ && runs_.isEmpty() && admitting_.isEmpty() && !files_.busy() && !fileSearch_.busy() && !reminders_.busy() && !summaries_.busy()) {
         closingLane_ = true;
         model_->shutdown().thenOn(scheduler_, [this](const pr::Result<void>& modelResult) {
@@ -669,6 +731,7 @@ ports::Task SessionController::stop()
     if (stopping_) return stopped_.task();
     stopping_ = true;
     reminders_.stop();
+    fileReview_.detach();
     fileSearch_.detach();
     files_.detach();
     for (const auto& run : admitting_) run->stop.requestCancel();

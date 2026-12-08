@@ -83,7 +83,7 @@ bool sameTranscript(const QVector<Message>& previous, const QVector<Message>& ne
         const auto& a = previous.at(i);
         const auto& b = next.at(i);
         if (a.kind != b.kind || a.text != b.text || a.detail != b.detail || a.runId != b.runId || a.retryTaskId != b.retryTaskId
-            || a.references.size() != b.references.size() || a.planSteps != b.planSteps) return false;
+            || a.workspaceReview != b.workspaceReview || a.references.size() != b.references.size() || a.planSteps != b.planSteps) return false;
         for (int j = 0; j < a.references.size(); ++j) {
             if (a.references.at(j).label != b.references.at(j).label
                 || a.references.at(j).text != b.references.at(j).text
@@ -250,6 +250,9 @@ void WorkbenchView::buildPage()
     split->addWidget(main, 2);
     fileBrowser_ = new WorkspaceBrowser(this);
     split->addWidget(fileBrowser_, 1);
+    reviewPane_ = new WorkspaceReviewPane(this);
+    split->addWidget(reviewPane_, 1);
+    connect(browseFiles_, &QPushButton::clicked, reviewPane_, &QWidget::hide);
     connect(fileBrowser_, &WorkspaceBrowser::attachRequested, this, [this](const WorkspaceFileDraft& file) {
         auto& draft = drafts_[activeId_];
         draft.file = file;
@@ -420,6 +423,11 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
     });
     box->addWidget(composerMenu_);
     box->addWidget(prompt_);
+    reviewTurn_ = new QCheckBox(tr("记录本轮文件变更"), composer);
+    reviewTurn_->setObjectName("loomAiReviewThisTurn");
+    reviewTurn_->setToolTip(tr("在发送前与回答结束时比较已关联工作区的文本文件。结果仅在本地审阅。"));
+    reviewTurn_->hide();
+    box->addWidget(reviewTurn_);
 
     auto* actions = new QHBoxLayout;
     addMaterial_ = new QPushButton(tr("添加资料…"), composer);
@@ -514,6 +522,8 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
     }
     sessions_->setCurrentItem(selected);
     if (changed) {
+        reviewTurn_->setChecked(false);
+        reviewPane_->hide();
         retireContextSummary();
         ++scrollRevision_;
         navigation_->resetConversation();
@@ -703,6 +713,7 @@ void WorkbenchView::updateControls()
     historySearch_->setEnabled(!historyRequired_);
     prompt_->setEnabled(!historyRequired_);
     addMaterial_->setEnabled(!historyRequired_);
+    reviewTurn_->setEnabled(!running_ && !historyLoading_ && !historyRequired_);
     mode_->setEnabled(agentAvailable_ && !running_ && !historyRequired_);
     preset_->setVisible(enhanced && preset_->count() > 0);
     preset_->setEnabled(!running_ && !historyRequired_);
@@ -790,6 +801,24 @@ void WorkbenchView::setFileScope(const QString& workspace, const files::Workspac
     fileBrowser_->setScope(workspace, root, available);
 }
 
+void WorkbenchView::setReviewScope(WorkspaceReviewScope scope)
+{
+    if (!(reviewRoot_ == scope)) reviewTurn_->setChecked(false);
+    reviewRoot_ = std::move(scope);
+    reviewTurn_->setToolTip(tr("在发送前和回答结束时比较目录 %1 下可读取的文本文件。差异只在本地显示。").arg(reviewRoot_.root.path));
+    reviewTurn_->setVisible(!reviewRoot_.workspace.isEmpty());
+}
+WorkspaceReviewScope WorkbenchView::submittedReview(const QString& session, const QString& token) const
+{
+    const auto it = submissions_.constFind(session);
+    return it != submissions_.cend() && it->id == token ? it->review : WorkspaceReviewScope{};
+}
+void WorkbenchView::openWorkspaceReview(const QString& metadata, std::shared_ptr<const ReviewReport> report)
+{
+    fileBrowser_->hide();
+    reviewPane_->present(metadata, std::move(report));
+}
+
 WorkspaceFileDraft WorkbenchView::submittedFile(const QString& session, const QString& token) const
 {
     const auto it = submissions_.constFind(session);
@@ -810,7 +839,8 @@ void WorkbenchView::submit()
     const bool enhanced = agentAvailable_ && mode_->currentData().toBool();
     const bool onlyMessages = enhanced && preset_->count() && !preset_->currentData(Qt::UserRole + 2).toBool();
     submissions_.insert(activeId_, {token, draft.revision, onlyMessages && draft.hasMaterial(),
-                                    onlyMessages ? HistoryExcerpt{} : draft.excerpt, onlyMessages ? WorkspaceFileDraft{} : draft.file});
+                                    onlyMessages ? HistoryExcerpt{} : draft.excerpt, onlyMessages ? WorkspaceFileDraft{} : draft.file,
+                                    reviewTurn_->isChecked() ? reviewRoot_ : WorkspaceReviewScope{}});
     const bool remoteUpload = !onlyMessages && modelSettings_.provider == QStringLiteral("vllm")
         && draft.hasMaterial() && draft.upload;
     emit sendRequested(draft.text.trimmed(), onlyMessages ? QString{} : draft.materialPath, remoteUpload, enhanced, token,
@@ -823,6 +853,7 @@ void WorkbenchView::acceptSend(const QString& originSession, const QString& subm
     if (it == submissions_.end() || it->id != submissionId) return;
     const auto revision = it->revision;
     const bool keptMaterial = it->keptMaterial;
+    if (activeId_ == originSession && !it->review.workspace.isEmpty()) reviewTurn_->setChecked(false);
     submissions_.erase(it);
     if (drafts_.value(originSession).revision == revision) {
         if (keptMaterial) {
@@ -941,6 +972,15 @@ TranscriptEntry WorkbenchView::addMessage(const Message& message, int index)
             connect(retry, &QPushButton::clicked, this, [this, id = message.retryTaskId] { emit retryRequested(id); });
             parts->addWidget(retry, 0, Qt::AlignLeft);
         }
+    }
+    if (!message.workspaceReview.isEmpty()) {
+        parts->addWidget(plainLabel(workspaceReviewSummary(message.workspaceReview), body));
+        auto* review = new QPushButton(tr("审阅本轮文件变更"), body);
+        review->setObjectName("loomAiOpenWorkspaceReview");
+        connect(review, &QPushButton::clicked, this, [this, id = message.runId, conversation = activeId_] {
+            if (activeId_ == conversation) emit workspaceReviewRequested(conversation, id);
+        });
+        parts->addWidget(review);
     }
     for (const auto& reference : message.references) {
         auto* button = new QPushButton(reference.label, body);

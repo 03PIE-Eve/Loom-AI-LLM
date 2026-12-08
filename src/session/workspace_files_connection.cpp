@@ -81,7 +81,7 @@ void WorkspaceFilesConnection::bind(Browser* panel)
                  if (revision != rootRevision_) return;
                  identifying_ = false;
                  if (error.isEmpty() && (out->path.isEmpty() || out->identity.isEmpty())) error = tr("目录身份无效");
-                 if (error.isEmpty()) persist_(expected, *out); else report_(error);
+                 if (error.isEmpty()) persist_(expected, *out); else { report_(error); changed_(); }
              });
     });
     connect(panel, &Browser::listRequested, this, [this](const QString& request, const QString& relative) {
