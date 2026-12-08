@@ -1,4 +1,5 @@
 #include "history_store.hpp"
+#include "../context_scope.hpp"
 
 #include <QCryptographicHash>
 #include <QDataStream>
@@ -170,6 +171,13 @@ CREATE TABLE checked_plan_steps(run TEXT NOT NULL,step TEXT NOT NULL,
 PRAGMA user_version=5;
 )sql";
 
+constexpr const char* SummaryMigration = R"sql(
+CREATE TABLE conversation_summaries(conversation TEXT PRIMARY KEY REFERENCES conversations(id),
+    end_run TEXT NOT NULL REFERENCES runs(id), digest BLOB NOT NULL, endpoint TEXT NOT NULL, model TEXT NOT NULL,
+    text TEXT NOT NULL) WITHOUT ROWID;
+PRAGMA user_version=6;
+)sql";
+
 qint64 scalar(sqlite3* db, const char* query)
 {
     Statement statement(db, query);
@@ -247,12 +255,13 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
     if (version == 0 && application == 0 && scalar(db, "SELECT count(*) FROM sqlite_schema") == 0) {
         execute(db, Schema);
     } else {
-        require(version >= 1 && version <= 5 && application == 1280266061, "Unsupported history database");
+        require(version >= 1 && version <= 6 && application == 1280266061, "Unsupported history database");
     }
     if (version < 2) execute(db, CatalogMigration);
     if (version < 3) execute(db, UsageMigration);
     if (version < 4) execute(db, PresetMigration);
     if (version < 5) execute(db, PlanProgressMigration);
+    if (version < 6) execute(db, SummaryMigration);
     execute(db, "INSERT INTO events(run,kind,text) SELECT id,'interrupted','' FROM runs"
                 " WHERE status IN ('running','cancelling');"
                 "UPDATE runs SET status='interrupted' WHERE status IN ('running','cancelling');");
@@ -607,6 +616,51 @@ ConversationStatistics HistoryStore::statistics(const QString& conversationId) c
     result.usage.outputTokens = query.number(6);
     result.usage.totalTokens = query.number(7);
     return result;
+}
+
+std::optional<HistorySummary> HistoryStore::activeSummary(const QString& conversationId) const
+{
+    Statement row(database_->handle, "SELECT end_run,text,endpoint,model,digest FROM conversation_summaries WHERE conversation=?");
+    row.bind(1, conversationId);
+    if (!row.next()) return std::nullopt;
+    return HistorySummary{conversationId, row.string(0), row.string(1), row.string(2), row.string(3), row.bytes(4)};
+}
+
+void HistoryStore::applySummary(const HistorySummary& summary)
+{
+    require(!summary.digest.isEmpty() && !summary.text.trimmed().isEmpty() && !summary.endpoint.trimmed().isEmpty()
+            && !summary.model.trimmed().isEmpty(), "Incomplete conversation summary");
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    Statement rows(db, R"sql(SELECT r.id,t.prompt,r.text FROM runs r JOIN tasks t ON t.id=r.task
+        WHERE r.conversation=? AND r.status='completed' ORDER BY r.rowid)sql");
+    rows.bind(1, summary.conversationId);
+    QVector<ContextSummaryTurn> prefix;
+    while (rows.next()) {
+        prefix.append({rows.string(0), rows.string(1), rows.string(2)});
+        if (prefix.last().runId == summary.endRunId) break;
+    }
+    require(!prefix.isEmpty() && prefix.last().runId == summary.endRunId
+            && contextSummaryDigest(summary.conversationId, prefix) == summary.digest,
+            "The selected conversation prefix changed");
+    Statement save(db, R"sql(INSERT INTO conversation_summaries(conversation,end_run,text,endpoint,model,digest)
+        VALUES(?,?,?,?,?,?) ON CONFLICT(conversation) DO UPDATE SET end_run=excluded.end_run,text=excluded.text,
+        endpoint=excluded.endpoint,model=excluded.model,digest=excluded.digest)sql");
+    save.bind(1, summary.conversationId);
+    save.bind(2, summary.endRunId);
+    save.bind(3, summary.text);
+    save.bind(4, summary.endpoint);
+    save.bind(5, summary.model);
+    save.bind(6, summary.digest);
+    save.next();
+    transaction.commit();
+}
+
+void HistoryStore::restoreFullHistory(const QString& conversationId)
+{
+    Statement remove(database_->handle, "DELETE FROM conversation_summaries WHERE conversation=?");
+    remove.bind(1, conversationId);
+    remove.next();
 }
 
 QVector<HistoryTurn> HistoryStore::turns(const QString& conversationId) const

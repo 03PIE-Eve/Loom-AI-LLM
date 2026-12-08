@@ -1,4 +1,5 @@
 add_library(loom_ai_model STATIC
+    context_summary.cpp
     model_gateway.cpp
     stream_decoder.cpp
     vllm_winhttp.cpp

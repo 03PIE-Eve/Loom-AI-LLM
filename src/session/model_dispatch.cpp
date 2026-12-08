@@ -95,7 +95,7 @@ QString planningRequest(const Admission& a, ModelRequest& request)
     for (const auto& message : request.messages)
         if ((message.role != "assistant" && message.role != "user") || !message.toolCalls.isEmpty() || !message.toolCallId.isEmpty())
             return QStringLiteral("A plan accepts conversational messages only.");
-    request.planJson = true;
+    request.output = ModelOutput::Plan;
     request.messages.prepend({"system", QStringLiteral(
         "Propose a concrete ordered plan for the last user's request in their language. Return only a JSON object "
         "with exactly one key: steps. Its value is a list of 1 to 12 items, each exactly {\"text\":\"a single action\"}. "

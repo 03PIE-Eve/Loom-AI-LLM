@@ -182,6 +182,11 @@ void WorkbenchView::buildPage()
     title_->setObjectName(QStringLiteral("loomAiTitle"));
     header->addWidget(toggle);
     header->addWidget(title_, 1);
+    summaryButton_ = new QPushButton(tr("会话摘要"), main);
+    summaryButton_->setObjectName("loomAiContextSummary");
+    summaryButton_->hide();
+    header->addWidget(summaryButton_);
+    connect(summaryButton_, &QPushButton::clicked, this, [this] { emit contextSummaryOpenRequested(activeId_); });
     auto* find = new QPushButton(tr("目录与查找"), main);
     find->setObjectName("loomAiFindToggle");
     find->setCheckable(true);
@@ -343,6 +348,7 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
         if (trigger == '/') {
             choices = {{"new", tr("/new　新建会话")}, {"sessions", tr("/sessions　搜索已有会话")},
                        {"file", tr("/attach　选取本地文档…")}, {"model", tr("/model　模型设置…")}};
+            if (summaryCanGenerate_ || summaryStored_) choices.append({"compact", tr("/compact　会话摘要…")});
         } else {
             choices.append({"file", tr("本地文档…")});
             if (!historyLoading_ && transcriptSession_ == activeId_ && !activeId_.isEmpty()) {
@@ -355,7 +361,8 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
         }
         return choices;
     }, [this](const QString& action) {
-        if (action == "new") newSession_->click();
+        if (action == "compact") summaryButton_->click();
+        else if (action == "new") newSession_->click();
         else if (action == "sessions") {
             sidebarToggle_->setChecked(true);
             sessionSearch_->setFocus();
@@ -462,6 +469,7 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
     }
     sessions_->setCurrentItem(selected);
     if (changed) {
+        retireContextSummary();
         ++scrollRevision_;
         navigation_->resetConversation();
         pressedApproval_.clear();
@@ -480,6 +488,7 @@ void WorkbenchView::setTranscript(const QVector<Message>& messages, const QStrin
     transcriptSession_ = activeId_;
     if (switched || !sameTranscript(messages_, messages)) {
         messages_ = messages;
+        validateContextSummarySource();
         renderMessages();
         composerMenu_->refreshIfOpen();
     }
@@ -526,6 +535,7 @@ void WorkbenchView::setModelSettings(const ModelSettings& settings)
         || modelSettings_.endpoint != settings.endpoint || modelSettings_.model != settings.model;
     modelSettings_ = settings;
     if (routeChanged) {
+        retireContextSummary();
         for (auto& draft : drafts_) {
             if (draft.upload) { draft.upload = false; ++draft.revision; }
         }

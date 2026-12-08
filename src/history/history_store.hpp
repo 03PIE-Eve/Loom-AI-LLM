@@ -6,6 +6,7 @@
 #include <QStringList>
 #include <QVector>
 #include <memory>
+#include <optional>
 
 namespace loom_ai {
 
@@ -60,6 +61,11 @@ struct ConversationStatistics {
     ModelUsage usage;
 };
 
+struct HistorySummary {
+    QString conversationId, endRunId, text, endpoint, model;
+    QByteArray digest;
+};
+
 // Synchronous. Create, use and destroy on the controller's serial worker.
 // Storage, authorization metadata and admission errors throw std::runtime_error.
 class HistoryStore final {
@@ -85,6 +91,9 @@ public:
     ConversationStatistics statistics(const QString& conversationId) const;
     bool appendPublicEvent(const QString& runId, const QString& updateId, const QString& kind, const QString& text);
     void setPlanStepChecked(const QString& conversationId, const QString& runId, const QString& stepId, bool checked);
+    std::optional<HistorySummary> activeSummary(const QString& conversationId) const;
+    void applySummary(const HistorySummary& summary);
+    void restoreFullHistory(const QString& conversationId);
     QVector<HistoryTurn> turns(const QString& conversationId) const;
     QVector<HistoryEvent> eventsAfter(const QString& conversationId, qint64 cursor) const;
 

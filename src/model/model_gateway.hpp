@@ -11,6 +11,7 @@
 namespace loom_ai {
 
 enum class ModelProvider { Replay, Vllm };
+enum class ModelOutput { Text, Plan, ContextSummary };
 
 struct ModelConfig {
     ModelProvider provider = ModelProvider::Replay;
@@ -38,7 +39,7 @@ struct ModelRequest {
     QUrl approvedEndpoint;
     QJsonArray tools;
     QStringList materialIds;
-    bool planJson = false;
+    ModelOutput output = ModelOutput::Text;
 };
 
 enum class ModelStatus { Completed, Cancelled, Failed };

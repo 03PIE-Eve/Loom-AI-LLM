@@ -1,10 +1,10 @@
 #include "session_controller.hpp"
 #include "transcript.hpp"
+#include "send_scope.hpp"
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
-#include <QMessageBox>
 #include <QSettings>
 #include <QTextCodec>
 #include <QUuid>
@@ -54,7 +54,10 @@ struct SessionController::Run {
 };
 
 SessionController::SessionController(QString directory, std::shared_ptr<ModelDispatch> model)
-    : model_(model ? std::move(model) : std::make_shared<ModelDispatch>()),
+    : summaries_(lane_, [this](const QString& id) { if (selected_ == id) { historyReady_ = false; render(); } },
+                 [this](const QString& id) { if (selected_ == id) load(id); },
+                 [this](const QString& reason) { showError(reason); }),
+      model_(model ? std::move(model) : std::make_shared<ModelDispatch>()),
       presets_(std::make_shared<PresetConnection>([this] { render(); })),
       scheduler_(std::make_shared<pr::qt::QtScheduler>(this))
 {
@@ -73,6 +76,7 @@ std::unique_ptr<QWidget> SessionController::createPage()
 {
     auto view = std::make_unique<View>();
     page_ = view.get();
+    summaries_.bind(page_);
     connect(page_, &View::openHistoryRequested, this, [this] {
         if (!page_ || stopping_) return;
         auto dir = QFileDialog::getExistingDirectory(page_, tr("选择会话历史目录"), directory_);
@@ -178,6 +182,7 @@ void SessionController::load(const QString& id)
     historyReady_ = false;
     if (selected_ != id) {
         selected_ = id;
+        summaries_.setHistory(id, {}, {});
         turns_.clear(); transcript_.clear(); lastError_.clear(); selectedPreset_.clear(); statistics_ = {};
     }
     render();
@@ -187,11 +192,13 @@ void SessionController::load(const QString& id)
         auto turns = id.isEmpty() ? QVector<HistoryTurn>{} : db->turns(id);
         auto transcript = projectTranscript(turns, id.isEmpty() ? QVector<HistoryEvent>{} : db->eventsAfter(id, 0));
         auto stats = id.isEmpty() ? ConversationStatistics{} : db->statistics(id);
-        return [this, generation, conversations, turns, transcript, stats] {
+        auto summary = id.isEmpty() ? std::optional<HistorySummary>{} : db->activeSummary(id);
+        return [this, generation, conversations, turns, transcript, stats, summary, id] {
             if (stopping_ || generation != refresh_) return;
             historyReady_ = true;
             conversations_ = conversations; turns_ = turns; transcript_ = transcript;
             statistics_ = stats;
+            summaries_.setHistory(id, turns, summary);
             for (const auto& entry : conversations_)
                 if (entry.id == selected_) selectedPreset_ = entry.preferredPreset;
             render();
@@ -218,6 +225,7 @@ void SessionController::catalog(const CatalogCommand& command)
 
 void SessionController::render()
 {
+    summaries_.setRoute(settings_, open_ && historyReady_ && !stopping_ && !runs_.contains(selected_) && !admitting_.contains(selected_));
     if (!page_) return;
     QVector<ui::SessionSummary> sessions;
     for (const auto& item : conversations_) sessions.append({item.id, item.title, runs_.contains(item.id), item.pinned, item.archived});
@@ -285,21 +293,26 @@ void SessionController::submit(const QString& text, const QString& path, bool up
         if (bytes.size() > 4 * 1024 * 1024) return reject(tr("请选择不超过 4 MiB 的历史片段"));
         run->input.materials.append({excerpt.materialName(), bytes, true, run->input.endpoint, {}, {}});
     } else {
-        for (const auto& turn : turns_) {
-            if (turn.status == "completed") {
-                run->previous.append({"user", turn.prompt, {}, {}});
-                run->previous.append({"assistant", turn.text, {}, {}});
-            }
-        }
+        run->previous = summaries_.messagesForRun();
     }
     if (!withExcerpt && usesEndpoint(run->settings) && std::any_of(turns_.begin(), turns_.end(), [&](const HistoryTurn& turn) {
         return turn.status == "completed" && (!turn.materials.isEmpty() || turn.endpoint != settings_.endpoint);
     })) {
-        const bool include = page_ && QMessageBox::question(page_, tr("本轮历史范围"),
-            tr("将本会话以前已完成的问答文字一并发送到 %1？选择否将只发送本轮输入。").arg(settings_.endpoint),
-            QMessageBox::Yes | QMessageBox::No, QMessageBox::No) == QMessageBox::Yes;
-        if (!include) run->previous.clear();
-        if (stopping_ || selected_ != before || !historyReady_ || runs_.contains(before) || admitting_.contains(before)) return reject();
+        const auto historyText = summaries_.usesStoredSummary() ? tr("已应用的会话摘要及后续问答") : tr("本会话以前已完成的问答文字");
+        ui::askSendScope(page_, this, ui::SendScope::ConversationHistory,
+            tr("本轮是否将%1发送到 %2？").arg(historyText, run->settings.endpoint),
+            [this, page = page_, run, path, upload, before, submissionId, epoch = refresh_](std::optional<bool> consent) {
+                if (!consent || stopping_ || !page || page != page_ || selected_ != before || epoch != refresh_ ||
+                    !historyReady_ || runs_.contains(before) || admitting_.contains(before) ||
+                    settings_.model != run->settings.model || settings_.provider != run->settings.provider ||
+                    settings_.endpoint != run->settings.endpoint) {
+                    if (page) page->rejectSend(before, submissionId);
+                    return;
+                }
+                if (!*consent) run->previous.clear();
+                admit(run, path, upload);
+            });
+        return;
     }
     admit(run, path, upload);
 }
@@ -325,10 +338,14 @@ void SessionController::retry(const QString& taskId)
     if (usesEndpoint(run->settings)) {
         QStringList files;
         for (const auto& m : original.materials) files << m.name;
-        if (!page_ || QMessageBox::question(page_, tr("确认重试范围"),
-                tr("重发原问题及已选快照到 %1？\n%2").arg(original.endpoint, files.join(", ")),
-                QMessageBox::Yes | QMessageBox::No, QMessageBox::No) != QMessageBox::Yes) return;
-        if (stopping_ || selected_ != origin || !historyReady_ || runs_.contains(origin) || admitting_.contains(origin)) return;
+        ui::askSendScope(page_, this, ui::SendScope::Retry,
+            tr("重发原问题及已选快照到 %1？\n%2").arg(original.endpoint, files.join(", ")),
+            [this, run, taskId, origin, page = page_, epoch = refresh_](std::optional<bool> consent) {
+                if (consent.value_or(false) && !stopping_ && page && page == page_ && origin == selected_ &&
+                    epoch == refresh_ && historyReady_ && !runs_.contains(origin) && !admitting_.contains(origin))
+                    admit(run, {}, false, taskId);
+            });
+        return;
     }
     admit(run, {}, false, taskId);
 }
@@ -336,6 +353,7 @@ void SessionController::retry(const QString& taskId)
 void SessionController::admit(std::shared_ptr<Run> run, const QString& path, bool upload, const QString& retryTask)
 {
     const QString before = run->input.conversationId;
+    summaries_.closeDialog();
     admitting_.insert(before);
     lastError_.clear();
     render();
@@ -536,11 +554,12 @@ void SessionController::finish(const std::shared_ptr<Run>& run)
 
 void SessionController::poll()
 {
+    summaries_.poll();
     if (!stopping_ && lifetime_.isCancellationRequested()) stop();
     if (agent_ && agentLifetime_.isCancellationRequested()) detachAgent();
     for (const auto& run : runs_.values())
         if (!run->settling && run->pending && run->pending->isReady()) finish(run);
-    if (stopping_ && !closingLane_ && runs_.isEmpty() && admitting_.isEmpty()) {
+    if (stopping_ && !closingLane_ && runs_.isEmpty() && admitting_.isEmpty() && !summaries_.busy()) {
         closingLane_ = true;
         model_->shutdown().thenOn(scheduler_, [this](const pr::Result<void>& modelResult) {
             if (!modelResult.hasValue()) { stopped_.reject(modelResult.error()); return; }
@@ -555,6 +574,7 @@ void SessionController::poll()
 ports::Task SessionController::stop()
 {
     stopping_ = true;
+    summaries_.closeDialog();
     for (const auto& run : runs_) run->stop.requestCancel();
     timer_.start();
     return stopped_.task();

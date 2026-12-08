@@ -3,6 +3,7 @@
 #include "history_excerpt.hpp"
 
 #include <QHash>
+#include <QPointer>
 #include <QString>
 #include <QVector>
 #include <QWidget>
@@ -15,12 +16,16 @@ class QLineEdit;
 class QListWidget;
 class QPlainTextEdit;
 class QPushButton;
+class QUrl;
 class QScrollArea;
 class QVBoxLayout;
+
+namespace loom_ai { struct ContextSummaryTurn; }
 
 namespace loom::ai::ui {
 
 class ComposerMenu;
+class ContextSummaryDialog;
 class TranscriptNavigation;
 struct TranscriptEntry;
 
@@ -81,6 +86,7 @@ class WorkbenchView final : public QWidget {
 
 public:
     explicit WorkbenchView(QWidget* parent = nullptr);
+    ~WorkbenchView() override;
 
     void setSessions(const QVector<SessionSummary>& sessions, const QString& activeId);
     void setTranscript(const QVector<Message>& messages, const QString& draft = {});
@@ -93,6 +99,12 @@ public:
     void setHistoryRequired(bool required);
     void setHistoryLoading(bool loading);
     void showStatus(const QString& text);
+    void setContextSummaryState(bool canGenerate, bool stored, bool matchesRoute = true);
+    void openContextSummary(const QString& dialogId, const QString& conversationId,
+                            const QVector<loom_ai::ContextSummaryTurn>& turns, const QUrl& endpoint,
+                            const QString& model, const QString& activeText = {});
+    void setContextSummaryResult(const QString& dialogId, const QString& preview, const QString& error = {});
+    void closeContextSummary(const QString& dialogId);
 
     /** @brief Clear only the draft whose send was accepted, even if it created the first session. */
     void acceptSend(const QString& originSession, const QString& submissionId, const QString& admittedSession = {});
@@ -101,6 +113,11 @@ public:
 
 Q_SIGNALS:
     void newSessionRequested();
+    void contextSummaryOpenRequested(const QString& conversationId);
+    void contextSummaryGenerateRequested(const QString& dialogId, const QString& endRunId);
+    void contextSummaryCancelRequested(const QString& dialogId);
+    void contextSummaryApplyRequested(const QString& dialogId);
+    void fullHistoryRequested(const QString& conversationId);
     void sessionRequested(const QString& id);
     void openHistoryRequested();
     void sendRequested(const QString& text, const QString& materialPath,
@@ -130,6 +147,8 @@ private:
     };
 
     void buildPage();
+    void retireContextSummary();
+    void validateContextSummarySource();
     void sessionMenu(const QPoint& point);
     void buildComposer(QVBoxLayout& layout);
     void buildApproval(QVBoxLayout& layout);
@@ -151,6 +170,10 @@ private:
     QPushButton* openHistory_ = nullptr;
     QLabel* title_ = nullptr;
     QScrollArea* scroll_ = nullptr;
+    QPushButton* summaryButton_ = nullptr;
+    QPointer<ContextSummaryDialog> summaryDialog_;
+    bool summaryCanGenerate_ = false;
+    bool summaryStored_ = false;
     TranscriptNavigation* navigation_ = nullptr;
     quint64 scrollRevision_ = 0;
     QVBoxLayout* messagesLayout_ = nullptr;

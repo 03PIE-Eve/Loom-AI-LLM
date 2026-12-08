@@ -3,6 +3,7 @@
 #include "catalog.hpp"
 #include "model_dispatch.hpp"
 #include "preset_connection.hpp"
+#include "summary_controller.hpp"
 #include "workbench_view.hpp"
 #include <plugin_runtime/qt/scheduler.hpp>
 #include <QPointer>
@@ -64,6 +65,7 @@ private:
     QSet<QString> admitting_;
     QSet<QString> cancelledAdmissions_;
     HistoryLane lane_;
+    SummaryController summaries_;
     std::shared_ptr<ModelDispatch> model_;
     std::shared_ptr<PresetConnection> presets_;
     std::shared_ptr<plugin_runtime::qt::QtScheduler> scheduler_;

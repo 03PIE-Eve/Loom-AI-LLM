@@ -31,6 +31,7 @@ static void restoreV1Layout(const QString& dir)
     // v1 had exactly the same history tables. Remove every v2 catalog change
     // to exercise the production upgrade against committed conversations.
     const int result = sqlite3_exec(db, R"sql(BEGIN;
+        DROP TABLE conversation_summaries;
         DROP TABLE checked_plan_steps;
         ALTER TABLE tasks DROP COLUMN preset;
         ALTER TABLE conversations DROP COLUMN preferred_preset;
