@@ -10,6 +10,9 @@
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QFontDatabase>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QLabel>
 #include <QLibrary>
 #include <QPlainTextEdit>
 #include <QProcess>
@@ -119,12 +122,12 @@ QString prepareHistory(const QDir& trial, const QString& provider = QStringLiter
     return history;
 }
 
-QString prepareMaterial(const QDir& trial, const QString& name, const QByteArray& contents)
+QString writeFixtureFile(const QDir& trial, const QString& name, const QByteArray& contents)
 {
     const auto path = trial.absoluteFilePath(name);
     QFile material(path);
     verify(material.open(QIODevice::WriteOnly) && material.write(contents) == contents.size() && material.flush(),
-        "cannot prepare the test material");
+        "cannot write the isolated test fixture");
     return path;
 }
 
@@ -132,7 +135,7 @@ void exerciseForward(const Inputs& input, const QString& root)
 {
     const QDir trial(root);
     const auto history = prepareHistory(trial);
-    const auto material = prepareMaterial(trial, QStringLiteral("review.md"), marker.toUtf8());
+    const auto material = writeFixtureFile(trial, QStringLiteral("review.md"), marker.toUtf8());
 
     InstalledHost host(input.runtime, trial.absoluteFilePath(QStringLiteral("workspace")));
     install(host, input.llmPackage, llm);
@@ -250,7 +253,7 @@ void exerciseLiveTool(const Inputs& input, const QString& root)
     const auto history = prepareHistory(trial, QStringLiteral("vllm"));
     const auto digits = QStringLiteral("7294816350627");
     const auto name = QStringLiteral("vllm-test-code.md");
-    const auto path = prepareMaterial(trial, name, "The verification code is " + digits.toUtf8() + ".\n");
+    const auto path = writeFixtureFile(trial, name, "The verification code is " + digits.toUtf8() + ".\n");
 
     InstalledHost host(input.runtime, trial.absoluteFilePath(QStringLiteral("workspace")));
     install(host, input.materialPackage, materials);
@@ -283,6 +286,97 @@ void exerciseLiveTool(const Inputs& input, const QString& root)
             && answersWith(host, digits) == 1 && copies == 2;
     }, "approved vLLM tool result did not produce a completed answer and an assistant citation", 45000);
     host.capture(QDir(input.evidence).absoluteFilePath(QStringLiteral("vllm-tool-completed.png")));
+    host.close();
+}
+
+QList<QCheckBox*> planSteps(InstalledHost& host)
+{
+    return host.chat()->findChildren<QCheckBox*>(QStringLiteral("loomAiPlanStep"));
+}
+
+void awaitPlan(InstalledHost& host)
+{
+    const auto draftStepLabel = QStringLiteral("计划步骤");
+    const auto presetLabel = QStringLiteral("本轮 Agent 预设");
+    until([&] {
+        verify(control<QFrame>(host, "loomAiApproval")->isHidden(), "text-only planning requested approval");
+        verify(host.chat()->findChildren<QPushButton*>(QStringLiteral("loomAiReference")).isEmpty(),
+            "text-only planning rendered a material reference");
+        for (auto* item : host.chat()->findChildren<QToolButton*>(QStringLiteral("loomAiToolProcess"))) {
+            verify(item->text() == presetLabel || item->text() == draftStepLabel,
+                "text-only planning emitted a tool or approval event");
+        }
+        return !planSteps(host).isEmpty() && control<QPushButton>(host, "loomAiStop")->isHidden();
+    }, "the installed plan preset did not complete with an interactive checklist", 45000);
+}
+
+QJsonObject capturePlan(InstalledHost& host, const QString& evidence)
+{
+    QJsonArray steps;
+    QStringList labels;
+    for (const auto* step : planSteps(host)) {
+        const auto id = step->property("stepId").toString();
+        const auto label = step->accessibleName();
+        verify(!id.isEmpty() && !label.isEmpty(), "completed plan step has no stable identity or accessible text");
+        steps.append(QJsonObject{{"id", id}, {"text", label}, {"checked", step->isChecked()}});
+        labels.append(label);
+    }
+    host.capture(evidence);
+    control<QPushButton>(host, "loomAiReport")->click();
+    auto* report = control<QDialog>(host, "loomAiReportPreview");
+    const auto* body = report->findChild<QTextBrowser*>();
+    verify(report->isVisible() && body, "the completed plan did not open a Markdown report");
+    const auto text = body->toPlainText();
+    verify(text.contains(QStringLiteral("kettle"), Qt::CaseInsensitive)
+        && std::all_of(labels.cbegin(), labels.cend(), [&](const auto& label) { return text.contains(label); }),
+        "the completed report did not contain the model-generated plan steps");
+    report->reject();
+    return {{"steps", steps}, {"report", text}};
+}
+
+void exerciseLivePlan(const Inputs& input, const QString& root)
+{
+    const QDir trial(root);
+    const auto history = prepareHistory(trial, QStringLiteral("vllm"));
+    InstalledHost host(input.runtime, trial.absoluteFilePath(QStringLiteral("workspace")));
+    install(host, input.materialPackage, materials);
+    install(host, input.harnessPackage, harness);
+    install(host, input.agentPackage, agent);
+    install(host, input.llmPackage, llm);
+    host.configureHistory(history);
+    host.showChat();
+    until([&] { return modeAvailable(host); }, "the installed Agent did not become available for planning");
+    control<QComboBox>(host, "loomAiMode")->setCurrentIndex(1);
+    auto* presets = control<QComboBox>(host, "loomAiAgentPreset");
+    until([&] { return presets->isVisible() && presets->findData(QStringLiteral("plan")) >= 0; },
+        "the installed Agent and LLM did not negotiate the plan preset");
+    presets->setCurrentIndex(presets->findData(QStringLiteral("plan")));
+    submit(host, QStringLiteral("Give three brief steps to make a cup of tea. Include the word kettle in a step."), true);
+    awaitPlan(host);
+    auto* firstStep = planSteps(host).first();
+    verify(!firstStep->isChecked(), "a new plan step was already checked");
+    firstStep->click();
+    until([&] {
+        const auto steps = planSteps(host);
+        if (steps.isEmpty()) return false;
+        return steps.first()->isChecked() && control<QLabel>(host, "loomAiPlanProgress")->text()
+            .contains(QStringLiteral("1 / %1").arg(steps.size()));
+    }, "the installed checklist did not display the saved checked step");
+    const auto completed = capturePlan(host, QDir(input.evidence).absoluteFilePath(QStringLiteral("vllm-plan-completed.png")));
+    writeFixtureFile(trial, QStringLiteral("plan-proof.json"), QJsonDocument(completed).toJson(QJsonDocument::Compact));
+    host.close();
+}
+
+void exercisePlanReopen(const Inputs& input, const QString& root)
+{
+    InstalledHost host(input.runtime, QDir(root).absoluteFilePath(QStringLiteral("workspace")));
+    host.showChat();
+    awaitPlan(host);
+    QFile checkpoint(QDir(root).absoluteFilePath(QStringLiteral("plan-proof.json")));
+    verify(checkpoint.open(QIODevice::ReadOnly), "the original plan evidence is unavailable");
+    const auto expected = QJsonDocument::fromJson(checkpoint.readAll()).object();
+    const auto reopened = capturePlan(host, QDir(input.evidence).absoluteFilePath(QStringLiteral("vllm-plan-reopened.png")));
+    verify(reopened == expected, "the reopened checklist or Markdown report differs from the completed plan");
     host.close();
 }
 
@@ -334,11 +428,11 @@ int main(int argc, char** argv)
     try {
         auto arguments = app.arguments().mid(1);
         verify(arguments.size() == 6 || arguments.size() == 7 || arguments.size() == 8,
-            "usage: loom_ai_installed_test runtime llm agent harness materials evidence [live|live-tool]");
+            "usage: loom_ai_installed_test runtime llm agent harness materials evidence [live|live-tool|live-plan]");
         const Inputs input{arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5]};
         if (arguments.size() <= 7) {
             const auto live = arguments.size() == 7 ? arguments.takeLast() : QString{};
-            verify(live.isEmpty() || live == QStringLiteral("live") || live == QStringLiteral("live-tool"),
+            verify(live.isEmpty() || live == QStringLiteral("live") || live == QStringLiteral("live-tool") || live == QStringLiteral("live-plan"),
                 "unknown optional integration mode");
             verify(QDir().mkpath(input.evidence), "cannot create screenshot directory");
             QTemporaryDir runtimeCopy;
@@ -350,6 +444,7 @@ int main(int argc, char** argv)
             arguments[0] = runtimeCopy.path();
             if (!live.isEmpty()) {
                 child(arguments, live, trial.path());
+                if (live == QStringLiteral("live-plan")) child(arguments, QStringLiteral("reopen-plan"), trial.path());
                 return 0;
             }
             child(arguments, QStringLiteral("forward"), trial.path());
@@ -375,6 +470,8 @@ int main(int argc, char** argv)
         else if (phase == QStringLiteral("reverse")) exerciseReverse(input, root);
         else if (phase == QStringLiteral("live")) exerciseLive(input, root);
         else if (phase == QStringLiteral("live-tool")) exerciseLiveTool(input, root);
+        else if (phase == QStringLiteral("live-plan")) exerciseLivePlan(input, root);
+        else if (phase == QStringLiteral("reopen-plan")) exercisePlanReopen(input, root);
         else throw std::runtime_error("unknown integration phase");
         std::cout << phase.toStdString() << " passed\n";
         return 0;

@@ -12,7 +12,7 @@ ctest --preset msvc-release --no-tests=error
 
 成功时会在对应构建目录的 `artifacts` 下留下宿主截图。包输入和 Loom 发行目录只读，工作区、历史库与扩展目录均使用本次测试独立的目录。
 
-已启动本机 vLLM 时，可以追加 `-DLOOM_AI_TEST_LIVE_VLLM=ON`，再执行 `ctest --preset msvc-release -L live --no-tests=error`。一项测试只安装 LLM 包，在临时历史库发起固定合成问答。另一项安装全部四包，请求模型调用 `read_material`，验证审批前的回答未包含材料内容、审批后完成回答并显示资料引用。该用例要求本机模型与解析器支持 Chat Completions 工具调用。可通过 `LOOM_AI_VLLM_ENDPOINT` 和 `LOOM_AI_VLLM_MODEL` 指定本机部署，默认使用插件的本地地址和模型配置。
+已启动本机 vLLM 时，可以追加 `-DLOOM_AI_TEST_LIVE_VLLM=ON`，再执行 `ctest --preset msvc-release -L live --no-tests=error`。一项测试只安装 LLM 包，在临时历史库发起固定合成问答。另一项安装全部四包，请求模型调用 `read_material`，验证审批后完成回答并显示资料引用。该用例要求本机模型与解析器支持 Chat Completions 工具调用。计划用例选择「制定计划」预设并勾选一项，在全新进程核对计划步骤、已勾选状态和原 Markdown 报告，并检查全过程无需资料、工具或审批。可通过 `LOOM_AI_VLLM_ENDPOINT` 和 `LOOM_AI_VLLM_MODEL` 指定本机部署，默认使用插件的本地地址和模型配置。
 
 ## 正式启动入口验收
 
