@@ -71,6 +71,7 @@ SessionController::SessionController(QString directory, std::shared_ptr<ModelDis
               return [this] { load(selected_); };
           }, [this](const QString& reason) { showError(reason); load(selected_); });
       }, [this](QString error) { showError(error); }),
+      fileSearch_([this] { render(); }),
       summaries_(lane_, [this](const QString& id) { if (selected_ == id) { historyReady_ = false; render(); } },
                  [this](const QString& id) { if (selected_ == id) load(id); },
                  [this](const QString& reason) { showError(reason); }),
@@ -102,6 +103,7 @@ std::unique_ptr<QWidget> SessionController::createPage()
     });
     bindCatalog(page_);
     files_.bind(page_->fileBrowser());
+    fileSearch_.bind(page_->fileBrowser());
     connect(page_, &View::retryRequested, this, &SessionController::retry);
     connect(page_, &View::planStepCheckRequested, this,
             [this](const QString& conversation, const QString& id, const QString& step, bool checked) {
@@ -245,6 +247,7 @@ void SessionController::render()
     files_.setWorkspace(fileGroup);
     page_->setFileScope(fileGroup.id, {fileGroup.rootPath, fileGroup.rootIdentity}, files_.available() && !stopping_);
     page_->setWorkspaces(groups, filter_.workspace.value_or(QString{}), !filter_.workspace);
+    page_->fileBrowser()->setSearchAvailable(fileSearch_.available() && !stopping_);
     page_->setSessions(sessions, selected_, selectedTitle_);
     page_->setModelSettings(settings_);
     page_->setHistoryRequired(!open_);
@@ -645,7 +648,7 @@ void SessionController::poll()
     if (agent_ && agentLifetime_.isCancellationRequested()) detachAgent();
     for (const auto& run : runs_.values())
         if (!run->settling && run->pending && run->pending->isReady()) finish(run);
-    if (stopping_ && !closingLane_ && runs_.isEmpty() && admitting_.isEmpty() && !files_.busy() && !summaries_.busy()) {
+    if (stopping_ && !closingLane_ && runs_.isEmpty() && admitting_.isEmpty() && !files_.busy() && !fileSearch_.busy() && !summaries_.busy()) {
         closingLane_ = true;
         model_->shutdown().thenOn(scheduler_, [this](const pr::Result<void>& modelResult) {
             if (!modelResult.hasValue()) { stopped_.reject(modelResult.error()); return; }
@@ -661,6 +664,7 @@ ports::Task SessionController::stop()
 {
     if (stopping_) return stopped_.task();
     stopping_ = true;
+    fileSearch_.detach();
     files_.detach();
     for (const auto& run : admitting_) run->stop.requestCancel();
     summaries_.closeDialog();

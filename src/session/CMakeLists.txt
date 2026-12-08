@@ -1,4 +1,4 @@
 add_library(loom_ai_session STATIC session_controller.cpp model_dispatch.cpp history_lane.cpp preset_connection.cpp
-    workspace_files_connection.cpp transcript.cpp summary_job.cpp summary_controller.cpp catalog_navigation.cpp)
+    workspace_files_connection.cpp workspace_search_connection.cpp transcript.cpp summary_job.cpp summary_controller.cpp catalog_navigation.cpp)
 target_include_directories(loom_ai_session PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 target_link_libraries(loom_ai_session PUBLIC loom_ai_model loom_ai_history loom_ai_ui LoomAi::Contracts PRIVATE PluginRuntime::Qt)

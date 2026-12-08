@@ -92,12 +92,13 @@ void WorkspaceFilesConnection::bind(Browser* panel)
                  if (panel && !token.isCancellationRequested()) panel->directoryResult(request, *out, error);
              });
     });
-    connect(panel, &Browser::previewRequested, this, [this](const QString& request, const QString& relative) {
+    connect(panel, &Browser::matchPreviewCancelled, this, [this] { previewStop_.requestCancel(); });
+    connect(panel, &Browser::previewRequested, this, [this](const QString& request, const QString& relative, const QByteArray& expected) {
         previewStop_.requestCancel();
         previewStop_ = pr::CancellationSource{};
         const auto token = previewStop_.token();
         auto out = std::make_shared<ports::WorkspaceText>();
-        call(token, [root = panel_->root(), relative, token, out](auto& port) { return port.readText(root, relative, {}, token, out); },
+        call(token, [root = panel_->root(), relative, expected, token, out](auto& port) { return port.readText(root, relative, expected, token, out); },
              [panel = panel_, token, request, out](QString error) {
                  if (panel && !token.isCancellationRequested()) panel->previewResult(request, *out, error);
              });

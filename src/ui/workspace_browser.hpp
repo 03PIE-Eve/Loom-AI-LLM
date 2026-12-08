@@ -1,4 +1,5 @@
 #pragma once
+#include "workspace_search_pane.hpp"
 #include <loom_ai/workspace_files.hpp>
 #include <QHash>
 #include <QWidget>
@@ -24,6 +25,8 @@ public:
     explicit WorkspaceBrowser(QWidget* parent);
     void setScope(const QString& workspace, const files::WorkspaceRoot& root, bool available);
     void showPanel();
+    WorkspaceSearchPane* searchPane() const { return search_; }
+    void setSearchAvailable(bool available);
     void directoryResult(const QString& request, const files::WorkspaceListing&, const QString& error);
     void previewResult(const QString& request, const files::WorkspaceText&, const QString& error);
     const QString& workspace() const { return workspace_; }
@@ -31,18 +34,29 @@ public:
 Q_SIGNALS:
     void rootRequested(const QString& path);
     void listRequested(const QString& request, const QString& directory);
-    void previewRequested(const QString& request, const QString& file);
+    void previewRequested(const QString& request, const QString& file, const QByteArray& expectedDigest);
+    void matchPreviewCancelled();
     void attachRequested(const WorkspaceFileDraft& choice);
     void panelClosed();
+protected:
+    void hideEvent(QHideEvent*) override;
+    void showEvent(QShowEvent*) override;
 private:
     void reset();
+    void clearPreview();
+    void openPreview(QString path, QByteArray digest = {}, qint64 line = 0, QString query = {});
+    void updateSearchAvailability();
     void populate(QTreeWidgetItem* item);
     QString workspace_, previewId_, previewPath_;
     files::WorkspaceRoot root_;
-    bool available_ = false;
+    bool available_ = false, searchAvailable_ = false;
+    QString matchQuery_;
+    QByteArray matchDigest_;
+    qint64 matchLine_ = 0;
     quint64 viewGeneration_ = 0;
     QByteArray digest_;
     QHash<QString, QTreeWidgetItem*> pending_;
+    WorkspaceSearchPane* search_ = nullptr;
     QTreeWidget* tree_;
     QLabel* location_;
     QLabel* status_;

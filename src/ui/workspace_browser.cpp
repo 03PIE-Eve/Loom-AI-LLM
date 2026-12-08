@@ -3,6 +3,9 @@
 #include <QFileDialog>
 #include <QHeaderView>
 #include <QLabel>
+#include <QHideEvent>
+#include <QShowEvent>
+#include <QTextCursor>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSplitter>
@@ -33,6 +36,8 @@ WorkspaceBrowser::WorkspaceBrowser(QWidget* parent) : QWidget(parent)
     location_->setTextFormat(Qt::PlainText);
     location_->setWordWrap(true);
     layout->addWidget(location_);
+    search_ = new WorkspaceSearchPane(this);
+    layout->addWidget(search_);
     auto* split = new QSplitter(Qt::Vertical, this);
     tree_ = new QTreeWidget(split);
     tree_->setObjectName("loomAiFileTree");
@@ -44,13 +49,28 @@ WorkspaceBrowser::WorkspaceBrowser(QWidget* parent) : QWidget(parent)
     preview_->setPlaceholderText(tr("选择文本文件预览"));
     layout->addWidget(split, 1);
     status_ = new QLabel(this);
+    status_->setObjectName("loomAiFileStatus");
     status_->setTextFormat(Qt::PlainText);
     status_->setWordWrap(true);
     layout->addWidget(status_);
     attach_ = new QPushButton(tr("加入本轮资料"), this);
     attach_->setObjectName("loomAiAttachWorkspaceFile");
     layout->addWidget(attach_);
-    connect(close, &QPushButton::clicked, this, [this] { hide(); reset(); emit panelClosed(); });
+    connect(close, &QPushButton::clicked, this, &QWidget::hide);
+    connect(this, &WorkspaceBrowser::rootRequested, search_, &WorkspaceSearchPane::reset);
+    connect(search_, &WorkspaceSearchPane::invalidated, this, [this] {
+        if (!matchDigest_.isEmpty()) {
+            clearPreview();
+            status_->clear();
+            emit matchPreviewCancelled();
+        }
+    });
+    connect(search_, &WorkspaceSearchPane::matchOpened, this, [this](const files::WorkspaceMatch& match, const QString& query) {
+        if (match.sha256.size() != 64 || match.line < 1 || match.relativeFile.isEmpty() || query.isEmpty()) {
+            clearPreview(); status_->setText(tr("匹配记录无效，请重新搜索")); return;
+        }
+        openPreview(match.relativeFile, match.sha256, match.line, query);
+    });
     connect(clear_, &QPushButton::clicked, this, [this] { emit rootRequested({}); });
     connect(choose_, &QPushButton::clicked, this, [this] {
         auto* chooser = new QFileDialog(this, tr("为当前工作区选择文件目录"), root_.path);
@@ -66,12 +86,11 @@ WorkspaceBrowser::WorkspaceBrowser(QWidget* parent) : QWidget(parent)
     });
     connect(tree_, &QTreeWidget::itemExpanded, this, &WorkspaceBrowser::populate);
     connect(tree_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem* item) {
-        digest_.clear(); preview_->clear(); attach_->setEnabled(false); previewId_.clear();
-        if (!item || item->data(0, Qt::UserRole + 1).toBool()) return;
-        previewPath_ = item->data(0, Qt::UserRole).toString();
-        previewId_ = requestId();
-        status_->setText(tr("正在读取…"));
-        emit previewRequested(previewId_, previewPath_);
+        clearPreview();
+        const auto path = item ? item->data(0, Qt::UserRole).toString() : QString{};
+        const bool directory = item && item->data(0, Qt::UserRole + 1).toBool();
+        search_->selectDirectory(directory ? path : path.left(qMax(0, path.lastIndexOf('/'))));
+        if (item && !directory) openPreview(path);
     });
     connect(attach_, &QPushButton::clicked, this, [this] {
         if (!digest_.isEmpty() && available_) emit attachRequested({workspace_, root_, previewPath_, digest_});
@@ -87,26 +106,71 @@ void WorkspaceBrowser::setScope(const QString& workspace, const files::Workspace
     root_ = root;
     available_ = available;
     if (workspace_.isEmpty()) hide();
+    updateSearchAvailability();
     reset();
+}
+
+void WorkspaceBrowser::setSearchAvailable(bool available)
+{
+    searchAvailable_ = available;
+    updateSearchAvailability();
+}
+
+void WorkspaceBrowser::updateSearchAvailability()
+{
+    search_->setEnabledForScope(searchAvailable_ && available_ && !workspace_.isEmpty() && !root_.identity.isEmpty());
+}
+
+void WorkspaceBrowser::clearPreview()
+{
+    previewId_.clear(); previewPath_.clear(); digest_.clear();
+    matchDigest_.clear(); matchLine_ = 0; matchQuery_.clear();
+    preview_->clear();
+    attach_->setEnabled(false);
+}
+
+void WorkspaceBrowser::openPreview(QString path, QByteArray digest, qint64 line, QString query)
+{
+    clearPreview();
+    previewPath_ = std::move(path);
+    matchDigest_ = std::move(digest);
+    matchLine_ = line;
+    matchQuery_ = std::move(query);
+    previewId_ = requestId();
+    status_->setText(tr("正在读取…"));
+    emit previewRequested(previewId_, previewPath_, matchDigest_);
 }
 
 void WorkspaceBrowser::showPanel()
 {
-    if (workspace_.isEmpty() || !isHidden()) return;
-    show();
+    if (!workspace_.isEmpty()) show();
+}
+
+void WorkspaceBrowser::showEvent(QShowEvent* event)
+{
+    QWidget::showEvent(event);
     reset();
+}
+
+void WorkspaceBrowser::hideEvent(QHideEvent* event)
+{
+    QWidget::hideEvent(event);
+    reset();
+    emit panelClosed();
 }
 
 void WorkspaceBrowser::reset()
 {
     ++viewGeneration_;
-    pending_.clear(); previewId_.clear(); previewPath_.clear(); digest_.clear();
-    tree_->clear(); preview_->clear(); attach_->setEnabled(false);
+    pending_.clear();
+    search_->reset();
+    clearPreview();
+    tree_->clear();
     choose_->setEnabled(available_ && !workspace_.isEmpty());
     clear_->setEnabled(!root_.identity.isEmpty());
     location_->setText(root_.path);
     status_->setText(available_ ? QString{} : tr("启用工作区文件插件后可浏览"));
-    if (isHidden() || !available_ || root_.identity.isEmpty()) return;
+    if (!isVisible() || !available_ || root_.identity.isEmpty()) return;
     auto* item = new QTreeWidgetItem(tree_, {tr("根目录")});
     item->setData(0, Qt::UserRole + 1, true);
     item->setChildIndicatorPolicy(QTreeWidgetItem::ShowIndicator);
@@ -145,11 +209,38 @@ void WorkspaceBrowser::directoryResult(const QString& request, const files::Work
 void WorkspaceBrowser::previewResult(const QString& request, const files::WorkspaceText& text, const QString& error)
 {
     if (request != previewId_ || request.isEmpty()) return;
-    if (!error.isEmpty()) { status_->setText(error); return; }
-    if (text.utf8.size() > 4*1024*1024 || QCryptographicHash::hash(text.utf8, QCryptographicHash::Sha256).toHex() != text.sha256) {
-        status_->setText(tr("无法核验文件内容")); return;
+    const bool match = !matchDigest_.isEmpty();
+    if (!error.isEmpty() || text.utf8.size() > 4 * 1024 * 1024 ||
+        (match && text.sha256 != matchDigest_) ||
+        QCryptographicHash::hash(text.utf8, QCryptographicHash::Sha256).toHex() != text.sha256) {
+        clearPreview();
+        const auto reason = error.isEmpty() ? tr("无法核验文件内容") : error;
+        status_->setText(match ? tr("文件或匹配已变更，请重新搜索") : reason);
+        return;
     }
-    preview_->setPlainText(QString::fromUtf8(text.utf8));
+    auto source = QString::fromUtf8(text.utf8);
+    source.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    preview_->setPlainText(source);
+    if (match) {
+        // The search provider counts LF-delimited source lines. Qt also displays a lone CR or U+2029
+        // as a paragraph break; use source offsets instead of QTextDocument's block numbers.
+        int begin = 0;
+        for (qint64 line = 1; line < matchLine_ && begin >= 0; ++line) {
+            const auto lf = source.indexOf('\n', begin);
+            begin = lf < 0 ? -1 : lf + 1;
+        }
+        const int next = begin < 0 ? -1 : source.indexOf('\n', begin);
+        const int end = next < 0 ? source.size() : next;
+        const int offset = begin < 0 ? -1 : QStringView(source).mid(begin, end - begin).indexOf(matchQuery_, 0, Qt::CaseInsensitive);
+        if (offset < 0) {
+            clearPreview(); status_->setText(tr("未能定位匹配行，请重新搜索")); return;
+        }
+        QTextCursor cursor(preview_->document());
+        cursor.setPosition(begin + offset);
+        cursor.setPosition(begin + offset + matchQuery_.size(), QTextCursor::KeepAnchor);
+        preview_->setTextCursor(cursor);
+        preview_->centerCursor();
+    }
     digest_ = text.sha256;
     attach_->setEnabled(true);
     status_->setText(tr("%1 · %2 字节").arg(previewPath_).arg(text.utf8.size()));

@@ -1,6 +1,7 @@
 #pragma once
 #include "history_lane.hpp"
 #include "workspace_files_connection.hpp"
+#include "workspace_search_connection.hpp"
 #include "catalog.hpp"
 #include "model_dispatch.hpp"
 #include "preset_connection.hpp"
@@ -21,6 +22,7 @@ public:
     void attachAgent(plugin_runtime::ServiceRef<ports::AgentPort> agent, plugin_runtime::CancellationToken token);
     void detachAgent();
     WorkspaceFilesConnection& files() { return files_; }
+    WorkspaceSearchConnection& fileSearch() { return fileSearch_; }
     std::shared_ptr<ModelDispatch> model() const { return model_; }
     std::shared_ptr<PresetConnection> presets() const { return presets_; }
     plugin_runtime::Task<void> stop();
@@ -79,6 +81,7 @@ private:
     QHash<QString, std::shared_ptr<Run>> admitting_;
     HistoryLane lane_;
     WorkspaceFilesConnection files_;
+    WorkspaceSearchConnection fileSearch_;
     SummaryController summaries_;
     std::shared_ptr<ModelDispatch> model_;
     std::shared_ptr<PresetConnection> presets_;
