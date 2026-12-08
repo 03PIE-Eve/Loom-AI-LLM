@@ -1,6 +1,7 @@
 #pragma once
 
 #include "history_excerpt.hpp"
+#include "workspace_browser.hpp"
 
 #include <QHash>
 #include <QPointer>
@@ -126,6 +127,9 @@ public:
     /** @brief Clear only the draft whose send was accepted, even if it created the first session. */
     void acceptSend(const QString& originSession, const QString& submissionId, const QString& admittedSession = {});
     void rejectSend(const QString& originSession, const QString& submissionId);
+    WorkspaceBrowser* fileBrowser() const { return fileBrowser_; }
+    void setFileScope(const QString& workspace, const files::WorkspaceRoot& root, bool available);
+    WorkspaceFileDraft submittedFile(const QString& originSession, const QString& submissionId) const;
     HistoryExcerpt submittedExcerpt(const QString& originSession, const QString& submissionId) const;
 
 Q_SIGNALS:
@@ -165,9 +169,10 @@ private:
         QString materialPath;
         HistoryExcerpt excerpt;
         QString excerptPreview;
+        WorkspaceFileDraft file;
         bool upload = false;
         quint64 revision = 0;
-        bool hasMaterial() const { return !materialPath.isEmpty() || !excerpt.runId.isEmpty(); }
+        bool hasMaterial() const { return !materialPath.isEmpty() || !excerpt.runId.isEmpty() || !file.digest.isEmpty(); }
     };
 
     void buildPage();
@@ -196,6 +201,8 @@ private:
     QLineEdit* sessionSearch_ = nullptr;
     QCheckBox* archivedSessions_ = nullptr;
     QComboBox* workspaceSelector_ = nullptr;
+    WorkspaceBrowser* fileBrowser_ = nullptr;
+    QPushButton* browseFiles_ = nullptr;
     QPushButton* workspaceActions_ = nullptr;
     QPushButton* historySearch_ = nullptr;
     QPointer<QDialog> historySearchDialog_;
@@ -234,7 +241,7 @@ private:
     QPushButton* stop_ = nullptr;
     QString activeId_;
     QHash<QString, ComposerDraft> drafts_;
-    struct Submitted { QString id; quint64 revision; bool keptMaterial; HistoryExcerpt excerpt; };
+    struct Submitted { QString id; quint64 revision; bool keptMaterial; HistoryExcerpt excerpt; WorkspaceFileDraft file; };
     QHash<QString, Submitted> submissions_;
     QVector<Message> messages_;
     QString transcriptSession_;

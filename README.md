@@ -16,3 +16,7 @@ cmake --build --preset msvc-release --target loom_ai_llm_package
 插件通过扩展管理器安装。实例配置可以指定绝对路径 `historyDir`，也可以在页签中选择本次使用的数据目录。真实模型使用本机 vLLM 的 OpenAI 兼容接口，默认地址为 `http://127.0.0.1:8000/v1/chat/completions`，默认模型为 `qwen35-4b`。服务启用认证时可按端点将密钥保存在 Windows 凭据管理器。离线重放模式用于可复现的回归测试。
 
 已启动本机 vLLM 后，可在配置阶段设置 `-DLOOM_AI_LIVE_VLLM_TESTS=ON`，并执行 `ctest --preset msvc-release -L live --output-on-failure`。测试在临时历史库中发送合成消息，验证连续两轮回答和取消。可通过 `LOOM_AI_VLLM_ENDPOINT`、`LOOM_AI_VLLM_MODEL` 指定其他本机部署。
+
+## 工作区文件
+
+安装独立的工作区文件插件后，在 AI 页左侧选择一个命名工作区，点击「浏览工作区文件」并选择目录。目录树按需展开，选择 UTF-8 文件可在右栏预览。要将该文件用于当前问题，请点「加入本轮资料」，再在输入框下确认本轮资料将发往的模型端点。发送时重新核对目录身份、文件摘要和会话归属，历史保存本轮受理的确切字节。清除关联可随时解除工作区与目录的绑定。

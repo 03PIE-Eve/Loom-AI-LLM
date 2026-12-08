@@ -1,5 +1,6 @@
 #pragma once
 #include "history_lane.hpp"
+#include "workspace_files_connection.hpp"
 #include "catalog.hpp"
 #include "model_dispatch.hpp"
 #include "preset_connection.hpp"
@@ -19,6 +20,7 @@ public:
     void bindTo(plugin_runtime::CancellationToken token);
     void attachAgent(plugin_runtime::ServiceRef<ports::AgentPort> agent, plugin_runtime::CancellationToken token);
     void detachAgent();
+    WorkspaceFilesConnection& files() { return files_; }
     std::shared_ptr<ModelDispatch> model() const { return model_; }
     std::shared_ptr<PresetConnection> presets() const { return presets_; }
     plugin_runtime::Task<void> stop();
@@ -42,6 +44,8 @@ private:
     void submit(const QString& text, const QString& path, bool upload, bool agentMode, const QString& submissionId,
                 const QString& presetId);
     void admit(std::shared_ptr<Run> run, const QString& path, bool upload, const QString& retryTask = {});
+    void commitAdmission(std::shared_ptr<Run> run, const QString& path, bool upload, const QString& retryTask);
+    void rejectAdmission(const QString& before, const QString& token, const QString& reason);
     void dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> history);
     void cancelSelected();
     void poll();
@@ -72,9 +76,9 @@ private:
     QVector<HistoryTurn> turns_;
     QVector<loom::ai::ui::Message> transcript_;
     QHash<QString, std::shared_ptr<Run>> runs_;
-    QSet<QString> admitting_;
-    QSet<QString> cancelledAdmissions_;
+    QHash<QString, std::shared_ptr<Run>> admitting_;
     HistoryLane lane_;
+    WorkspaceFilesConnection files_;
     SummaryController summaries_;
     std::shared_ptr<ModelDispatch> model_;
     std::shared_ptr<PresetConnection> presets_;

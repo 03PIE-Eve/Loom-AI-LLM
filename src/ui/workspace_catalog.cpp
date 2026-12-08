@@ -37,6 +37,11 @@ void WorkbenchView::buildWorkspaceSelector(QVBoxLayout& layout, QWidget* sidebar
         emit workspaceRequested(workspaceSelector_->itemData(index).toString(), index == 0);
     });
     connect(workspaceActions_, &QPushButton::clicked, this, &WorkbenchView::showWorkspaceActions);
+    browseFiles_ = new QPushButton(tr("浏览工作区文件"), sidebar);
+    browseFiles_->setObjectName("loomAiBrowseFiles");
+    browseFiles_->hide();
+    layout.addWidget(browseFiles_);
+    connect(browseFiles_, &QPushButton::clicked, this, [this] { fileBrowser_->showPanel(); });
     historySearch_ = new QPushButton(tr("搜索会话内容"), sidebar);
     historySearch_->setObjectName("loomAiHistorySearch");
     layout.addWidget(historySearch_);

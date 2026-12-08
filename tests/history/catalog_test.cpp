@@ -79,6 +79,43 @@ static void presets(const QString& dir)
     check(preferred().isEmpty() && store.turns(id).first().presetId == "standard", "Clearing preset destroyed history");
 }
 
+static void workspaceRootsUpgrade()
+{
+    QTemporaryDir dir;
+    check(dir.isValid(), "workspace root fixture");
+    QString group, chat;
+    {
+        HistoryStore current(dir.path());
+        group = current.createWorkspace("named group");
+        chat = current.createConversation("existing chat", group);
+    }
+    sqlite3* db = nullptr;
+    const auto file = dir.filePath("history.sqlite3").toUtf8();
+    check(sqlite3_open_v2(file.constData(), &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK, "v7 fixture open");
+    const int result = sqlite3_exec(db, "BEGIN; ALTER TABLE workspaces DROP COLUMN root_path;"
+        "ALTER TABLE workspaces DROP COLUMN root_identity; PRAGMA user_version=7; COMMIT;", nullptr, nullptr, nullptr);
+    sqlite3_close(db);
+    check(result == SQLITE_OK, "v7 fixture downgrade");
+    {
+        HistoryStore upgraded(dir.path());
+        const auto previous = upgraded.workspaces().front();
+        check(previous.id == group && previous.rootPath.isEmpty() && previous.rootIdentity.isEmpty() &&
+              upgraded.conversation(chat)->workspaceId == group, "migration assigned a directory to an existing workspace");
+        upgraded.changeWorkspaceRoot(previous, "C:/selected", "volume:file");
+        rejected([&] { upgraded.changeWorkspaceRoot(previous, {}, {}); });
+    }
+    HistoryStore reopened(dir.path());
+    const auto saved = reopened.workspaces().front();
+    check(saved.rootPath == "C:/selected" && saved.rootIdentity == "volume:file", "root not persisted");
+    rejected([&] { reopened.changeWorkspaceRoot(saved, "C:/another", {}); });
+    reopened.renameWorkspace(group, "renamed");
+    reopened.changeWorkspaceRoot(saved, "C:/new", "volume:other");
+    check(!reopened.workspaceRootMatches(group, saved.rootPath, saved.rootIdentity), "stale identity still matches");
+    reopened.changeWorkspaceRoot(reopened.workspaces().front(), {}, {});
+    check(reopened.workspaceRootMatches(group, {}, {}) && reopened.conversation(chat)->workspaceId == group,
+          "clearing the association removed conversation membership");
+}
+
 static void workspaces()
 {
     QTemporaryDir dir;
@@ -224,6 +261,7 @@ int main(int argc, char** argv)
         }
         presets(dir.path());
         workspaces();
+        workspaceRootsUpgrade();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

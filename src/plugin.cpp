@@ -54,6 +54,21 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     auto planChild = root.inject(planning);
     if (!planChild.hasValue()) return pr::Result<void>::failure(planChild.error());
 
+    pr::Runtime files([session](pr::Context context) {
+        auto route = context.consume<WorkspaceFilesPort>({workspaceFilesKey});
+        if (!route.hasValue()) return pr::failedTask(route.error());
+        auto effect = context.effect([session, ref = route.value()](pr::EffectSetupContext setup) {
+            session->files().attach(ref, setup.cancellation());
+            return status(setup.addCleanup([session] {
+                session->files().detach();
+                return pr::completedTask();
+            }));
+        }, "loom.ai.workspace-files.connection");
+        return effect.hasValue() ? effect.value().ready() : pr::failedTask(effect.error());
+    }, {pr::ServiceRequirement::of<WorkspaceFilesPort>({workspaceFilesKey})});
+    auto filesChild = root.inject(files);
+    if (!filesChild.hasValue()) return pr::Result<void>::failure(filesChild.error());
+
     pr::Runtime connection([session](pr::Context context) {
         auto route = context.consume<AgentPort>({agentKey});
         if (!route.hasValue()) return pr::failedTask(route.error());

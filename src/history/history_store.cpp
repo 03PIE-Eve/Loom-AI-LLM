@@ -293,7 +293,7 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
     if (version == 0 && application == 0 && scalar(db, "SELECT count(*) FROM sqlite_schema") == 0) {
         execute(db, Schema);
     } else {
-        require(version >= 1 && version <= 7 && application == 1280266061, "Unsupported history database");
+        require(version >= 1 && version <= 8 && application == 1280266061, "Unsupported history database");
     }
     if (version < 2) execute(db, CatalogMigration);
     if (version < 3) execute(db, UsageMigration);
@@ -301,6 +301,9 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
     if (version < 5) execute(db, PlanProgressMigration);
     if (version < 6) execute(db, SummaryMigration);
     if (version < 7) execute(db, WorkspacesMigration);
+    if (version < 8) execute(db, "ALTER TABLE workspaces ADD COLUMN root_path TEXT NOT NULL DEFAULT '';"
+                                 "ALTER TABLE workspaces ADD COLUMN root_identity TEXT NOT NULL DEFAULT '';"
+                                 "PRAGMA user_version=8;");
     execute(db, "INSERT INTO events(run,kind,text) SELECT id,'interrupted','' FROM runs"
                 " WHERE status IN ('running','cancelling');"
                 "UPDATE runs SET status='interrupted' WHERE status IN ('running','cancelling');");
@@ -323,10 +326,33 @@ QString HistoryStore::createWorkspace(const QString& name)
 
 QVector<HistoryWorkspace> HistoryStore::workspaces() const
 {
-    Statement query(database_->handle, "SELECT id,name FROM workspaces ORDER BY rowid");
+    Statement query(database_->handle, "SELECT id,name,root_path,root_identity FROM workspaces ORDER BY rowid");
     QVector<HistoryWorkspace> result;
-    while (query.next()) result.push_back({query.string(0), query.string(1)});
+    while (query.next()) result.push_back({query.string(0), query.string(1), query.string(2), query.string(3)});
     return result;
+}
+
+bool HistoryStore::workspaceRootMatches(const QString& id, const QString& path, const QString& identity) const
+{
+    Statement check(database_->handle, "SELECT 1 FROM workspaces WHERE id=? AND root_path=? AND root_identity=?");
+    check.bind(1, id);
+    check.bind(2, path);
+    check.bind(3, identity);
+    return check.next();
+}
+
+void HistoryStore::changeWorkspaceRoot(const HistoryWorkspace& expected, const QString& path, const QString& identity)
+{
+    require(path.isEmpty() == identity.isEmpty(), "Incomplete root identity");
+    auto* db = database_->handle;
+    Statement update(db, "UPDATE workspaces SET root_path=?,root_identity=? WHERE id=? AND root_path=? AND root_identity=?");
+    update.bind(1, path);
+    update.bind(2, identity);
+    update.bind(3, expected.id);
+    update.bind(4, expected.rootPath);
+    update.bind(5, expected.rootIdentity);
+    update.next();
+    require(sqlite3_changes(db) == 1, "Workspace or its selected root has changed");
 }
 
 void HistoryStore::renameWorkspace(const QString& id, const QString& name)

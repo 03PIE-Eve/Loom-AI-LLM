@@ -240,7 +240,19 @@ void WorkbenchView::buildPage()
     pane->addWidget(status_);
     buildApproval(*pane);
     buildComposer(*pane);
-    split->addWidget(main, 1);
+    split->addWidget(main, 2);
+    fileBrowser_ = new WorkspaceBrowser(this);
+    split->addWidget(fileBrowser_, 1);
+    connect(fileBrowser_, &WorkspaceBrowser::attachRequested, this, [this](const WorkspaceFileDraft& file) {
+        auto& draft = drafts_[activeId_];
+        draft.file = file;
+        draft.excerpt = {};
+        draft.excerptPreview.clear();
+        draft.materialPath.clear();
+        draft.upload = false;
+        ++draft.revision;
+        updateControls();
+    });
 
     connect(toggle, &QPushButton::toggled, sidebar, &QFrame::setVisible);
     connect(newSession_, &QPushButton::clicked, this, &WorkbenchView::newSessionRequested);
@@ -412,6 +424,7 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
     connect(removeMaterial_, &QPushButton::clicked, this, [this] {
         auto& draft = drafts_[activeId_];
         draft.materialPath.clear();
+        draft.file = {};
         draft.excerpt = {};
         draft.excerptPreview.clear();
         draft.upload = false;
@@ -619,11 +632,17 @@ void WorkbenchView::updateControls()
     const bool enhanced = agentAvailable_ && mode_->currentData().toBool();
     const bool onlyMessages = enhanced && preset_->count() && !preset_->currentData(Qt::UserRole + 2).toBool();
     const bool remoteUpload = attached && !onlyMessages && modelSettings_.provider == QStringLiteral("vllm");
-    const bool excerpt = !draft.excerpt.runId.isEmpty();
-    const auto name = excerpt ? tr("公开回答 %1 · “%2”").arg(draft.excerpt.runId.left(8), draft.excerptPreview)
-                              : QFileInfo(draft.materialPath).fileName();
+    QString name = QFileInfo(draft.materialPath).fileName();
+    QString tooltip = draft.materialPath;
+    if (!draft.excerpt.runId.isEmpty()) {
+        name = tr("公开回答 %1 · “%2”").arg(draft.excerpt.runId.left(8), draft.excerptPreview);
+        tooltip = draft.excerpt.materialName();
+    } else if (!draft.file.digest.isEmpty()) {
+        name = draft.file.relative;
+        tooltip = QDir(draft.file.root.path).filePath(draft.file.relative);
+    }
     material_->setText(onlyMessages && attached ? tr("%1 · 本轮只发送消息，资料留在草稿中").arg(name) : name);
-    material_->setToolTip(excerpt ? draft.excerpt.materialName() : draft.materialPath);
+    material_->setToolTip(tooltip);
     material_->setVisible(attached);
     removeMaterial_->setVisible(attached);
     {
@@ -661,6 +680,7 @@ void WorkbenchView::chooseMaterial()
     connect(chooser, &QFileDialog::fileSelected, this, [this, session](const QString& path) {
         auto& draft = drafts_[session];
         draft.materialPath = path;
+        draft.file = {};
         draft.excerpt = {};
         draft.excerptPreview.clear();
         draft.upload = false;
@@ -694,6 +714,7 @@ void WorkbenchView::chooseExcerpt(const Message& answer)
         if (!cursor.hasSelection()) return;
         auto& draft = drafts_[session];
         draft.materialPath.clear();
+        draft.file = {};
         draft.excerpt = {id, cursor.selectionStart(), cursor.selectionEnd() - cursor.selectionStart()};
         draft.excerptPreview = cursor.selectedText().left(80).simplified();
         draft.upload = false;
@@ -703,6 +724,18 @@ void WorkbenchView::chooseExcerpt(const Message& answer)
     });
     box->addWidget(actions);
     dialog->open();
+}
+
+void WorkbenchView::setFileScope(const QString& workspace, const files::WorkspaceRoot& root, bool available)
+{
+    browseFiles_->setVisible(!workspace.isEmpty() && (available || !root.identity.isEmpty()));
+    fileBrowser_->setScope(workspace, root, available);
+}
+
+WorkspaceFileDraft WorkbenchView::submittedFile(const QString& session, const QString& token) const
+{
+    const auto it = submissions_.constFind(session);
+    return it != submissions_.cend() && it->id == token ? it->file : WorkspaceFileDraft{};
 }
 
 HistoryExcerpt WorkbenchView::submittedExcerpt(const QString& originSession, const QString& submissionId) const
@@ -719,7 +752,7 @@ void WorkbenchView::submit()
     const bool enhanced = agentAvailable_ && mode_->currentData().toBool();
     const bool onlyMessages = enhanced && preset_->count() && !preset_->currentData(Qt::UserRole + 2).toBool();
     submissions_.insert(activeId_, {token, draft.revision, onlyMessages && draft.hasMaterial(),
-                                    onlyMessages ? HistoryExcerpt{} : draft.excerpt});
+                                    onlyMessages ? HistoryExcerpt{} : draft.excerpt, onlyMessages ? WorkspaceFileDraft{} : draft.file});
     const bool remoteUpload = !onlyMessages && modelSettings_.provider == QStringLiteral("vllm")
         && draft.hasMaterial() && draft.upload;
     emit sendRequested(draft.text.trimmed(), onlyMessages ? QString{} : draft.materialPath, remoteUpload, enhanced, token,

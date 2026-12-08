@@ -20,7 +20,7 @@ struct HistoryConversation {
 };
 
 struct HistoryWorkspace {
-    QString id, name;
+    QString id, name, rootPath, rootIdentity;
 };
 
 enum class HistorySearchKind { Prompt, Answer };
@@ -90,6 +90,8 @@ public:
 
     QString createWorkspace(const QString& name);
     QVector<HistoryWorkspace> workspaces() const;
+    bool workspaceRootMatches(const QString& workspaceId, const QString& path, const QString& identity) const;
+    void changeWorkspaceRoot(const HistoryWorkspace& expected, const QString& path, const QString& identity);
     void renameWorkspace(const QString& id, const QString& name);
     void removeWorkspace(const QString& id);
     void moveConversation(const QString& conversationId, const QString& workspaceId);

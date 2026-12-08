@@ -15,20 +15,25 @@ namespace loom_ai {
 namespace ui = loom::ai::ui;
 namespace pr = plugin_runtime;
 namespace {
+constexpr qint64 materialLimit = 4 * 1024 * 1024;
+HistoryMaterial snapshotBytes(const QString& name, QByteArray bytes, bool allowed, const QString& endpoint)
+{
+    if (bytes.size() > materialLimit) throw std::runtime_error("Cannot read this material (4 MiB limit).");
+    QTextCodec::ConverterState state;
+    const auto text = QTextCodec::codecForName("UTF-8")->toUnicode(bytes.constData(), bytes.size(), &state);
+    if (state.invalidChars || state.remainingChars || text.contains(QChar::Null))
+        throw std::runtime_error("Select a UTF-8 text or Markdown file.");
+    return {name, std::move(bytes), allowed, allowed ? endpoint : QString{}, {}, {}};
+}
+
 HistoryMaterial snapshot(const QString& path, bool allowed, const QString& endpoint)
 {
-    constexpr qint64 limit = 4 * 1024 * 1024;
     QFile file(path);
     if (!QFileInfo(file).isFile() || !file.open(QIODevice::ReadOnly))
         throw std::runtime_error("Cannot open the selected material.");
-    auto bytes = file.read(limit + 1);
-    if (file.error() != QFile::NoError || bytes.size() > limit)
-        throw std::runtime_error("Cannot read this material (4 MiB limit).");
-    QTextCodec::ConverterState state;
-    auto text = QTextCodec::codecForName("UTF-8")->toUnicode(bytes.constData(), bytes.size(), &state);
-    if (state.invalidChars || state.remainingChars || text.contains(QChar::Null))
-        throw std::runtime_error("Select a UTF-8 text or Markdown file.");
-    return {QFileInfo(file).fileName(), bytes, allowed, allowed ? endpoint : QString{}, {}, {}};
+    auto bytes = file.read(materialLimit + 1);
+    if (file.error() != QFile::NoError) throw std::runtime_error("Cannot read this material.");
+    return snapshotBytes(QFileInfo(file).fileName(), std::move(bytes), allowed, endpoint);
 }
 
 QString prefsFile(const QString& directory) { return QDir(directory).filePath("models.ini"); }
@@ -41,6 +46,9 @@ struct SessionController::Run {
     HistorySubmission input;
     Settings settings;
     QString presetId;
+    ui::WorkspaceFileDraft file;
+    QByteArray workspaceBytes;
+    CatalogFilter originFilter;
     ModelDispatch::WorkflowTask workflow;
     bool acceptsMaterials = true;
     QVector<ModelMessage> previous;
@@ -55,7 +63,14 @@ struct SessionController::Run {
 };
 
 SessionController::SessionController(QString directory, std::shared_ptr<ModelDispatch> model)
-    : summaries_(lane_, [this](const QString& id) { if (selected_ == id) { historyReady_ = false; render(); } },
+    : files_([this] { render(); }, [this](HistoryWorkspace expected, ports::WorkspaceRoot root) {
+          if (stopping_ || !open_) return;
+          lane_.post([this, expected, root](HistoryLane::Storage& db) {
+              db->changeWorkspaceRoot(expected, root.path, root.identity);
+              return [this] { load(selected_); };
+          }, [this](const QString& reason) { showError(reason); load(selected_); });
+      }, [this](QString error) { showError(error); }),
+      summaries_(lane_, [this](const QString& id) { if (selected_ == id) { historyReady_ = false; render(); } },
                  [this](const QString& id) { if (selected_ == id) load(id); },
                  [this](const QString& reason) { showError(reason); }),
       model_(model ? std::move(model) : std::make_shared<ModelDispatch>()),
@@ -85,6 +100,7 @@ std::unique_ptr<QWidget> SessionController::createPage()
         if (!dir.isEmpty()) openDirectory(dir);
     });
     bindCatalog(page_);
+    files_.bind(page_->fileBrowser());
     connect(page_, &View::retryRequested, this, &SessionController::retry);
     connect(page_, &View::planStepCheckRequested, this,
             [this](const QString& conversation, const QString& id, const QString& step, bool checked) {
@@ -220,7 +236,13 @@ void SessionController::render()
     QVector<ui::SessionSummary> sessions;
     for (const auto& item : conversations_) sessions.append({item.id, item.title, runs_.contains(item.id), item.pinned, item.archived, item.workspaceId});
     QVector<ui::WorkspaceSummary> groups;
-    for (const auto& group : workspaces_) groups.append({group.id, group.name});
+    HistoryWorkspace fileGroup;
+    for (const auto& group : workspaces_) {
+        groups.append({group.id, group.name});
+        if (filter_.workspace && group.id == *filter_.workspace) fileGroup = group;
+    }
+    files_.setWorkspace(fileGroup);
+    page_->setFileScope(fileGroup.id, {fileGroup.rootPath, fileGroup.rootIdentity}, files_.available() && !stopping_);
     page_->setWorkspaces(groups, filter_.workspace.value_or(QString{}), !filter_.workspace);
     page_->setSessions(sessions, selected_, selectedTitle_);
     page_->setModelSettings(settings_);
@@ -264,8 +286,10 @@ void SessionController::submit(const QString& text, const QString& path, bool up
     }
     const auto excerpt = page_ ? page_->submittedExcerpt(before, submissionId) : ui::HistoryExcerpt{};
     const bool withExcerpt = !excerpt.runId.isEmpty();
-    const bool withMaterial = withExcerpt || !path.isEmpty();
-    if (withExcerpt && !path.isEmpty()) return reject(tr("每次可选择一个文件或一段历史回答"));
+    const auto file = page_ ? page_->submittedFile(before, submissionId) : ui::WorkspaceFileDraft{};
+    const bool withFile = !file.digest.isEmpty();
+    const bool withMaterial = withExcerpt || withFile || !path.isEmpty();
+    if ((withExcerpt && withFile) || (!path.isEmpty() && (withExcerpt || withFile))) return reject(tr("每次可选择一个文件或一段历史回答"));
     const bool acceptsMaterials = !agentMode || presets_->acceptsMaterials(presetId);
     if (!acceptsMaterials && withMaterial) return reject(tr("此预设只接收文字，所选资料仍留在草稿中"));
     if (usesEndpoint(settings_) && withMaterial && !upload) return reject(tr("请确认本轮材料的发送范围"));
@@ -273,6 +297,7 @@ void SessionController::submit(const QString& text, const QString& path, bool up
     run->input = {before, submissionId, text, settings_.provider, settings_.model,
         usesEndpoint(settings_) ? settings_.endpoint : QStringLiteral("local:replay"), {}, agentMode ? "agent" : "direct"};
     if (before.isEmpty()) run->input.workspaceId = filter_.workspace.value_or(QString{});
+    run->file = file;
     run->settings = settings_;
     run->acceptsMaterials = acceptsMaterials;
     run->presetId = agentMode ? presetId : QString{};
@@ -348,10 +373,32 @@ void SessionController::admit(std::shared_ptr<Run> run, const QString& path, boo
 {
     const QString before = run->input.conversationId;
     summaries_.closeDialog();
-    admitting_.insert(before);
+    admitting_.insert(before, run);
     lastError_.clear();
     render();
-    lane_.post([this, run, before, path, upload, retryTask, scope = filter_.workspace, archived = filter_.archived](HistoryLane::Storage& db) {
+    run->originFilter = filter_;
+    if (run->file.digest.isEmpty()) return commitAdmission(run, path, upload, retryTask);
+    files_.snapshot(run->file, run->stop, [this, run, before, upload](QString error, ports::WorkspaceText text) {
+        if (stopping_ || run->stop.token().isCancellationRequested()) error = tr("本轮发送已取消");
+        if (!error.isEmpty()) return rejectAdmission(before, run->input.requestKey, error);
+        run->workspaceBytes = std::move(text.utf8);
+        commitAdmission(run, {}, upload, {});
+    });
+}
+
+void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString& path, bool upload, const QString& retryTask)
+{
+    const auto before = run->input.conversationId;
+    lane_.post([this, run, before, path, upload, retryTask, scope = run->originFilter.workspace, archived = run->originFilter.archived](HistoryLane::Storage& db) {
+        if (!run->file.digest.isEmpty()) {
+            const auto& file = run->file;
+            const auto conversation = before.isEmpty() ? std::optional<HistoryConversation>{} : db->conversation(before);
+            const auto workspace = conversation ? conversation->workspaceId : run->input.workspaceId;
+            if (workspace != file.workspace || !db->workspaceRootMatches(file.workspace, file.root.path, file.root.identity))
+                throw std::runtime_error("Workspace or selected directory has changed. Select the file again.");
+            run->input.materials.append(snapshotBytes(file.relative, std::move(run->workspaceBytes),
+                                                     !usesEndpoint(run->settings) || upload, run->input.endpoint));
+        }
         if (!path.isEmpty()) run->input.materials.append(snapshot(path, !usesEndpoint(run->settings) || upload, run->input.endpoint));
         run->admission = retryTask.isEmpty() ? db->submit(run->input) : db->retry(retryTask, run->input.requestKey);
         auto history = db->turns(run->admission.conversationId);
@@ -372,7 +419,7 @@ void SessionController::admit(std::shared_ptr<Run> run, const QString& path, boo
         return [this, run, before, history, scope, archived] {
             const bool follow = selected_ == before && filter_.workspace == scope && filter_.archived == archived;
             admitting_.remove(before);
-            if (stopping_ || cancelledAdmissions_.remove(before)) run->stop.requestCancel();
+            if (stopping_) run->stop.requestCancel();
             if (page_) page_->acceptSend(before, run->input.requestKey, run->admission.conversationId);
             if (follow && before.isEmpty() && archived) {
                 filter_.archived = false;
@@ -388,10 +435,16 @@ void SessionController::admit(std::shared_ptr<Run> run, const QString& path, boo
             dispatch(run, history);
         };
     }, [this, before, token = run->input.requestKey](const QString& error) {
-        admitting_.remove(before); cancelledAdmissions_.remove(before);
-        if (page_) page_->rejectSend(before, token);
-        showError(error); render();
+        rejectAdmission(before, token, error);
     });
+}
+
+void SessionController::rejectAdmission(const QString& before, const QString& token, const QString& error)
+{
+    admitting_.remove(before);
+    if (page_) page_->rejectSend(before, token);
+    showError(error);
+    render();
 }
 
 void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> history)
@@ -514,7 +567,7 @@ void SessionController::decide(const QString& action, bool allow)
 
 void SessionController::cancelSelected()
 {
-    if (admitting_.contains(selected_)) cancelledAdmissions_.insert(selected_);
+    if (const auto pending = admitting_.value(selected_)) pending->stop.requestCancel();
     auto run = runs_.value(selected_);
     if (!run || run->settling) return;
     run->stop.requestCancel();
@@ -571,7 +624,7 @@ void SessionController::poll()
     if (agent_ && agentLifetime_.isCancellationRequested()) detachAgent();
     for (const auto& run : runs_.values())
         if (!run->settling && run->pending && run->pending->isReady()) finish(run);
-    if (stopping_ && !closingLane_ && runs_.isEmpty() && admitting_.isEmpty() && !summaries_.busy()) {
+    if (stopping_ && !closingLane_ && runs_.isEmpty() && admitting_.isEmpty() && !files_.busy() && !summaries_.busy()) {
         closingLane_ = true;
         model_->shutdown().thenOn(scheduler_, [this](const pr::Result<void>& modelResult) {
             if (!modelResult.hasValue()) { stopped_.reject(modelResult.error()); return; }
@@ -585,7 +638,10 @@ void SessionController::poll()
 
 ports::Task SessionController::stop()
 {
+    if (stopping_) return stopped_.task();
     stopping_ = true;
+    files_.detach();
+    for (const auto& run : admitting_) run->stop.requestCancel();
     summaries_.closeDialog();
     for (const auto& run : runs_) run->stop.requestCancel();
     timer_.start();
