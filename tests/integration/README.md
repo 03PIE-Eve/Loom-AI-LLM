@@ -36,6 +36,12 @@ ctest --preset msvc-release --no-tests=error
 
 测试在同一个会话先提交带合成附件的普通问答，再保留另一份附件草稿并选择「委派文字审阅」。回环端点逐字段核对一条审阅请求，实际转发给 WSL vLLM 的两条消息是固定审阅说明和本轮用户文字。用例核对父 Run 下唯一的子任务开始与完成事件，停用 Agent、Harness 并启动新进程，再从 LLM 界面打开 Markdown 报告，比对完整报告正文。截图保存在 `artifacts/delegated-review.png` 和 `artifacts/delegated-review-reopened.png`。
 
+## Wuwe 技能安装验证
+
+使用支持 Skills 的 LLM、Agent 及现有 Harness、Materials 成品，将 `-DLOOM_AI_TEST_SKILLS=ON -DLOOM_AI_TEST_LIVE_VLLM=ON` 添加到 CMake 配置。运行 `ctest --preset msvc-release -R installed_skills --no-tests=error`。这个选项默认关闭，既有安装用例仍可用相同参数复测。
+
+测试在临时目录写入原生 Wuwe 清单和一份仅含文字的 `SKILL.md`，清单记录文件字节数和 SHA-256，再将目录作为已安装 Agent 实例的 `skillsDir`。在有历史附件的同一会话，经编辑器 `/` 菜单选择外部技能，经预设选择器调用内置「结构化摘要」。回环代理核对两次技能提交的角色、指令摘要及本轮输入，将通过检查的请求转发至本机 WSL vLLM。冷启动复查已选技能和公开激活记录，再移除目录配置，检查外部命令消失、内置技能可用，以及退出技能后的普通问答。菜单与最终摘要的截图分别在 `artifacts/skills-command.png` 和 `artifacts/skills-summary-report.png`。
+
 ## 正式启动入口验收
 
 在 Loom 平台源码目录中，用独立发行身份构建主入口。发行身份决定应用数据目录。测试使用新的 `dataDirectory`，避免启动时复用已有扩展目录与偏好。

@@ -1,4 +1,5 @@
-#include "installed_host.hpp"
+#include "installed_chat.hpp"
+#include "installed_skills.hpp"
 #include "installed_files.hpp"
 
 #include <loom_ai/ports.hpp>
@@ -50,50 +51,9 @@ struct Inputs {
     QString runtime, llmPackage, agentPackage, harnessPackage, materialPackage, evidence;
 };
 
-template<class T>
-T* control(const InstalledHost& host, const char* name)
-{
-    auto* page = host.chat();
-    verify(page != nullptr, "expected installed conversation UI to remain open");
-    auto* widget = page->findChild<T*>(QString::fromLatin1(name));
-    verify(widget != nullptr, name);
-    return widget;
-}
-
 bool modeAvailable(const InstalledHost& host)
 {
     return control<QComboBox>(host, "loomAiMode")->isEnabled();
-}
-
-int answersWith(const InstalledHost& host, const QString& text, Qt::CaseSensitivity match = Qt::CaseSensitive)
-{
-    if (!host.chat()) return 0;
-    int count = 0;
-    for (const auto* browser : host.chat()->findChildren<QTextBrowser*>()) {
-        if (browser->toPlainText().contains(text, match)) ++count;
-    }
-    return count;
-}
-
-void submit(InstalledHost& host, const QString& text, bool enhanced = false)
-{
-    auto* mode = control<QComboBox>(host, "loomAiMode");
-    verify(!enhanced || mode->isEnabled(), "Agent requested without a ready service");
-    mode->setCurrentIndex(enhanced ? 1 : 0);
-    control<QPlainTextEdit>(host, "loomAiPrompt")->setPlainText(text);
-    auto* send = control<QPushButton>(host, "loomAiSend");
-    verify(send->isEnabled(), "submit should be available for the selected input");
-    send->click();
-}
-
-void chooseMaterial(InstalledHost& host, const QString& path)
-{
-    control<QPushButton>(host, "loomAiAddMaterial")->click();
-    auto* picker = host.chat()->findChild<QFileDialog*>();
-    verify(picker != nullptr, "material selection should open the owned file dialog");
-    verify(QMetaObject::invokeMethod(picker, "fileSelected", Qt::DirectConnection, Q_ARG(QString, path)),
-        "test could not select its controlled material file");
-    picker->reject();
 }
 
 void expectPendingApproval(InstalledHost& host, int timeoutMs = 10000)
@@ -459,11 +419,7 @@ void exerciseDelegatedReview(const Inputs& input, const QString& root, bool reop
            toolEvents(host, QStringLiteral("资料读取申请")) == 0 &&
            toolEvents(host, QStringLiteral("资料读取完成")) == 0, "wrong delegated event or tool count");
     if (reopen) waitForDirectOnly(host);
-    QPushButton* preview = nullptr;
-    for (auto* answer : host.chat()->findChildren<QTextBrowser*>()) {
-        if (answer->toPlainText().contains("blue", Qt::CaseInsensitive))
-            preview = answer->parentWidget()->findChild<QPushButton*>("loomAiReport");
-    }
+    auto* preview = reportForAnswer(host, "blue");
     verify(preview, "delegated answer has no report action");
     control<QScrollArea>(host, "loomAiTranscriptScroll")->ensureWidgetVisible(preview, 0, 10);
     host.capture(QDir(input.evidence).absoluteFilePath(reopen ? "delegated-review-reopened.png" : "delegated-review.png"));
@@ -816,7 +772,7 @@ int main(int argc, char** argv)
         if (arguments.size() <= 7) {
             const auto live = arguments.size() == 7 ? arguments.takeLast() : QString{};
             const QStringList workflowPhases{"live-workflow","workflow-deny","workflow-crash","workflow-unknown","workflow-retry"};
-            verify(live.isEmpty() || workflowPhases.contains(live) || live == "upgrade" || live == "live-files" || live == "live-delegation" ||
+            verify(live.isEmpty() || workflowPhases.contains(live) || live == "upgrade" || live == "live-files" || live == "live-delegation" || live == "live-skills" ||
                 live == QStringLiteral("live") || live == QStringLiteral("live-tool")
                 || live == QStringLiteral("live-plan") || live == QStringLiteral("live-summary") || live == QStringLiteral("live-catalog"),
                 "unknown optional integration mode");
@@ -828,11 +784,11 @@ int main(int argc, char** argv)
                 "cannot allocate isolated workspaces");
             stageRuntime(input.runtime, runtimeCopy.path());
             arguments[0] = runtimeCopy.path();
-            if (live == "live-delegation") {
-                const auto shared = qEnvironmentVariable("LOOM_AI_DELEGATION_TRIAL");
-                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated delegation trial");
+            if (live == "live-delegation" || live == "live-skills") {
+                const auto shared = qEnvironmentVariable(live == "live-skills" ? "LOOM_AI_SKILL_TRIAL" : "LOOM_AI_DELEGATION_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated model trial");
                 child(arguments, live, shared);
-                child(arguments, "reopen-delegation", shared);
+                child(arguments, live == "live-skills" ? "reopen-skills" : "reopen-delegation", shared);
                 return 0;
             }
             if (live == "upgrade") {
@@ -890,6 +846,21 @@ int main(int argc, char** argv)
         else if (phase == QStringLiteral("reopen-catalog")) exerciseLiveCatalog(input, root, true);
         else if (phase == "live-delegation" || phase == "reopen-delegation")
             exerciseDelegatedReview(input, root, phase == "reopen-delegation");
+        else if (phase == "live-skills" || phase == "reopen-skills") {
+            const QDir trial(root);
+            InstalledHost host(input.runtime, trial.filePath("workspace"));
+            if (phase == "live-skills") {
+                install(host, input.llmPackage, llm);
+                install(host, input.materialPackage, materials);
+                install(host, input.harnessPackage, harness);
+                install(host, input.agentPackage, agent);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+                host.configureEntry("loom.ai.agent", {{"skillsDir", trial.filePath("skills")}});
+            }
+            host.showChat();
+            exerciseInstalledSkills(host, root, input.evidence, phase == "reopen-skills");
+            host.close();
+        }
         else if (phase == "live-files" || phase == "reopen-files") {
             const QDir trial(root);
             InstalledHost host(input.runtime, trial.absoluteFilePath("workspace"));
