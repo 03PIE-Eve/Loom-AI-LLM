@@ -52,6 +52,10 @@ ctest --preset msvc-release --no-tests=error
 
 配置 `-DLOOM_AI_TEST_CALENDAR=ON` 和 `-DLOOM_AI_TEST_PRIOR_HARNESS=<Harness 0.3.0 包>` 后，可用 `ctest --preset msvc-release -R installed_calendar --no-tests=error` 单独验收日历。用例先在安装旧 Harness 的工作区检查固定间隔编辑器，审核安装新 Harness，再通过同一会话创建每日、每周和五字段 Cron 规则。测试进程根据当前 UTC 时间推算下一次整分，在非本机 IANA 时区校对实际列表的当地日期、时间与规则。工作台退出后自然经过 Cron 时刻，再次启动时核对收件箱、桌面通知与下次执行时间，随后取消日程并冷启动复查。测试使用独立历史目录和调度目录，整个流程的模型调用数须为零。之前的安装验收可保留原包并关闭此选项。
 
+## 回合文件变更审阅
+
+在本机 vLLM 安装验收配置上开启 `-DLOOM_AI_TEST_WORKSPACE_REVIEW=ON`，将 `LOOM_AI_TEST_FILES` 指向提供差异审阅的新 Files 包，将 `LOOM_AI_TEST_REVIEW_PRIOR_FILES` 指向仅提供浏览和搜索的 0.2.0 包。运行 `ctest --preset msvc-release -R installed_workspace_review --no-tests=error`。探针先在旧版本关联目录，再原地升级。用户勾选本轮审阅后，本机测试代理收到首条问答才在该目录增、改、删合成文件，核对请求后转发给 WSL 模型。工作台完成回答时，测试逐项检查相对路径、增删行数和只读差异，随后在同一会话发送普通追问。重启后再次打开清单，核对正文释放提示，并从 SQLite 检查入库的回合元数据及问答。上一个版本的测试保留原有开关和包输入。
+
 ## 正式启动入口验收
 
 在 Loom 平台源码目录中，用独立发行身份构建主入口。发行身份决定应用数据目录。测试使用新的 `dataDirectory`，避免启动时复用已有扩展目录与偏好。

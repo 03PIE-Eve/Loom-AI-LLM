@@ -51,15 +51,6 @@ void createWorkspace(InstalledHost& host, const QString& name)
           "new Files workspace was not selected");
 }
 
-void selectWorkspace(InstalledHost& host, const QString& name)
-{
-    auto* combo = widget<QComboBox>(host,"loomAiWorkspace");
-    const auto index = combo->findText(name);
-    verify(index >= 0, "workspace was not persisted");
-    combo->setCurrentIndex(index);
-    QMetaObject::invokeMethod(combo,"activated",Q_ARG(int,index));
-}
-
 void openPanel(InstalledHost& host)
 {
     auto* browse = widget<QPushButton>(host,"loomAiBrowseFiles");
@@ -105,6 +96,15 @@ void send(InstalledHost& host, const QString& question, const QString& expected)
 }
 }
 
+void selectInstalledWorkspace(InstalledHost& host, const QString& name)
+{
+    auto* combo = widget<QComboBox>(host,"loomAiWorkspace");
+    const auto index = combo->findText(name);
+    verify(index >= 0, "workspace was not persisted");
+    combo->setCurrentIndex(index);
+    QMetaObject::invokeMethod(combo,"activated",Q_ARG(int,index));
+}
+
 void exerciseInstalledFiles(InstalledHost& host, const QString& filesPackage, const QString& trial,
                             const QString& evidence, bool reopen)
 {
@@ -139,19 +139,19 @@ void exerciseInstalledFiles(InstalledHost& host, const QString& filesPackage, co
         send(host, QStringLiteral("Reply with only the numeric verification code from the selected document."), code);
         return;
     }
-    selectWorkspace(host,selectedWorkspace);
+    selectInstalledWorkspace(host,selectedWorkspace);
     openPanel(host);
     preview(host,selected,code);
     verify(entry(host,"foreign.md") == nullptr, "cold Files root crossed workspace boundary");
     host.capture(QDir(evidence).absoluteFilePath("files-reopened.png"));
-    selectWorkspace(host,otherWorkspace);
+    selectInstalledWorkspace(host,otherWorkspace);
     openPanel(host);
     preview(host,"foreign.md","LOOM_OTHER_ROOT_PRIVATE");
     verify(!entry(host,selected), "other workspace gained a listing from previous root");
     verify(QDir().rename(first, root.absoluteFilePath("previous-birch")) && root.mkpath("birch"),
            "cannot prepare same-path replacement directory");
     writeText(QDir(first).absoluteFilePath("replacement.md"), "LOOM_REPLACED_ROOT_PRIVATE\n");
-    selectWorkspace(host,selectedWorkspace);
+    selectInstalledWorkspace(host,selectedWorkspace);
     openPanel(host);
     until([&] {
         const auto status = host.chat()->findChildren<QLabel*>();
@@ -164,6 +164,24 @@ void exerciseInstalledFiles(InstalledHost& host, const QString& filesPackage, co
     widget<QPushButton>(host,"loomAiClearWorkspaceRoot")->click();
     until([&] { return !widget<QPushButton>(host,"loomAiClearWorkspaceRoot")->isEnabled(); },
           "clearing file association did not settle");
+}
+
+void stageInstalledReviewUpgrade(InstalledHost& host, const QString& oldFiles, const QString& files,
+                                const QString& directory, const QString& workspace, const QString& evidence)
+{
+    const auto module = QStringLiteral("org.loom.ai.tool.files");
+    createWorkspace(host, workspace);
+    auto* review = widget<QCheckBox>(host, "loomAiReviewThisTurn");
+    verify(!review->isVisible(), "standalone LLM advertised file review");
+    const auto oldHash = host.install(oldFiles, module);
+    openPanel(host);
+    chooseRoot(host, directory);
+    until([&] { return entry(host, "notes") && widget<QLineEdit>(host, "loomAiFileSearchQuery")->isVisible(); },
+          "older Files package did not provide browsing and search");
+    verify(!review->isVisible(), "older Files package advertised file review after choosing a directory");
+    host.capture(QDir(evidence).filePath("review-legacy-files.png"));
+    const auto hash = host.install(files, module);
+    verify(hash != oldHash && host.installed(module).pending, "upgrading Files did not stage a new module");
 }
 
 void exerciseInstalledFileSearch(InstalledHost& host, const QString& currentFiles, const QString& earlierFiles,
@@ -187,7 +205,7 @@ void exerciseInstalledFileSearch(InstalledHost& host, const QString& currentFile
         return;
     }
     verify(!host.installed(module).pending, "restart did not load the upgraded Files package");
-    selectWorkspace(host, name);
+    selectInstalledWorkspace(host, name);
     openPanel(host);
     auto* query = widget<QLineEdit>(host, "loomAiFileSearchQuery");
     until([&] { return query->isVisible() && entry(host, "north"); }, "Files upgrade lost its root or search service");
