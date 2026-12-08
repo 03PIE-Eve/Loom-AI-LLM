@@ -1,0 +1,168 @@
+#include "catalog.hpp"
+#include <QCoreApplication>
+#include <QDir>
+#include <QTemporaryDir>
+#include <sqlite3.h>
+#include <cstdio>
+#include <stdexcept>
+
+using namespace loom_ai;
+
+static void check(bool ok, const char* why) { if (!ok) throw std::runtime_error(why); }
+template<class F> void rejected(F&& apply)
+{
+    try { apply(); }
+    catch (const std::runtime_error&) { return; }
+    throw std::runtime_error("Expected operation to be rejected");
+}
+
+static HistorySubmission input(const QString& id, const QString& key)
+{
+    HistorySubmission question{id, key, "read this", "deepseek", "fixed", "https://example.invalid/chat"};
+    question.materials = {{"sample.md", "accepted material", true, question.endpoint}};
+    return question;
+}
+
+static void restoreV1Layout(const QString& dir)
+{
+    sqlite3* db = nullptr;
+    const auto path = QDir(dir).filePath("history.sqlite3").toUtf8();
+    check(sqlite3_open_v2(path.constData(), &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK, "Fixture database not found");
+    // v1 had exactly the same history tables. Remove every v2 catalog change
+    // to exercise the production upgrade against committed conversations.
+    const int result = sqlite3_exec(db, R"sql(BEGIN;
+        ALTER TABLE tasks DROP COLUMN preset;
+        ALTER TABLE conversations DROP COLUMN preferred_preset;
+        DROP TABLE run_usage;
+        DROP INDEX conversation_visibility;
+        ALTER TABLE conversations DROP COLUMN source_run;
+        ALTER TABLE conversations DROP COLUMN archived;
+        ALTER TABLE conversations DROP COLUMN pinned;
+        PRAGMA user_version=1; COMMIT;)sql", nullptr, nullptr, nullptr);
+    sqlite3_close(db);
+    check(result == SQLITE_OK, "Could not construct v1 fixture");
+}
+
+static void presets(const QString& dir)
+{
+    HistoryStore store(dir);
+    auto enhanced = input({}, "new-with-preset");
+    enhanced.mode = "agent";
+    enhanced.presetId = "standard";
+    const auto first = store.submit(enhanced);
+    const auto id = first.conversationId;
+    const auto preferred = [&] {
+        for (const auto& row : store.conversations()) if (row.id == id) return row.preferredPreset;
+        throw std::runtime_error("Missing preset test conversation");
+    };
+    check(preferred() == "standard", "New conversation did not adopt accepted preset");
+    auto changed = enhanced;
+    changed.presetId = "minimal";
+    rejected([&] { store.submit(changed); });
+    check(store.finish(first.runId, first.attemptId, HistoryOutcome::Completed, "done"), "Preset run failed");
+    store.setPreferredPreset(id, "minimal");
+    auto direct = store.submit(input(id, "direct"));
+    check(store.finish(direct.runId, direct.attemptId, HistoryOutcome::Completed, "direct reply"), "Direct run failed");
+    auto retried = store.retry(first.taskId, "retry-with-original-preset");
+    const auto turns = store.turns(id);
+    check(turns.size() == 3 && turns[0].presetId == "standard" && turns[1].presetId.isEmpty() &&
+          turns[2].presetId == "standard" && preferred() == "minimal", "Preference changed historical Run routing");
+    check(store.finish(retried.runId, retried.attemptId, HistoryOutcome::Completed, "retried"), "Retried preset failed");
+    const auto branch = store.branchFrom(first.runId, "preset fork");
+    check(store.turns(branch).front().presetId == "standard" &&
+          store.searchConversations("preset fork").front().preferredPreset == "standard", "Branch lost actual preset");
+    check(store.submit(enhanced).replayed && preferred() == "minimal", "Redelivery reset an edited preference");
+    store.setPreferredPreset(id, {});
+    check(preferred().isEmpty() && store.turns(id).first().presetId == "standard", "Clearing preset destroyed history");
+}
+
+int main(int argc, char** argv)
+{
+    QCoreApplication app(argc, argv);
+    try {
+        QTemporaryDir dir;
+        check(dir.isValid(), "Could not create test directory");
+        QString original, failedRun, completedRun, sourceMaterial, originalTask, laterRun, branch;
+        {
+            HistoryStore store(dir.path());
+            original = store.createConversation("Existing v1");
+            const auto failure = store.submit(input(original, "first"));
+            failedRun = failure.runId;
+            originalTask = failure.taskId;
+            check(store.finish(failure.runId, failure.attemptId, HistoryOutcome::Failed, "offline"), "Expected failed turn");
+            const auto retry = store.retry(failure.taskId, "retry");
+            sourceMaterial = store.turns(original).front().materials.front().materialId;
+            completedRun = retry.runId;
+            check(store.finish(retry.runId, retry.attemptId, HistoryOutcome::Completed, "answer", {sourceMaterial}),
+                  "Expected completed turn");
+        }
+        restoreV1Layout(dir.path());
+        {
+            HistoryStore store(dir.path());
+            const auto initial = applyCatalog(store, {});
+            check(initial.conversations.size() == 1 && initial.conversations.front().id == original
+                  && !initial.conversations.front().pinned && !initial.conversations.front().archived,
+                  "Migration lost existing conversation");
+            check(store.turns(original).size() == 2, "Migration lost old turns");
+            applyCatalog(store, {}, {CatalogAction::Rename, original, QStringLiteral("  资料·Alpha%_  ")});
+            store.createConversation("another");
+            check(applyCatalog(store, {QStringLiteral("ALPHA%_")}).conversations.size() == 1, "Literal title search failed");
+            check(applyCatalog(store, {QStringLiteral("资料")}).conversations.front().id == original, "Unicode title search failed");
+            check(applyCatalog(store, {}, {CatalogAction::Pin, original, {}, true}).conversations.front().id == original,
+                  "Pinned conversation did not sort first");
+            auto later = store.submit(input(original, "later"));
+            laterRun = later.runId;
+            rejected([&] { store.setArchived(original, true); });
+            rejected([&] { store.branchFrom(later.runId); });
+            rejected([&] { store.branchFrom(failedRun); });
+            check(store.finish(later.runId, later.attemptId, HistoryOutcome::Completed, "later"), "Could not settle source");
+            applyCatalog(store, {}, {CatalogAction::Archive, original, {}, true});
+            const auto archived = applyCatalog(store, {QStringLiteral("ALPHA"), true});
+            check(archived.conversations.size() == 1 && archived.conversations.front().archived
+                  && !archived.conversations.front().pinned && store.conversations().size() == 1,
+                  "Invalid archived or active listing");
+            rejected([&] { store.retry(originalTask, "new-retry"); });
+            rejected([&] { store.submit(input(original, "new")); });
+            check(store.submit(input(original, "first")).runId == failedRun, "Archived replay lost original idempotency");
+            branch = applyCatalog(store, {}, {CatalogAction::Branch, completedRun, "branch"}).branchedConversationId;
+            check(!branch.isEmpty() && branch != original, "Branch shares conversation identity");
+            const auto turns = store.turns(branch);
+            check(turns.size() == 2 && turns[0].taskId == turns[1].taskId && turns[0].taskId != originalTask
+                  && turns[0].runId != failedRun && turns[1].runId != completedRun && turns[1].runId != laterRun
+                  && turns[1].attemptId != store.turns(original)[1].attemptId,
+                  "Branch escaped its prefix or retained execution identities");
+            const auto snapshot = turns[1].materials.front();
+            check(snapshot.materialId == sourceMaterial && snapshot.content == "accepted material"
+                  && snapshot.sha256 == store.turns(original)[1].materials.front().sha256
+                  && snapshot.allowModelSend && snapshot.approvedEndpoint == "https://example.invalid/chat",
+                  "Lost branch snapshot provenance");
+            const auto events = store.eventsAfter(branch, 0);
+            check(events.size() == 7 && events[0].kind == "branch_origin" && events[0].text == failedRun
+                  && events[3].kind == "branch_origin" && events[3].text == completedRun
+                  && events[5].kind == "reference" && events[5].text == snapshot.materialId
+                  && events[5].runId == turns[1].runId && events[5].taskId == turns[1].taskId,
+                  "Branch report reference did not resolve to its copied turn");
+            const auto nested = store.branchFrom(turns[1].runId, "nested");
+            const auto nestedEvents = store.eventsAfter(nested, 0);
+            check(nestedEvents.size() == 7 && nestedEvents[3].kind == "branch_origin"
+                  && nestedEvents[3].text == turns[1].runId, "Nested branch lost the immediate approval owner");
+            check(applyCatalog(store, {"branch"}).conversations.front().sourceRunId == completedRun,
+                  "Branch lacks its provenance");
+            check(!store.submit(input(branch, "first")).replayed, "Branch inherited an old request key");
+            check(store.turns(original).size() == 3, "Branch mutation reached original");
+            store.setArchived(original, false);
+            check(store.searchConversations("Alpha").size() == 1
+                  && !store.searchConversations("Alpha").front().pinned, "Restore changed pin state");
+        }
+        {
+            HistoryStore reopened(dir.path());
+            check(reopened.searchConversations("branch").front().sourceRunId == completedRun
+                  && reopened.turns(branch).back().status == "interrupted", "Branch catalog did not survive process reopen");
+        }
+        presets(dir.path());
+        return 0;
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "%s\n", e.what());
+        return 1;
+    }
+}

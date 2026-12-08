@@ -1,0 +1,3 @@
+add_executable(loom_ai_model_dispatch_tests model_dispatch_tests.cpp)
+target_link_libraries(loom_ai_model_dispatch_tests PRIVATE loom_ai_session)
+add_test(NAME loom_ai.model_dispatch COMMAND loom_ai_model_dispatch_tests)

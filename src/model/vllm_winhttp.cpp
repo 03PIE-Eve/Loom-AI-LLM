@@ -1,0 +1,214 @@
+#include "transport.hpp"
+#include "stream_decoder.hpp"
+
+#include <QCryptographicHash>
+#include <windows.h>
+#include <wincred.h>
+#include <winhttp.h>
+#include <algorithm>
+#include <array>
+#include <memory>
+#include <string>
+
+namespace loom_ai {
+namespace {
+
+std::wstring credentialTarget(const QUrl& endpoint)
+{
+    const auto digest = QCryptographicHash::hash(endpoint.toEncoded(), QCryptographicHash::Sha256).toHex();
+    return L"org.loom.ai.llm/vllm/" + QString::fromLatin1(digest).toStdWString();
+}
+
+bool validKey(const QByteArray& key)
+{
+    return !key.isEmpty() && key.size() <= CRED_MAX_CREDENTIAL_BLOB_SIZE &&
+           std::all_of(key.cbegin(), key.cend(), [](unsigned char c) { return c >= 33 && c <= 126; });
+}
+
+struct EraseCredential {
+    void operator()(CREDENTIALW* cred) const {
+        if (cred->CredentialBlobSize) SecureZeroMemory(cred->CredentialBlob, cred->CredentialBlobSize);
+        CredFree(cred);
+    }
+};
+using Credential = std::unique_ptr<CREDENTIALW, EraseCredential>;
+using InternetHandle = std::unique_ptr<void, decltype(&WinHttpCloseHandle)>;
+using EventHandle = std::unique_ptr<void, decltype(&CloseHandle)>;
+
+ModelResult errorMessage(const QString& message) { return {ModelStatus::Failed, message, {}, {}}; }
+ModelResult cancelledResult() { return {ModelStatus::Cancelled, {}, {}, {}}; }
+
+// WinHTTP owns outstanding send/read buffers up to the session unload event.
+class Transfer {
+public:
+    Transfer(QByteArray body, const Cancelled& stopped)
+        : body_(std::move(body)), stopped_(stopped) {}
+    ~Transfer() {
+        request_.reset();
+        connection_.reset();
+        session_.reset();
+        if (drained_) WaitForSingleObject(drained_.get(), INFINITE);
+    }
+
+    DWORD open(const QUrl& endpoint) {
+        notify_.reset(CreateEventW(nullptr, FALSE, FALSE, nullptr));
+        if (!notify_) return GetLastError();
+        session_.reset(WinHttpOpen(L"Loom-AI-LLM/0.1", WINHTTP_ACCESS_TYPE_NO_PROXY,
+                                   WINHTTP_NO_PROXY_NAME, WINHTTP_NO_PROXY_BYPASS, WINHTTP_FLAG_ASYNC));
+        if (!session_) return GetLastError();
+        EventHandle drained(CreateEventW(nullptr, TRUE, FALSE, nullptr), CloseHandle);
+        if (!drained) return GetLastError();
+        HANDLE event = drained.get();
+        if (!WinHttpSetOption(session_.get(), WINHTTP_OPTION_UNLOAD_NOTIFY_EVENT, &event, sizeof(event)))
+            return GetLastError();
+        drained_ = std::move(drained);
+        if (!WinHttpSetTimeouts(session_.get(), 10000, 10000, 30000, 120000)) return GetLastError();
+        const bool secure = endpoint.scheme() == "https";
+        // Keep localhost on a literal loopback peer even with customized DNS.
+        const auto host = (endpoint.host() == "localhost" ? QStringLiteral("127.0.0.1") : endpoint.host()).toStdWString();
+        connection_.reset(WinHttpConnect(session_.get(), host.c_str(), static_cast<INTERNET_PORT>(endpoint.port(secure ? 443 : 80)), 0));
+        if (!connection_) return GetLastError();
+        const auto path = endpoint.path(QUrl::FullyEncoded).toStdWString();
+        request_.reset(WinHttpOpenRequest(connection_.get(), L"POST", path.c_str(), nullptr, WINHTTP_NO_REFERER,
+                                           WINHTTP_DEFAULT_ACCEPT_TYPES, (secure ? WINHTTP_FLAG_SECURE : 0) | WINHTTP_FLAG_ESCAPE_DISABLE));
+        if (!request_) return GetLastError();
+        DWORD disabled = WINHTTP_DISABLE_REDIRECTS | WINHTTP_DISABLE_COOKIES | WINHTTP_DISABLE_AUTHENTICATION;
+        if (!WinHttpSetOption(request_.get(), WINHTTP_OPTION_DISABLE_FEATURE, &disabled, sizeof(disabled)))
+            return GetLastError();
+        constexpr DWORD events = WINHTTP_CALLBACK_FLAG_SENDREQUEST_COMPLETE | WINHTTP_CALLBACK_FLAG_HEADERS_AVAILABLE |
+                                 WINHTTP_CALLBACK_FLAG_READ_COMPLETE | WINHTTP_CALLBACK_FLAG_REQUEST_ERROR;
+        if (WinHttpSetStatusCallback(request_.get(), &callback, events, 0) == WINHTTP_INVALID_STATUS_CALLBACK)
+            return GetLastError();
+        return ERROR_SUCCESS;
+    }
+
+    DWORD start(const QByteArray& key, DWORD& status) {
+        std::wstring headers = L"Content-Type: application/json\r\nAccept: text/event-stream";
+        if (!key.isEmpty()) {
+            headers.append(L"\r\nAuthorization: Bearer ");
+            headers.append(key.begin(), key.end());
+        }
+        const BOOL ok = WinHttpAddRequestHeaders(request_.get(), headers.data(), static_cast<DWORD>(headers.size()), WINHTTP_ADDREQ_FLAG_ADD);
+        const DWORD headerError = ok ? ERROR_SUCCESS : GetLastError();
+        SecureZeroMemory(headers.data(), headers.size() * sizeof(wchar_t));
+        if (headerError) return headerError;
+        if (stopped_ && stopped_()) return ERROR_CANCELLED;
+        const auto size = static_cast<DWORD>(body_.size());
+        DWORD error = wait(WinHttpSendRequest(request_.get(), WINHTTP_NO_ADDITIONAL_HEADERS, 0,
+                             body_.data(), size, size, reinterpret_cast<DWORD_PTR>(this)));
+        if (error) return error;
+        error = wait(WinHttpReceiveResponse(request_.get(), nullptr));
+        if (error) return error;
+        DWORD length = sizeof(status);
+        return WinHttpQueryHeaders(request_.get(), WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                                   nullptr, &status, &length, nullptr) ? ERROR_SUCCESS : GetLastError();
+    }
+
+    DWORD read(QByteArray& bytes) {
+        const auto error = wait(WinHttpReadData(request_.get(), buffer_.data(), static_cast<DWORD>(buffer_.size()), nullptr));
+        if (!error) bytes = QByteArray(buffer_.data(), static_cast<int>(received_));
+        return error;
+    }
+
+private:
+    static void CALLBACK callback(HINTERNET, DWORD_PTR context, DWORD status, void* info, DWORD size) {
+        auto* self = reinterpret_cast<Transfer*>(context);
+        self->error_ = status == WINHTTP_CALLBACK_STATUS_REQUEST_ERROR ?
+                       static_cast<WINHTTP_ASYNC_RESULT*>(info)->dwError : ERROR_SUCCESS;
+        self->received_ = status == WINHTTP_CALLBACK_STATUS_READ_COMPLETE ? size : 0;
+        SetEvent(self->notify_.get());
+    }
+
+    DWORD wait(BOOL started) {
+        if (!started) return GetLastError();
+        for (;;) {
+            if (stopped_ && stopped_()) return ERROR_CANCELLED;
+            const DWORD state = WaitForSingleObject(notify_.get(), stopped_ ? 30 : INFINITE);
+            if (state == WAIT_OBJECT_0) return error_;
+            if (state != WAIT_TIMEOUT) return GetLastError();
+        }
+    }
+
+    QByteArray body_;
+    const Cancelled& stopped_;
+    InternetHandle session_{nullptr, WinHttpCloseHandle}, connection_{nullptr, WinHttpCloseHandle}, request_{nullptr, WinHttpCloseHandle};
+    EventHandle notify_{nullptr, CloseHandle}, drained_{nullptr, CloseHandle};
+    std::array<char, 16384> buffer_{};
+    DWORD error_ = 0, received_ = 0;
+};
+
+ModelResult transferError(DWORD code)
+{
+    if (code == ERROR_CANCELLED) return cancelledResult();
+    return errorMessage(QStringLiteral("Model connection failed (WinHTTP %1).").arg(code));
+}
+}
+
+QString saveModelCredential(const QUrl& endpoint, const QString& apiKey)
+{
+    if (!isLocalModelEndpoint(endpoint)) return QStringLiteral("A loopback vLLM endpoint is required.");
+    auto key = apiKey.toUtf8();
+    if (!validKey(key)) {
+        SecureZeroMemory(key.data(), key.size());
+        return QStringLiteral("The model credential is invalid.");
+    }
+    auto target = credentialTarget(endpoint);
+    CREDENTIALW record{};
+    record.Type = CRED_TYPE_GENERIC;
+    record.TargetName = target.data();
+    record.CredentialBlobSize = static_cast<DWORD>(key.size());
+    record.CredentialBlob = reinterpret_cast<BYTE*>(key.data());
+    record.Persist = CRED_PERSIST_LOCAL_MACHINE;
+    const BOOL ok = CredWriteW(&record, 0);
+    SecureZeroMemory(key.data(), key.size());
+    return ok ? QString{} : QStringLiteral("Windows Credential Manager could not store the model credential.");
+}
+
+QString clearModelCredential(const QUrl& endpoint)
+{
+    if (!isLocalModelEndpoint(endpoint)) return QStringLiteral("A loopback vLLM endpoint is required.");
+    if (CredDeleteW(credentialTarget(endpoint).c_str(), CRED_TYPE_GENERIC, 0) || GetLastError() == ERROR_NOT_FOUND)
+        return {};
+    return QStringLiteral("Windows Credential Manager could not remove the model credential.");
+}
+
+bool hasModelCredential(const QUrl& endpoint)
+{
+    if (!isLocalModelEndpoint(endpoint)) return false;
+    CREDENTIALW* raw = nullptr;
+    if (!CredReadW(credentialTarget(endpoint).c_str(), CRED_TYPE_GENERIC, 0, &raw)) return false;
+    Credential credential(raw);
+    return validKey(QByteArray::fromRawData(reinterpret_cast<const char*>(raw->CredentialBlob),
+                                             static_cast<int>(raw->CredentialBlobSize)));
+}
+
+ModelResult detail::streamVllm(const QUrl& endpoint, QByteArray body, const Cancelled& stopped, const TextDelta& delta)
+{
+    if (stopped && stopped()) return cancelledResult();
+    if (!isLocalModelEndpoint(endpoint)) return errorMessage(QStringLiteral("The vLLM endpoint must use loopback."));
+    CREDENTIALW* raw = nullptr;
+    if (!CredReadW(credentialTarget(endpoint).c_str(), CRED_TYPE_GENERIC, 0, &raw) && GetLastError() != ERROR_NOT_FOUND)
+        return errorMessage(QStringLiteral("Could not check the local model credential."));
+    Credential credential(raw);
+    QByteArray key;
+    if (raw) {
+        key = QByteArray::fromRawData(reinterpret_cast<const char*>(raw->CredentialBlob), static_cast<int>(raw->CredentialBlobSize));
+        if (!validKey(key)) return errorMessage(QStringLiteral("Invalid stored model credential."));
+    }
+    Transfer transfer(std::move(body), stopped);
+    if (const auto error = transfer.open(endpoint)) return transferError(error);
+    DWORD status = 0;
+    if (const auto error = transfer.start(key, status)) return transferError(error);
+    credential.reset();
+    if (status != 200) return errorMessage(QStringLiteral("Model endpoint returned HTTP %1.").arg(status));
+    StreamDecoder stream(delta);
+    while (!stream.finished()) {
+        if (stopped && stopped()) return cancelledResult();
+        QByteArray bytes;
+        if (const auto error = transfer.read(bytes)) return transferError(error);
+        if (bytes.isEmpty() || !stream.consume(bytes)) break;
+    }
+    if (stopped && stopped()) return cancelledResult();
+    return stream.result();
+}
+}

@@ -1,0 +1,18 @@
+# Loom AI LLM
+
+LLM 是提供 AI 会话页的独立 Qt 业务插件。页签及打开命令归属当前插件实例。会话页通过控制器连接公开历史与模型适配器，单装后即可使用。相邻业务仓通过安装的公共契约接入。
+
+## 构建和验收
+
+使用与安装 SDK 一致的 x64 MSVC、动态 CRT 和 Qt 5.15.2。在开发者终端将 `PLUGIN_RUNTIME_WORKBENCH_SDK`、`PLUGIN_RUNTIME_QT5152_ROOT` 指向安装前缀。
+
+```powershell
+cmake --preset msvc-release
+cmake --build --preset msvc-release
+ctest --preset msvc-release
+cmake --build --preset msvc-release --target loom_ai_llm_package
+```
+
+插件通过扩展管理器安装。实例配置可以指定绝对路径 `historyDir`，也可以在页签中选择本次使用的数据目录。真实模型使用本机 vLLM 的 OpenAI 兼容接口，默认地址为 `http://127.0.0.1:8000/v1/chat/completions`，默认模型为 `qwen35-4b`。服务启用认证时可按端点将密钥保存在 Windows 凭据管理器。离线重放模式用于可复现的回归测试。
+
+已启动本机 vLLM 后，可在配置阶段设置 `-DLOOM_AI_LIVE_VLLM_TESTS=ON`，并执行 `ctest --preset msvc-release -L live --output-on-failure`。测试在临时历史库中发送合成消息，验证连续两轮回答和取消。可通过 `LOOM_AI_VLLM_ENDPOINT`、`LOOM_AI_VLLM_MODEL` 指定其他本机部署。

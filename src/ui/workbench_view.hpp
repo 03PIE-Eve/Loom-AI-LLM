@@ -1,0 +1,161 @@
+#pragma once
+
+#include <QHash>
+#include <QString>
+#include <QVector>
+#include <QWidget>
+
+class QCheckBox;
+class QComboBox;
+class QFrame;
+class QLabel;
+class QListWidget;
+class QPlainTextEdit;
+class QPushButton;
+class QScrollArea;
+class QVBoxLayout;
+
+namespace loom::ai::ui {
+
+struct SessionSummary {
+    QString id;
+    QString title;
+    bool running = false;
+    bool pinned = false;
+    bool archived = false;
+};
+
+struct Reference {
+    QString label;
+    QString text;
+    QString materialId;
+};
+
+struct Message {
+    enum class Kind { User, Assistant, Tool, System };
+
+    Kind kind = Kind::Assistant;
+    QString text;
+    QString detail;
+    QVector<Reference> references;
+    QString runId;
+    QString retryTaskId;
+};
+
+struct Approval {
+    QString id;
+    QString title;
+    QString detail;
+};
+
+struct ModelSettings {
+    QString provider = QStringLiteral("vllm");
+    QString model = QStringLiteral("qwen35-4b");
+    QString endpoint = QStringLiteral("http://127.0.0.1:8000/v1/chat/completions");
+    bool hasApiKey = false;
+};
+
+struct PresetChoice {
+    QString id;
+    QString label;
+};
+
+/** @brief Owner-thread view. Session and run identities originate with the controller. */
+class WorkbenchView final : public QWidget {
+    Q_OBJECT
+
+public:
+    explicit WorkbenchView(QWidget* parent = nullptr);
+
+    void setSessions(const QVector<SessionSummary>& sessions, const QString& activeId);
+    void setTranscript(const QVector<Message>& messages, const QString& draft = {});
+    void setStreamingDraft(const QString& draft);
+    void setRunState(bool running, bool stopping = false);
+    void setModelSettings(const ModelSettings& settings);
+    void setAgentAvailable(bool available, const QString& reason = {});
+    void setPresets(const QVector<PresetChoice>& choices, const QString& selectedId);
+    void setApproval(const Approval& approval);
+    void setHistoryRequired(bool required);
+    void setHistoryLoading(bool loading);
+    void showStatus(const QString& text);
+
+    /** @brief Clear only the draft whose send was accepted, even if it created the first session. */
+    void acceptSend(const QString& originSession, const QString& submissionId);
+    void rejectSend(const QString& originSession, const QString& submissionId);
+
+Q_SIGNALS:
+    void newSessionRequested();
+    void sessionRequested(const QString& id);
+    void openHistoryRequested();
+    void sendRequested(const QString& text, const QString& materialPath,
+                       bool allowMaterialUpload, bool agentMode, const QString& submissionId, const QString& presetId);
+    void presetRequested(const QString& conversationId, const QString& presetId);
+    void stopRequested();
+    void modelSettingsRequested(const QString& provider, const QString& model,
+                                const QString& endpoint, const QString& apiKey, bool clearApiKey);
+    void approvalRequested(const QString& id, bool allow);
+    void renameSessionRequested(const QString& id, const QString& title);
+    void pinSessionRequested(const QString& id, bool pinned);
+    void archiveSessionRequested(const QString& id, bool archived);
+    void catalogFilterRequested(const QString& literalTitle, bool archived);
+    void branchRequested(const QString& runId);
+    void retryRequested(const QString& taskId);
+
+private:
+    struct ComposerDraft {
+        QString text;
+        QString materialPath;
+        bool upload = false;
+        quint64 revision = 0;
+    };
+
+    void buildPage();
+    void sessionMenu(const QPoint& point);
+    void buildComposer(QVBoxLayout& layout);
+    void buildApproval(QVBoxLayout& layout);
+    void chooseMaterial();
+    void openModelSettings();
+    void updateControls();
+    void submit();
+    void renderMessages();
+    void addMessage(const Message& message);
+    void showReference(const Reference& reference);
+    void showReport(const Message& message);
+
+    QListWidget* sessions_ = nullptr;
+    QPushButton* newSession_ = nullptr;
+    QPushButton* openHistory_ = nullptr;
+    QLabel* title_ = nullptr;
+    QScrollArea* scroll_ = nullptr;
+    QVBoxLayout* messagesLayout_ = nullptr;
+    QLabel* emptyMessage_ = nullptr;
+    QLabel* draftReply_ = nullptr;
+    QLabel* status_ = nullptr;
+    QFrame* approvalCard_ = nullptr;
+    QLabel* approvalTitle_ = nullptr;
+    QLabel* approvalDetail_ = nullptr;
+    QPlainTextEdit* prompt_ = nullptr;
+    QLabel* material_ = nullptr;
+    QPushButton* removeMaterial_ = nullptr;
+    QPushButton* addMaterial_ = nullptr;
+    QCheckBox* upload_ = nullptr;
+    QComboBox* mode_ = nullptr;
+    QComboBox* preset_ = nullptr;
+    QPushButton* model_ = nullptr;
+    QPushButton* send_ = nullptr;
+    QPushButton* stop_ = nullptr;
+    QString activeId_;
+    QHash<QString, ComposerDraft> drafts_;
+    struct Submitted { QString id; quint64 revision; };
+    QHash<QString, Submitted> submissions_;
+    QVector<Message> messages_;
+    Approval approval_;
+    ModelSettings modelSettings_;
+    bool running_ = false;
+    bool stopping_ = false;
+    bool agentAvailable_ = false;
+    bool historyRequired_ = false;
+    bool historyLoading_ = false;
+};
+
+} // namespace loom::ai::ui

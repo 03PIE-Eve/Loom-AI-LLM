@@ -1,0 +1,74 @@
+#pragma once
+#include "history_lane.hpp"
+#include "catalog.hpp"
+#include "model_dispatch.hpp"
+#include "preset_connection.hpp"
+#include "workbench_view.hpp"
+#include <plugin_runtime/qt/scheduler.hpp>
+#include <QPointer>
+#include <QSet>
+#include <QTimer>
+#include <optional>
+
+namespace loom_ai {
+class SessionController final : public QObject {
+public:
+    explicit SessionController(QString directory);
+    std::unique_ptr<QWidget> createPage();
+    void bindTo(plugin_runtime::CancellationToken token);
+    void attachAgent(plugin_runtime::ServiceRef<ports::AgentPort> agent, plugin_runtime::CancellationToken token);
+    void detachAgent();
+    std::shared_ptr<ModelDispatch> model() const { return model_; }
+    std::shared_ptr<PresetConnection> presets() const { return presets_; }
+    plugin_runtime::Task<void> stop();
+
+private:
+    using View = loom::ai::ui::WorkbenchView;
+    using Settings = loom::ai::ui::ModelSettings;
+    struct Run;
+    void openDirectory(const QString& directory);
+    void load(const QString& conversation);
+    void catalog(const CatalogCommand& command);
+    void retry(const QString& taskId);
+    void render();
+    void showError(const QString& message);
+    void saveSettings(QString provider, QString model, QString endpoint, const QString& key, bool clearKey);
+    void submit(const QString& text, const QString& path, bool upload, bool agentMode, const QString& submissionId,
+                const QString& presetId);
+    void admit(std::shared_ptr<Run> run, const QString& path, bool upload, const QString& retryTask = {});
+    void dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> history);
+    void cancelSelected();
+    void poll();
+    void update(const std::shared_ptr<Run>& run, const ports::PublicUpdate& update);
+    void finish(const std::shared_ptr<Run>& run);
+    QString directory_;
+    QString selected_;
+    QString lastError_;
+    Settings settings_;
+    CatalogFilter filter_;
+    QString draftPreset_;
+    QString selectedPreset_;
+    ConversationStatistics statistics_;
+    bool open_ = false;
+    bool opening_ = false;
+    bool historyReady_ = false;
+    bool stopping_ = false;
+    bool closingLane_ = false;
+    quint64 refresh_ = 0;
+    QPointer<View> page_;
+    QVector<HistoryConversation> conversations_;
+    QVector<HistoryTurn> turns_;
+    QVector<HistoryEvent> events_;
+    QHash<QString, std::shared_ptr<Run>> runs_;
+    QSet<QString> admitting_;
+    QSet<QString> cancelledAdmissions_;
+    HistoryLane lane_;
+    std::shared_ptr<ModelDispatch> model_;
+    std::shared_ptr<PresetConnection> presets_;
+    std::shared_ptr<plugin_runtime::qt::QtScheduler> scheduler_;
+    std::optional<plugin_runtime::ServiceRef<ports::AgentPort>> agent_;
+    plugin_runtime::CancellationToken agentLifetime_, lifetime_;
+    QTimer timer_;
+    plugin_runtime::Promise<void> stopped_;
+};
+}

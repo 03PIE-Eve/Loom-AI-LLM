@@ -1,0 +1,115 @@
+#include "session_controller.hpp"
+#include <plugin_runtime/module/qt_plugin.hpp>
+#include <plugin_runtime/ui/commands.hpp>
+#include <plugin_runtime/ui/pages.hpp>
+#include <QDir>
+#include <QJsonDocument>
+#include <QJsonObject>
+
+namespace pr = plugin_runtime;
+namespace ui = plugin_runtime::ui;
+using loom_ai::SessionController;
+using namespace loom_ai::ports;
+
+namespace {
+pr::Task<void> status(const pr::Result<void>& result)
+{
+    return result.hasValue() ? pr::completedTask() : pr::failedTask(result.error());
+}
+
+pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<SessionController>& session)
+{
+    pr::Runtime model([session](pr::Context context) {
+        auto binding = context.provide<ModelPort>({modelKey}, session->model());
+        return binding.hasValue() ? pr::completedTask() : pr::failedTask(binding.error());
+    }, {}, {pr::ServiceOutput::of<ModelPort>({modelKey})});
+    auto modelChild = root.inject(model);
+    if (!modelChild.hasValue()) return pr::Result<void>::failure(modelChild.error());
+
+    pr::Runtime connection([session](pr::Context context) {
+        auto route = context.consume<AgentPort>({agentKey});
+        if (!route.hasValue()) return pr::failedTask(route.error());
+        auto effect = context.effect([session, agent = route.value()](pr::EffectSetupContext setup) {
+            session->attachAgent(agent, setup.cancellation());
+            return status(setup.addCleanup([session] {
+                session->detachAgent();
+                return pr::completedTask();
+            }));
+        }, "loom.ai.agent.connection");
+        return effect.hasValue() ? effect.value().ready() : pr::failedTask(effect.error());
+    }, {pr::ServiceRequirement::of<AgentPort>({agentKey})});
+    auto connectionChild = root.inject(connection);
+    return connectionChild.hasValue() ? pr::Result<void>::success() : pr::Result<void>::failure(connectionChild.error());
+}
+
+pr::Task<void> registerPage(const pr::Context& ctx, const std::shared_ptr<SessionController>& session,
+    const std::shared_ptr<pr::qt::QtScheduler>& scheduler)
+{
+    auto pages = ctx.consume<ui::UiPagesService>({"ui.pages"});
+    auto commands = ctx.consume<ui::CommandService>({"ui.commands"});
+    if (!pages.hasValue()) return pr::failedTask(pages.error());
+    if (!commands.hasValue()) return pr::failedTask(commands.error());
+    std::optional<pr::Result<ui::PageHandle>> page;
+    auto accessed = pages.value().withService([&](ui::UiPagesService& service) {
+        page.emplace(service.add(ctx, {"conversation", "AI", "loom.ai.llm", [session] { return session->createPage(); }}));
+    });
+    if (!accessed.hasValue()) return pr::failedTask(accessed.error());
+    if (!page->hasValue()) return pr::failedTask(page->error());
+    auto handle = page->value();
+    std::optional<pr::Result<ui::CommandHandle>> command;
+    auto commandAccess = commands.value().withService([&](ui::CommandService& service) {
+        command.emplace(service.add(ctx, {"open", "Open AI conversation",
+            [handle] { return status(handle.navigate()); }, {}}));
+    });
+    if (!commandAccess.hasValue()) return pr::failedTask(commandAccess.error());
+    if (!command->hasValue()) return pr::failedTask(command->error());
+    auto ready = pr::Promise<void>{};
+    auto remaining = std::make_shared<int>(2);
+    for (auto task : {handle.ready(), command->value().ready()}) {
+        task.thenOn(scheduler, [ready, remaining](const pr::Result<void>& result) {
+            if (!result.hasValue()) ready.reject(result.error());
+            else if (--*remaining == 0) ready.resolve();
+        });
+    }
+    return ready.task();
+}
+}
+
+class LlmInstance final : public QObject, public pr::module::IQtInstanceV1 {
+    Q_OBJECT
+    Q_INTERFACES(plugin_runtime::module::IQtInstanceV1)
+public:
+    pr::Task<void> activate(pr::Context ctx) override
+    {
+        const auto config = QByteArray::fromStdString(ctx.config());
+        auto doc = config.trimmed().isEmpty() ? QJsonDocument(QJsonObject{}) : QJsonDocument::fromJson(config);
+        auto history = doc.object().value("historyDir");
+        if (!doc.isObject() || (!history.isUndefined() && (!history.isString() || !QDir::isAbsolutePath(history.toString()))))
+            return pr::failedTask(pr::makeError(pr::ErrorCode::ConfigInvalid, "historyDir must be an absolute directory"));
+        auto session = std::make_shared<SessionController>(history.toString());
+        scheduler_ = std::make_shared<pr::qt::QtScheduler>(this);
+        auto lifetime = ctx.effect([session](pr::EffectSetupContext setup) {
+            session->bindTo(setup.cancellation());
+            return status(setup.addCleanup([session] { return session->stop(); }));
+        }, "loom.ai.session");
+        if (!lifetime.hasValue()) return pr::failedTask(lifetime.error());
+        auto ports = mountPorts(ctx, session);
+        if (!ports.hasValue()) return pr::failedTask(ports.error());
+        auto presets = session->presets()->mount(ctx);
+        if (!presets.hasValue()) return pr::failedTask(presets.error());
+        return registerPage(ctx, session, scheduler_);
+    }
+private:
+    std::shared_ptr<pr::qt::QtScheduler> scheduler_;
+};
+
+class LlmFactory final : public QObject, public pr::module::IQtPluginV1 {
+    Q_OBJECT
+    Q_PLUGIN_METADATA(IID "org.pluginruntime.IQtPluginV1/1.0" FILE "plugin_runtime_plugin_metadata.json")
+    Q_INTERFACES(plugin_runtime::module::IQtPluginV1)
+public:
+    QStringList pluginIds() const override { return {QStringLiteral(PLUGIN_RUNTIME_QT_UI_PLUGIN_ID)}; }
+    QObject* create(const QString& id) override
+    { return id == QStringLiteral(PLUGIN_RUNTIME_QT_UI_PLUGIN_ID) ? new LlmInstance : nullptr; }
+};
+#include "plugin.moc"

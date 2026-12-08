@@ -1,0 +1,614 @@
+#include "history_store.hpp"
+
+#include <QCryptographicHash>
+#include <QDataStream>
+#include <QDir>
+#include <QHash>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QSet>
+#include <QUuid>
+#include <sqlite3.h>
+
+#include <optional>
+#include <stdexcept>
+
+namespace loom_ai {
+namespace {
+
+void require(bool condition, const char* message)
+{
+    if (!condition) throw std::runtime_error(message);
+}
+
+void check(sqlite3* db, int result)
+{
+    if (result != SQLITE_OK) throw std::runtime_error(sqlite3_errmsg(db));
+}
+
+void execute(sqlite3* db, const char* sql)
+{
+    check(db, sqlite3_exec(db, sql, nullptr, nullptr, nullptr));
+}
+
+class Statement final {
+public:
+    Statement(sqlite3* db, const char* sql) : db_(db)
+    {
+        check(db_, sqlite3_prepare_v2(db_, sql, -1, &stmt_, nullptr));
+    }
+    ~Statement() { sqlite3_finalize(stmt_); }
+    Statement(const Statement&) = delete;
+    Statement& operator=(const Statement&) = delete;
+
+    void bind(int index, const QString& value)
+    {
+        const QByteArray bytes = value.toUtf8();
+        check(db_, sqlite3_bind_text(stmt_, index, bytes.constData(), bytes.size(), SQLITE_TRANSIENT));
+    }
+    void bind(int index, const QByteArray& value)
+    {
+        check(db_, sqlite3_bind_blob(stmt_, index, value.constData(), value.size(), SQLITE_TRANSIENT));
+    }
+    void bind(int index, qint64 value) { check(db_, sqlite3_bind_int64(stmt_, index, value)); }
+    bool next()
+    {
+        const int result = sqlite3_step(stmt_);
+        if (result == SQLITE_ROW) return true;
+        if (result == SQLITE_DONE) return false;
+        throw std::runtime_error(sqlite3_errmsg(db_));
+    }
+    QString string(int column) const
+    {
+        const auto* data = reinterpret_cast<const char*>(sqlite3_column_text(stmt_, column));
+        return QString::fromUtf8(data, sqlite3_column_bytes(stmt_, column));
+    }
+    QByteArray bytes(int column) const
+    {
+        const auto* data = static_cast<const char*>(sqlite3_column_blob(stmt_, column));
+        return QByteArray(data, sqlite3_column_bytes(stmt_, column));
+    }
+    qint64 number(int column) const { return sqlite3_column_int64(stmt_, column); }
+
+private:
+    sqlite3* db_;
+    sqlite3_stmt* stmt_ = nullptr;
+};
+
+class Transaction final {
+public:
+    explicit Transaction(sqlite3* db) : db_(db) { execute(db_, "BEGIN IMMEDIATE"); }
+    ~Transaction() { if (!committed_) sqlite3_exec(db_, "ROLLBACK", nullptr, nullptr, nullptr); }
+    void commit() { execute(db_, "COMMIT"); committed_ = true; }
+private:
+    sqlite3* db_;
+    bool committed_ = false;
+};
+
+QString newId() { return QUuid::createUuid().toString(QUuid::WithoutBraces); }
+
+QByteArray digest(const QByteArray& data)
+{
+    return QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex();
+}
+
+QByteArray fingerprint(const HistorySubmission& input)
+{
+    QByteArray data;
+    QDataStream stream(&data, QIODevice::WriteOnly);
+    stream.setVersion(QDataStream::Qt_5_15);
+    // SQLite and the public comparison treat a missing and an empty QString
+    // alike. Qt's binary stream encodes those two string values differently.
+    const auto field = [&stream](const QString& value) {
+        stream << (value.isNull() ? QStringLiteral("") : value);
+    };
+    field(input.prompt);
+    field(input.provider);
+    field(input.model);
+    field(input.endpoint);
+    field(input.mode);
+    for (const auto& material : input.materials) {
+        field(material.name);
+        stream << digest(material.content) << material.allowModelSend;
+        field(material.approvedEndpoint);
+        field(material.materialId);
+    }
+    if (input.presetId.isEmpty()) return QByteArrayLiteral("submit:") + digest(data);
+    field(input.presetId);
+    return QByteArrayLiteral("submit-preset:") + digest(data);
+}
+
+constexpr const char* Schema = R"sql(
+CREATE TABLE conversations(id TEXT PRIMARY KEY NOT NULL, title TEXT NOT NULL);
+CREATE TABLE first_submissions(request_key TEXT PRIMARY KEY NOT NULL,
+                               conversation TEXT UNIQUE NOT NULL REFERENCES conversations(id));
+CREATE TABLE tasks(id TEXT PRIMARY KEY NOT NULL, conversation TEXT NOT NULL REFERENCES conversations(id),
+                   prompt TEXT NOT NULL, provider TEXT NOT NULL, model TEXT NOT NULL,
+                   endpoint TEXT NOT NULL, mode TEXT NOT NULL, UNIQUE(id,conversation));
+CREATE TABLE runs(id TEXT PRIMARY KEY NOT NULL, task TEXT NOT NULL, conversation TEXT NOT NULL,
+                  attempt TEXT UNIQUE NOT NULL, status TEXT NOT NULL, text TEXT NOT NULL DEFAULT '',
+                  FOREIGN KEY(task,conversation) REFERENCES tasks(id,conversation));
+CREATE UNIQUE INDEX one_active_run ON runs(conversation) WHERE status IN ('running','cancelling');
+CREATE TABLE admissions(conversation TEXT NOT NULL REFERENCES conversations(id), request_key TEXT NOT NULL,
+                        fingerprint BLOB NOT NULL, run TEXT NOT NULL REFERENCES runs(id),
+                        PRIMARY KEY(conversation,request_key));
+CREATE TABLE materials(task TEXT NOT NULL REFERENCES tasks(id), id TEXT NOT NULL, name TEXT NOT NULL,
+                       content BLOB NOT NULL, sha256 BLOB NOT NULL, allow_send INTEGER NOT NULL,
+                       approved_endpoint TEXT NOT NULL, PRIMARY KEY(task,id));
+CREATE TABLE events(seq INTEGER PRIMARY KEY, run TEXT NOT NULL REFERENCES runs(id), update_id TEXT,
+                    kind TEXT NOT NULL, text TEXT NOT NULL, UNIQUE(run,update_id));
+CREATE INDEX run_conversation ON runs(conversation);
+CREATE INDEX event_run ON events(run);
+PRAGMA application_id=1280266061;
+PRAGMA user_version=1;
+)sql";
+
+constexpr const char* CatalogMigration = R"sql(
+ALTER TABLE conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE conversations ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE conversations ADD COLUMN source_run TEXT REFERENCES runs(id);
+CREATE INDEX conversation_visibility ON conversations(archived,pinned);
+PRAGMA user_version=2;
+)sql";
+
+constexpr const char* UsageMigration = R"sql(
+CREATE TABLE run_usage(run TEXT PRIMARY KEY NOT NULL REFERENCES runs(id), calls INTEGER NOT NULL,
+                       reported INTEGER NOT NULL, input_tokens INTEGER NOT NULL,
+                       output_tokens INTEGER NOT NULL,total_tokens INTEGER NOT NULL);
+PRAGMA user_version=3;
+)sql";
+
+constexpr const char* PresetMigration = R"sql(
+ALTER TABLE conversations ADD COLUMN preferred_preset TEXT NOT NULL DEFAULT '';
+ALTER TABLE tasks ADD COLUMN preset TEXT NOT NULL DEFAULT '';
+PRAGMA user_version=4;
+)sql";
+
+qint64 scalar(sqlite3* db, const char* query)
+{
+    Statement statement(db, query);
+    require(statement.next(), "Missing database metadata");
+    return statement.number(0);
+}
+
+void storeEvent(sqlite3* db, const QString& runId, const QString& kind, const QString& text)
+{
+    Statement event(db, "INSERT INTO events(run,kind,text) VALUES(?,?,?)");
+    event.bind(1, runId);
+    event.bind(2, kind);
+    event.bind(3, text);
+    event.next();
+}
+
+std::optional<HistoryAdmission> previousAdmission(sqlite3* db, const QString& conversation,
+                                                  const QString& key, const QByteArray& fingerprint)
+{
+    Statement previous(db, R"sql(SELECT r.task,r.id,r.attempt,a.fingerprint FROM admissions a
+        JOIN runs r ON r.id=a.run WHERE a.conversation=? AND a.request_key=?)sql");
+    previous.bind(1, conversation);
+    previous.bind(2, key);
+    if (!previous.next()) return std::nullopt;
+    require(previous.bytes(3) == fingerprint, "Request key already used for a different input");
+    return HistoryAdmission{previous.string(0), previous.string(1), previous.string(2), true, conversation};
+}
+
+HistoryAdmission createRun(sqlite3* db, const QString& conversation, const QString& taskId,
+                           const QString& key, const QByteArray& fingerprint)
+{
+    Statement session(db, "SELECT archived FROM conversations WHERE id=?");
+    session.bind(1, conversation);
+    require(session.next() && !session.number(0), "Restore the archived conversation before submitting work");
+    const HistoryAdmission entry{taskId, newId(), newId(), false, conversation};
+    Statement run(db, "INSERT INTO runs(id,task,conversation,attempt,status) VALUES(?,?,?,?,'running')");
+    run.bind(1, entry.runId);
+    run.bind(2, entry.taskId);
+    run.bind(3, conversation);
+    run.bind(4, entry.attemptId);
+    run.next();
+    Statement request(db, "INSERT INTO admissions(conversation,request_key,fingerprint,run) VALUES(?,?,?,?)");
+    request.bind(1, conversation);
+    request.bind(2, key);
+    request.bind(3, fingerprint);
+    request.bind(4, entry.runId);
+    request.next();
+    storeEvent(db, entry.runId, QStringLiteral("running"), {});
+    return entry;
+}
+
+} // namespace
+
+struct HistoryStore::Database {
+    sqlite3* handle = nullptr;
+    ~Database() { if (handle) sqlite3_close_v2(handle); }
+};
+
+HistoryStore::HistoryStore(const QString& directory) : database_(std::make_unique<Database>())
+{
+    require(QDir::isAbsolutePath(directory), "History directory must be absolute");
+    QDir dir(directory);
+    require(dir.mkpath(QStringLiteral(".")), "Cannot create history directory");
+    const QByteArray path = dir.absoluteFilePath(QStringLiteral("history.sqlite3")).toUtf8();
+    const int rc = sqlite3_open_v2(path.constData(), &database_->handle,
+                                   SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_PRIVATECACHE, nullptr);
+    require(database_->handle != nullptr, "Cannot allocate history database connection");
+    auto* db = database_->handle;
+    check(db, rc);
+    execute(db, "PRAGMA locking_mode=EXCLUSIVE; PRAGMA journal_mode=DELETE;"
+                "PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
+    Transaction transaction(db);
+    const auto version = scalar(db, "PRAGMA user_version");
+    const auto application = scalar(db, "PRAGMA application_id");
+    if (version == 0 && application == 0 && scalar(db, "SELECT count(*) FROM sqlite_schema") == 0) {
+        execute(db, Schema);
+    } else {
+        require(version >= 1 && version <= 4 && application == 1280266061, "Unsupported history database");
+    }
+    if (version < 2) execute(db, CatalogMigration);
+    if (version < 3) execute(db, UsageMigration);
+    if (version < 4) execute(db, PresetMigration);
+    execute(db, "INSERT INTO events(run,kind,text) SELECT id,'interrupted','' FROM runs"
+                " WHERE status IN ('running','cancelling');"
+                "UPDATE runs SET status='interrupted' WHERE status IN ('running','cancelling');");
+    transaction.commit();
+}
+
+HistoryStore::~HistoryStore() = default;
+
+QString HistoryStore::createConversation(const QString& title)
+{
+    require(!title.trimmed().isEmpty(), "Conversation requires a title");
+    const auto id = newId();
+    Statement insert(database_->handle, "INSERT INTO conversations(id,title) VALUES(?,?)");
+    insert.bind(1, id);
+    insert.bind(2, title);
+    insert.next();
+    return id;
+}
+
+QVector<HistoryConversation> HistoryStore::conversations() const
+{
+    return searchConversations({}, false);
+}
+
+QVector<HistoryConversation> HistoryStore::searchConversations(const QString& title, bool archived) const
+{
+    QVector<HistoryConversation> result;
+    Statement query(database_->handle, "SELECT id,title,pinned,archived,source_run,preferred_preset FROM conversations"
+                                       " WHERE archived=? ORDER BY pinned DESC,rowid DESC");
+    query.bind(1, qint64(archived));
+    const auto needle = title.trimmed();
+    while (query.next()) {
+        const auto label = query.string(1);
+        if (needle.isEmpty() || label.contains(needle, Qt::CaseInsensitive))
+            result.push_back({query.string(0), label, query.number(2) != 0, query.number(3) != 0,
+                              query.string(4), query.string(5)});
+    }
+    return result;
+}
+
+void HistoryStore::renameConversation(const QString& id, const QString& title)
+{
+    const auto trimmed = title.trimmed();
+    require(!trimmed.isEmpty(), "Conversation requires a title");
+    auto* db = database_->handle;
+    Statement update(db, "UPDATE conversations SET title=? WHERE id=?");
+    update.bind(1, trimmed);
+    update.bind(2, id);
+    update.next();
+    require(sqlite3_changes(db) == 1, "Unknown conversation");
+}
+
+void HistoryStore::setPinned(const QString& id, bool pinned)
+{
+    auto* db = database_->handle;
+    Statement update(db, "UPDATE conversations SET pinned=? WHERE id=? AND archived=0");
+    update.bind(1, qint64(pinned));
+    update.bind(2, id);
+    update.next();
+    require(sqlite3_changes(db) == 1, "Select an active conversation to change its pin");
+}
+
+void HistoryStore::setArchived(const QString& id, bool archived)
+{
+    auto* db = database_->handle;
+    Statement update(db, R"sql(UPDATE conversations SET archived=?1,pinned=CASE WHEN ?1 THEN 0 ELSE pinned END
+        WHERE id=?2 AND (?1=0 OR NOT EXISTS
+        (SELECT 1 FROM runs WHERE conversation=?2 AND status IN ('running','cancelling'))))sql");
+    update.bind(1, qint64(archived));
+    update.bind(2, id);
+    update.next();
+    require(sqlite3_changes(db) == 1, "Unknown conversation or a run is still active");
+}
+
+void HistoryStore::setPreferredPreset(const QString& id, const QString& presetId)
+{
+    auto* db = database_->handle;
+    Statement update(db, "UPDATE conversations SET preferred_preset=? WHERE id=?");
+    update.bind(1, presetId);
+    update.bind(2, id);
+    update.next();
+    require(sqlite3_changes(db) == 1, "Unknown preset preference owner");
+}
+
+QString HistoryStore::branchFrom(const QString& completedRunId, const QString& title)
+{
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    Statement source(db, R"sql(SELECT r.conversation,r.rowid,c.title,t.preset FROM runs r
+        JOIN conversations c ON c.id=r.conversation JOIN tasks t ON t.id=r.task WHERE r.id=? AND r.status='completed')sql");
+    source.bind(1, completedRunId);
+    require(source.next(), "A branch requires a completed turn");
+    const auto sourceId = source.string(0);
+    const auto through = source.number(1);
+    const auto branchTitle = title.trimmed().isEmpty() ? QStringLiteral("%1 · 分支").arg(source.string(2)) : title.trimmed();
+    const auto branch = createConversation(branchTitle);
+    Statement lineage(db, "UPDATE conversations SET source_run=?,preferred_preset=? WHERE id=?");
+    lineage.bind(1, completedRunId);
+    lineage.bind(2, source.string(3));
+    lineage.bind(3, branch);
+    lineage.next();
+
+    Statement prefix(db, "SELECT id,task FROM runs WHERE conversation=? AND rowid<=? ORDER BY rowid");
+    prefix.bind(1, sourceId);
+    prefix.bind(2, through);
+    QHash<QString, QString> copiedTasks;
+    while (prefix.next()) {
+        const auto sourceRun = prefix.string(0);
+        const auto sourceTask = prefix.string(1);
+        if (!copiedTasks.contains(sourceTask)) {
+            const auto copy = newId();
+            Statement task(db, R"sql(INSERT INTO tasks(id,conversation,prompt,provider,model,endpoint,mode,preset)
+                SELECT ?,?,prompt,provider,model,endpoint,mode,preset FROM tasks WHERE id=?)sql");
+            task.bind(1, copy);
+            task.bind(2, branch);
+            task.bind(3, sourceTask);
+            task.next();
+            Statement material(db, R"sql(INSERT INTO materials(task,id,name,content,sha256,allow_send,approved_endpoint)
+                SELECT ?,id,name,content,sha256,allow_send,approved_endpoint FROM materials WHERE task=? ORDER BY rowid)sql");
+            material.bind(1, copy);
+            material.bind(2, sourceTask);
+            material.next();
+            copiedTasks.insert(sourceTask, copy);
+        }
+        const auto runId = newId();
+        Statement run(db, R"sql(INSERT INTO runs(id,task,conversation,attempt,status,text)
+            SELECT ?,?,?,?,status,text FROM runs WHERE id=? AND status NOT IN ('running','cancelling'))sql");
+        run.bind(1, runId);
+        run.bind(2, copiedTasks.value(sourceTask));
+        run.bind(3, branch);
+        run.bind(4, newId());
+        run.bind(5, sourceRun);
+        run.next();
+        require(sqlite3_changes(db) == 1, "Branch prefix contains unfinished work");
+        // Copied approvals describe a settled action on the source Run. Keep
+        // that exact identity addressable even after several nested branches.
+        storeEvent(db, runId, QStringLiteral("branch_origin"), sourceRun);
+        Statement events(db, R"sql(INSERT INTO events(run,update_id,kind,text)
+            SELECT ?,update_id,kind,text FROM events WHERE run=? AND kind<>'branch_origin' ORDER BY seq)sql");
+        events.bind(1, runId);
+        events.bind(2, sourceRun);
+        events.next();
+    }
+    transaction.commit();
+    return branch;
+}
+
+HistoryAdmission HistoryStore::submit(const HistorySubmission& input)
+{
+    require(!input.requestKey.isEmpty() && !input.prompt.trimmed().isEmpty(), "Missing request key or prompt");
+    require(input.presetId.isEmpty() || input.mode == "agent", "Only Agent tasks select a preset");
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto hash = fingerprint(input);
+    QString conversation = input.conversationId;
+    if (conversation.isEmpty()) {
+        Statement previous(db, "SELECT conversation FROM first_submissions WHERE request_key=?");
+        previous.bind(1, input.requestKey);
+        if (previous.next()) {
+            conversation = previous.string(0);
+        } else {
+            auto title = input.prompt.simplified().left(64);
+            if (title.at(title.size() - 1).isHighSurrogate()) title.chop(1);
+            conversation = createConversation(title);
+            Statement link(db, "INSERT INTO first_submissions(request_key,conversation) VALUES(?,?)");
+            link.bind(1, input.requestKey);
+            link.bind(2, conversation);
+            link.next();
+        }
+    }
+    if (const auto known = previousAdmission(db, conversation, input.requestKey, hash)) return *known;
+    const auto taskId = newId();
+    Statement task(db, "INSERT INTO tasks(id,conversation,prompt,provider,model,endpoint,mode,preset) VALUES(?,?,?,?,?,?,?,?)");
+    task.bind(1, taskId);
+    task.bind(2, conversation);
+    task.bind(3, input.prompt);
+    task.bind(4, input.provider);
+    task.bind(5, input.model);
+    task.bind(6, input.endpoint);
+    task.bind(7, input.mode);
+    task.bind(8, input.presetId);
+    task.next();
+    if (!input.presetId.isEmpty()) setPreferredPreset(conversation, input.presetId);
+    for (const auto& material : input.materials) {
+        require(!material.allowModelSend || (!material.approvedEndpoint.isEmpty()
+                && material.approvedEndpoint == input.endpoint), "Material authorization refers to a different endpoint");
+        Statement snapshot(db, "INSERT INTO materials(task,id,name,content,sha256,allow_send,approved_endpoint)"
+                               " VALUES(?,?,?,?,?,?,?)");
+        snapshot.bind(1, taskId);
+        snapshot.bind(2, material.materialId.isEmpty() ? newId() : material.materialId);
+        snapshot.bind(3, material.name);
+        snapshot.bind(4, material.content);
+        snapshot.bind(5, digest(material.content));
+        snapshot.bind(6, qint64(material.allowModelSend));
+        snapshot.bind(7, material.approvedEndpoint);
+        snapshot.next();
+    }
+    const auto admitted = createRun(db, conversation, taskId, input.requestKey, hash);
+    transaction.commit();
+    return admitted;
+}
+
+HistoryAdmission HistoryStore::retry(const QString& taskId, const QString& requestKey)
+{
+    require(!requestKey.isEmpty(), "Missing retry request key");
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    Statement task(db, "SELECT conversation FROM tasks WHERE id=?");
+    task.bind(1, taskId);
+    require(task.next(), "Unknown task");
+    const auto conversation = task.string(0);
+    const auto hash = QByteArrayLiteral("retry:") + taskId.toUtf8();
+    if (const auto known = previousAdmission(db, conversation, requestKey, hash)) return *known;
+    const auto admitted = createRun(db, conversation, taskId, requestKey, hash);
+    transaction.commit();
+    return admitted;
+}
+
+bool HistoryStore::requestCancel(const QString& runId)
+{
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    Statement update(db, "UPDATE runs SET status='cancelling' WHERE id=? AND status='running'");
+    update.bind(1, runId);
+    update.next();
+    if (sqlite3_changes(db) == 0) return false;
+    storeEvent(db, runId, QStringLiteral("cancelling"), {});
+    transaction.commit();
+    return true;
+}
+
+bool HistoryStore::finish(const QString& runId, const QString& attemptId, HistoryOutcome outcome, const QString& text,
+                          const QStringList& references, const ModelUsage& usage)
+{
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const bool cancelled = outcome == HistoryOutcome::Cancelled;
+    const auto status = cancelled ? QStringLiteral("cancelled") :
+                        outcome == HistoryOutcome::Completed ? QStringLiteral("completed") : QStringLiteral("failed");
+    Statement update(db, "UPDATE runs SET status=?,text=? WHERE id=? AND attempt=?"
+                         " AND (status='running' OR (status='cancelling' AND ?))");
+    update.bind(1, status);
+    update.bind(2, text);
+    update.bind(3, runId);
+    update.bind(4, attemptId);
+    update.bind(5, qint64(cancelled));
+    update.next();
+    if (sqlite3_changes(db) == 0) return false;
+    require(usage.completedCalls >= 0 && usage.reportedCalls >= 0 && usage.reportedCalls <= usage.completedCalls
+            && usage.inputTokens >= 0 && usage.outputTokens >= 0 && usage.totalTokens >= usage.inputTokens
+            && usage.totalTokens - usage.inputTokens == usage.outputTokens
+            && (usage.reportedCalls > 0 || usage.totalTokens == 0), "Invalid model usage totals");
+    if (usage.completedCalls) {
+        Statement statement(db, "INSERT INTO run_usage(run,calls,reported,input_tokens,output_tokens,total_tokens)"
+                                " VALUES(?,?,?,?,?,?)");
+        statement.bind(1, runId);
+        statement.bind(2, usage.completedCalls);
+        statement.bind(3, usage.reportedCalls);
+        statement.bind(4, usage.inputTokens);
+        statement.bind(5, usage.outputTokens);
+        statement.bind(6, usage.totalTokens);
+        statement.next();
+        const QJsonObject summary{{"completedCalls", usage.completedCalls}, {"reportedCalls", usage.reportedCalls},
+                                  {"inputTokens", usage.inputTokens}, {"outputTokens", usage.outputTokens},
+                                  {"totalTokens", usage.totalTokens}};
+        storeEvent(db, runId, QStringLiteral("model_usage"), QString::fromUtf8(QJsonDocument(summary).toJson(QJsonDocument::Compact)));
+    }
+    require(outcome == HistoryOutcome::Completed || references.isEmpty(), "Only a completed report carries references");
+    QSet<QString> recorded;
+    for (const auto& id : references) {
+        if (recorded.contains(id)) continue;
+        Statement allowed(db, "SELECT 1 FROM materials m JOIN runs r ON r.task=m.task WHERE r.id=? AND m.id=?");
+        allowed.bind(1, runId);
+        allowed.bind(2, id);
+        require(allowed.next(), "Report references a material outside this task");
+        storeEvent(db, runId, QStringLiteral("reference"), id);
+        recorded.insert(id);
+    }
+    storeEvent(db, runId, status, text);
+    transaction.commit();
+    return true;
+}
+
+bool HistoryStore::appendPublicEvent(const QString& runId, const QString& updateId, const QString& kind, const QString& text)
+{
+    require(!updateId.isEmpty() && !kind.isEmpty(), "Public event requires kind and update identity");
+    static const QSet<QString> ownedKinds{"running", "cancelling", "cancelled", "completed",
+                                         "failed", "interrupted", "reference", "branch_origin", "model_usage"};
+    require(!ownedKinds.contains(kind), "Run transitions and report references must be committed by the history owner");
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    Statement existing(db, "SELECT kind,text FROM events WHERE run=? AND update_id=?");
+    existing.bind(1, runId);
+    existing.bind(2, updateId);
+    if (existing.next()) {
+        require(existing.string(0) == kind && existing.string(1) == text, "Conflicting public event identity");
+        return false;
+    }
+    Statement add(db, "INSERT INTO events(run,update_id,kind,text) SELECT id,?,?,? FROM runs"
+                      " WHERE id=? AND status IN ('running','cancelling')");
+    add.bind(1, updateId);
+    add.bind(2, kind);
+    add.bind(3, text);
+    add.bind(4, runId);
+    add.next();
+    const bool inserted = sqlite3_changes(db) == 1;
+    transaction.commit();
+    return inserted;
+}
+
+ConversationStatistics HistoryStore::statistics(const QString& conversationId) const
+{
+    Statement query(database_->handle, R"sql(
+        SELECT count(DISTINCT r.task), count(*), SUM(r.status='completed'),
+               SUM(u.calls),SUM(u.reported),SUM(u.input_tokens),SUM(u.output_tokens),SUM(u.total_tokens)
+        FROM runs r LEFT JOIN run_usage u ON r.id=u.run WHERE r.conversation=?)sql");
+    query.bind(1, conversationId);
+    require(query.next(), "Missing statistics row");
+    ConversationStatistics result;
+    result.tasks = query.number(0);
+    result.runs = query.number(1);
+    result.completedRuns = query.number(2);
+    result.usage.completedCalls = query.number(3);
+    result.usage.reportedCalls = query.number(4);
+    result.usage.inputTokens = query.number(5);
+    result.usage.outputTokens = query.number(6);
+    result.usage.totalTokens = query.number(7);
+    return result;
+}
+
+QVector<HistoryTurn> HistoryStore::turns(const QString& conversationId) const
+{
+    auto* db = database_->handle;
+    Statement query(db, R"sql(SELECT t.id,r.id,r.attempt,t.prompt,t.provider,t.model,t.endpoint,
+        r.status,r.text,t.mode,t.preset FROM runs r JOIN tasks t ON r.task=t.id WHERE r.conversation=? ORDER BY r.rowid)sql");
+    query.bind(1, conversationId);
+    QVector<HistoryTurn> result;
+    while (query.next()) {
+        HistoryTurn turn{query.string(0), query.string(1), query.string(2), query.string(3), query.string(4),
+                         query.string(5), query.string(6), query.string(7), query.string(8), {}, query.string(9), query.string(10)};
+        Statement materials(db, "SELECT name,content,allow_send,approved_endpoint,id,sha256 FROM materials"
+                                " WHERE task=? ORDER BY rowid");
+        materials.bind(1, turn.taskId);
+        while (materials.next()) {
+            turn.materials.push_back({materials.string(0), materials.bytes(1), materials.number(2) != 0,
+                                      materials.string(3), materials.string(4), materials.bytes(5)});
+        }
+        result.push_back(std::move(turn));
+    }
+    return result;
+}
+
+QVector<HistoryEvent> HistoryStore::eventsAfter(const QString& conversationId, qint64 cursor) const
+{
+    Statement query(database_->handle, R"sql(SELECT e.seq,r.task,r.id,e.kind,e.text FROM events e
+        JOIN runs r ON r.id=e.run WHERE r.conversation=? AND e.seq>? ORDER BY e.seq)sql");
+    query.bind(1, conversationId);
+    query.bind(2, cursor);
+    QVector<HistoryEvent> result;
+    while (query.next()) {
+        result.push_back({query.number(0), query.string(1), query.string(2), query.string(3), query.string(4)});
+    }
+    return result;
+}
+
+} // namespace loom_ai

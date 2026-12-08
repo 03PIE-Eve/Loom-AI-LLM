@@ -1,0 +1,93 @@
+#pragma once
+#include "../model_usage.hpp"
+
+#include <QByteArray>
+#include <QString>
+#include <QStringList>
+#include <QVector>
+#include <memory>
+
+namespace loom_ai {
+
+struct HistoryConversation {
+    QString id, title;
+    bool pinned = false;
+    bool archived = false;
+    QString sourceRunId;
+    QString preferredPreset;
+};
+
+struct HistoryMaterial {
+    QString name;
+    QByteArray content;
+    bool allowModelSend = false;
+    QString approvedEndpoint;
+    QString materialId;
+    QByteArray sha256;  // Lowercase hex, calculated by the store.
+};
+
+struct HistorySubmission {
+    QString conversationId, requestKey, prompt, provider, model, endpoint;
+    QVector<HistoryMaterial> materials;
+    QString mode = QStringLiteral("direct");
+    QString presetId;
+};
+
+struct HistoryAdmission {
+    QString taskId, runId, attemptId;
+    bool replayed = false;
+    QString conversationId;
+};
+
+struct HistoryTurn {
+    QString taskId, runId, attemptId, prompt, provider, model, endpoint, status, text;
+    QVector<HistoryMaterial> materials;
+    QString mode;
+    QString presetId;
+};
+
+struct HistoryEvent {
+    qint64 seq;
+    QString taskId, runId, kind, text;
+};
+
+enum class HistoryOutcome { Completed, Cancelled, Failed };
+
+struct ConversationStatistics {
+    qint64 tasks = 0, runs = 0, completedRuns = 0;
+    ModelUsage usage;
+};
+
+// Synchronous. Create, use and destroy on the controller's serial worker.
+// Storage, authorization metadata and admission errors throw std::runtime_error.
+class HistoryStore final {
+public:
+    explicit HistoryStore(const QString& directory);
+    ~HistoryStore();
+    HistoryStore(const HistoryStore&) = delete;
+    HistoryStore& operator=(const HistoryStore&) = delete;
+
+    QString createConversation(const QString& title);
+    QVector<HistoryConversation> conversations() const;
+    QVector<HistoryConversation> searchConversations(const QString& title, bool archived = false) const;
+    void renameConversation(const QString& id, const QString& title);
+    void setPinned(const QString& id, bool pinned);
+    void setArchived(const QString& id, bool archived);
+    void setPreferredPreset(const QString& id, const QString& presetId);
+    QString branchFrom(const QString& completedRunId, const QString& title = {});
+    HistoryAdmission submit(const HistorySubmission& submission);
+    HistoryAdmission retry(const QString& taskId, const QString& requestKey);
+    bool requestCancel(const QString& runId);
+    bool finish(const QString& runId, const QString& attemptId, HistoryOutcome outcome, const QString& text,
+                const QStringList& references = {}, const ModelUsage& usage = {});
+    ConversationStatistics statistics(const QString& conversationId) const;
+    bool appendPublicEvent(const QString& runId, const QString& updateId, const QString& kind, const QString& text);
+    QVector<HistoryTurn> turns(const QString& conversationId) const;
+    QVector<HistoryEvent> eventsAfter(const QString& conversationId, qint64 cursor) const;
+
+private:
+    struct Database;
+    std::unique_ptr<Database> database_;
+};
+
+} // namespace loom_ai

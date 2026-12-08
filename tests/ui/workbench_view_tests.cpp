@@ -1,0 +1,372 @@
+#include "workbench_view.hpp"
+
+#include <QApplication>
+#include <QAction>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QFileDialog>
+#include <QFile>
+#include <QInputDialog>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMetaObject>
+#include <QMenu>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QToolButton>
+#include <QTemporaryDir>
+#include <QTextBrowser>
+#include <QShortcut>
+
+#include <cstdlib>
+#include <iostream>
+
+using namespace loom::ai::ui;
+
+namespace {
+
+void require(bool condition, const char* description)
+{
+    if (condition) return;
+    std::cerr << description << '\n';
+    std::exit(EXIT_FAILURE);
+}
+
+template<class T>
+T* item(const QObject& owner, const char* name)
+{
+    auto* found = owner.findChild<T*>(QString::fromLatin1(name));
+    require(found != nullptr, name);
+    return found;
+}
+
+void composerFlow(WorkbenchView& view)
+{
+    view.setModelSettings({QStringLiteral("replay"), {}, {}, false});
+    auto* prompt = item<QPlainTextEdit>(view, "loomAiPrompt");
+    auto* send = item<QPushButton>(view, "loomAiSend");
+    auto* stop = item<QPushButton>(view, "loomAiStop");
+    auto* list = item<QListWidget>(view, "loomAiSessions");
+    auto* mode = item<QComboBox>(view, "loomAiMode");
+    auto* newSession = item<QPushButton>(view, "loomAiNew");
+    auto* history = item<QPushButton>(view, "loomAiOpenHistory");
+    int newCount = 0;
+    int stopCount = 0;
+    int sendCount = 0;
+    int historyCount = 0;
+    QString selected;
+    QString submitted;
+    QString token;
+    QString attached;
+    bool allowed = false;
+    bool enhanced = true;
+    QObject calls;
+    QObject::connect(&view, &WorkbenchView::newSessionRequested, &calls, [&] { ++newCount; });
+    QObject::connect(&view, &WorkbenchView::stopRequested, &calls, [&] { ++stopCount; });
+    QObject::connect(&view, &WorkbenchView::openHistoryRequested, &calls, [&] { ++historyCount; });
+    QObject::connect(&view, &WorkbenchView::sessionRequested, &calls, [&](const QString& id) { selected = id; });
+    QObject::connect(&view, &WorkbenchView::sendRequested, &calls,
+        [&](const QString& text, const QString& path, bool allow, bool agent, const QString& id) {
+            ++sendCount;
+            submitted = text;
+            attached = path;
+            allowed = allow;
+            enhanced = agent;
+            token = id;
+        });
+
+    view.setHistoryRequired(true);
+    require(!newSession->isEnabled() && !prompt->isEnabled(), "history gates composer");
+    history->click();
+    require(historyCount == 1, "open history sends one request");
+    view.setHistoryRequired(false);
+    newSession->click();
+    require(newCount == 1 && history->isHidden(), "new conversation enabled after history opens");
+    const QVector<SessionSummary> sessions{
+        {QStringLiteral("one"), QStringLiteral("First")},
+        {QStringLiteral("two"), QStringLiteral("Second")}};
+    view.setSessions(sessions, QStringLiteral("one"));
+    prompt->setPlainText(QStringLiteral(" first question "));
+    require(send->isEnabled() && !mode->isEnabled(), "pure Q&A without Agent");
+    send->click();
+    require(sendCount == 1 && submitted == QStringLiteral("first question") && !enhanced,
+        "plain prompt sent on the direct route");
+    require(!prompt->toPlainText().isEmpty(), "rejected or pending send keeps the draft");
+    view.acceptSend("one", token);
+    require(prompt->toPlainText().isEmpty() && !send->isEnabled(), "accepted send clears the draft");
+
+    prompt->setPlainText(QStringLiteral("draft in first session"));
+    list->setCurrentRow(1);
+    require(selected == QStringLiteral("two"), "sidebar signals selection");
+    view.setSessions(sessions, QStringLiteral("two"));
+    require(prompt->toPlainText().isEmpty(), "next session owns its own draft");
+    view.setSessions(sessions, QStringLiteral("one"));
+    require(prompt->toPlainText() == QStringLiteral("draft in first session"), "return restores the draft");
+    view.setRunState(true);
+    require(send->isHidden() && !stop->isHidden(), "running replaces send with stop");
+    stop->click();
+    require(stopCount == 1, "stop signals controller");
+    view.setRunState(true, true);
+    require(!stop->isEnabled(), "stopping is a distinct intermediate state");
+    view.setRunState(false);
+
+    item<QPushButton>(view, "loomAiAddMaterial")->click();
+    auto* picker = view.findChild<QFileDialog*>();
+    require(picker != nullptr, "open text material chooser");
+    const auto path = QStringLiteral("D:/work/example.md");
+    require(QMetaObject::invokeMethod(picker, "fileSelected", Qt::DirectConnection, Q_ARG(QString, path)),
+        "selected path enters the current draft");
+    picker->reject();
+    auto* consent = item<QCheckBox>(view, "loomAiAllowMaterialUpload");
+    require(consent->isHidden() && send->isEnabled(), "offline attachment does not need upload approval");
+    send->click();
+    require(sendCount == 2 && attached == path && !allowed, "offline send passes only the selected path");
+    view.setModelSettings({QStringLiteral("vllm"), QStringLiteral("example-chat"),
+        QStringLiteral("http://127.0.0.1:8000/v1/chat/completions"), false});
+    require(!consent->isHidden() && !send->isEnabled(), "remote attachment requires explicit confirmation");
+    require(consent->text().contains(QStringLiteral("127.0.0.1:8000")), "upload displays the target endpoint");
+    consent->click();
+    view.setAgentAvailable(true);
+    mode->setCurrentIndex(1);
+    send->click();
+    require(sendCount == 3 && attached == path && allowed && enhanced, "attach, consent, and Agent selection carried through");
+    view.setAgentAvailable(false);
+    require(mode->currentIndex() == 0 && !mode->isEnabled(), "lost capabilities return to direct Q&A");
+    view.setModelSettings({QStringLiteral("vllm"), QStringLiteral("example-chat"),
+        QStringLiteral("http://127.0.0.1:8010/v1/chat/completions"), false});
+    require(!send->isEnabled() && !consent->isChecked(), "changing route invalidates old upload confirmation");
+}
+
+void overlappingSends(WorkbenchView& view)
+{
+    QObject owner;
+    QString id;
+    int sent = 0;
+    QObject::connect(&view, &WorkbenchView::sendRequested, &owner,
+        [&](const QString&, const QString&, bool, bool, const QString& token) { id = token; ++sent; });
+    auto* prompt = item<QPlainTextEdit>(view, "loomAiPrompt");
+    auto* send = item<QPushButton>(view, "loomAiSend");
+    const QVector<SessionSummary> sessions{{"a", "A"}, {"b", "B"}};
+    view.setSessions(sessions, "a");
+    prompt->setPlainText("message in A");
+    view.setHistoryLoading(true);
+    require(!send->isEnabled() && prompt->isEnabled(), "loading keeps draft editable");
+    auto* shortcut = prompt->findChild<QShortcut*>();
+    require(shortcut && QMetaObject::invokeMethod(shortcut, "activated"), "trigger send shortcut");
+    require(sent == 0, "shortcut cannot submit while history is loading");
+    view.setHistoryLoading(false);
+    send->click();
+    const auto first = id;
+    view.setSessions(sessions, "b");
+    prompt->setPlainText("message in B");
+    send->click();
+    const auto second = id;
+    require(first != second && sent == 2, "submissions receive separate identities");
+    view.acceptSend("a", first);
+    require(prompt->toPlainText() == "message in B", "ack for A preserves active B");
+    prompt->setPlainText("edit"); prompt->setPlainText("message in B");
+    view.acceptSend("b", second);
+    require(prompt->toPlainText() == "message in B", "new edits survive even with equal text");
+    view.setSessions(sessions, "a");
+    require(prompt->toPlainText().isEmpty(), "inactive accepted draft was cleared");
+    view.setSessions(sessions, "b");
+    send->click();
+    view.rejectSend("b", id);
+    view.acceptSend("b", id);
+    require(prompt->toPlainText() == "message in B", "failed admission retains the draft");
+}
+
+void catalogActions(WorkbenchView& view)
+{
+    QObject owner;
+    QString title, pinned, archived, renamed, branch, retry;
+    bool showArchive = false;
+    QObject::connect(&view, &WorkbenchView::catalogFilterRequested, &owner, [&](const QString& q, bool a) { title=q; showArchive=a; });
+    QObject::connect(&view, &WorkbenchView::pinSessionRequested, &owner, [&](const QString& id, bool on) { if (!on) pinned=id; });
+    QObject::connect(&view, &WorkbenchView::archiveSessionRequested, &owner, [&](const QString& id, bool on) { if (!on) archived=id; });
+    QObject::connect(&view, &WorkbenchView::renameSessionRequested, &owner, [&](const QString& id, const QString& t) { renamed=id+t; });
+    QObject::connect(&view, &WorkbenchView::branchRequested, &owner, [&](const QString& id) { branch=id; });
+    QObject::connect(&view, &WorkbenchView::retryRequested, &owner, [&](const QString& id) { retry=id; });
+    item<QLineEdit>(view,"loomAiCatalogSearch")->setText("%find_");
+    item<QCheckBox>(view,"loomAiCatalogArchived")->click();
+    require(title == "%find_" && showArchive, "filter keeps literal title and archive selection");
+    view.setSessions({{"id","Old",false,true,true}}, "id");
+    auto* list = item<QListWidget>(view, "loomAiSessions");
+    auto context = [&] {
+        QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+        const auto p = list->visualItemRect(list->item(0)).center();
+        QMetaObject::invokeMethod(list,"customContextMenuRequested",Q_ARG(QPoint,p));
+        return view.findChild<QMenu*>();
+    };
+    auto* menu = context();
+    require(menu != nullptr,"catalog context menu");
+    item<QAction>(*menu,"loomAiPin")->trigger();
+    item<QAction>(*menu,"loomAiArchive")->trigger();
+    item<QAction>(*menu,"loomAiRename")->trigger();
+    menu->close();
+    auto* input=item<QInputDialog>(view,"loomAiRenameDialog");
+    input->setTextValue("New"); input->accept();
+    require(renamed == "idNew" && archived == "id" && pinned == "id","catalog mutations target stored row");
+    view.setTranscript({{Message::Kind::Assistant,"done",{},{},"run"}, {Message::Kind::System,"interrupted",{}, {}, {}, "task"}});
+    item<QPushButton>(view,"loomAiBranch")->click();
+    item<QPushButton>(view,"loomAiRetry")->click();
+    require(branch=="run" && retry=="task","branch and retry carry durable identifiers");
+}
+
+void reportExport(WorkbenchView& view)
+{
+    const auto answer = QStringLiteral("# 已完成\n\n正文");
+    view.setTranscript({{Message::Kind::Assistant, answer, {}, {{"原稿.md","PRIVATE SNAPSHOT","M123"}}}}, "draft content");
+    item<QPushButton>(view,"loomAiReport")->click();
+    auto* report = item<QDialog>(view,"loomAiReportPreview");
+    require(report->findChild<QTextBrowser*>()->toPlainText().contains("M123"),"report contains reference identifier");
+    QTemporaryDir temp;
+    require(temp.isValid(),"temporary export directory");
+    auto selectPath = [&](const QString& path) {
+        item<QPushButton>(*report,"loomAiExport")->click();
+        auto* picker = item<QFileDialog>(*report,"loomAiExportPath");
+        require(picker->acceptMode() == QFileDialog::AcceptSave,"save picker requires user path");
+        QMetaObject::invokeMethod(picker,"fileSelected",Qt::DirectConnection,Q_ARG(QString,path));
+        picker->reject();
+        QApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
+    };
+    selectPath(temp.filePath("missing-parent/output.md"));
+    require(item<QLabel>(*report,"loomAiExportStatus")->text().contains(QStringLiteral("失败")),"export failure remains retryable");
+    const auto path = temp.filePath("report.md");
+    selectPath(path);
+    QFile saved(path);
+    require(saved.open(QIODevice::ReadOnly),"report created");
+    const auto md=QString::fromUtf8(saved.readAll());
+    require(md.startsWith(answer) && md.contains("M123") && md.contains(QStringLiteral("原稿.md"))
+        && !md.contains("PRIVATE SNAPSHOT") && !md.contains("draft content"),"export contains durable text and citations");
+    report->reject();
+}
+
+void transcriptAndApproval(WorkbenchView& view)
+{
+    view.setTranscript({
+        {Message::Kind::User, QStringLiteral("Summarize this material."), {}, {}},
+        {Message::Kind::Tool, QStringLiteral("Read selected document"), QStringLiteral("Read-only tool detail"), {}},
+        {Message::Kind::Assistant, QStringLiteral("**Summary**"), {}, {{QStringLiteral("Source"), QStringLiteral("Excerpt")}}}
+    }, QStringLiteral("Streaming…"));
+    auto* stream = item<QLabel>(view, "loomAiStreamDraft");
+    require(!stream->isHidden() && !stream->text().isEmpty(), "temporary answer is visible");
+    view.setTranscript({
+        {Message::Kind::User, QStringLiteral("Summarize this material."), {}, {}},
+        {Message::Kind::Tool, QStringLiteral("Read selected document"), QStringLiteral("Read-only tool detail"), {}},
+        {Message::Kind::Assistant, QStringLiteral("**Summary**"), {}, {{QStringLiteral("Source"), QStringLiteral("Excerpt")}}}
+    });
+    require(stream->isHidden() && stream->text().isEmpty(), "settling clears the temporary stream");
+    auto* tool = item<QToolButton>(view, "loomAiToolProcess");
+    tool->click();
+    require(tool->isChecked() && tool->arrowType() == Qt::DownArrow, "tool progress can be disclosed");
+    item<QPushButton>(view, "loomAiReference")->click();
+    auto* preview = view.findChild<QDialog*>();
+    require(preview && preview->windowTitle() == QStringLiteral("Source")
+        && preview->findChild<QPlainTextEdit*>()->isReadOnly(),
+        "reference opens a read-only excerpt");
+    preview->reject();
+
+    QString approved;
+    bool allow = false;
+    QObject calls;
+    QObject::connect(&view, &WorkbenchView::approvalRequested, &calls,
+        [&](const QString& id, bool decision) { approved = id; allow = decision; });
+    view.setApproval({QStringLiteral("approval-1"), QStringLiteral("Read this file?"), QStringLiteral("Selected scope")});
+    auto* card = item<QFrame>(view, "loomAiApproval");
+    require(!card->isHidden(), "approval supplied by the executor shows inline");
+    item<QPushButton>(view, "loomAiAllow")->click();
+    require(approved == QStringLiteral("approval-1") && allow, "answer carries the current approval identifier");
+    view.setApproval({});
+    require(card->isHidden(), "cleared request disappears");
+}
+
+void modelSettingsFlow(WorkbenchView& view)
+{
+    const auto id = QStringLiteral("example-chat");
+    const auto endpoint = QStringLiteral("http://127.0.0.1:8000/v1/chat/completions");
+    view.setModelSettings({QStringLiteral("vllm"), id, endpoint, true});
+    item<QPushButton>(view, "loomAiModel")->click();
+    auto* dialog = item<QDialog>(view, "loomAiModelSettings");
+    auto* field = item<QLineEdit>(*dialog, "loomAiApiKey");
+    require(field->text().isEmpty() && field->echoMode() == QLineEdit::Password,
+        "a saved credential is never returned and entry is masked");
+    bool saved = false;
+    QObject calls;
+    QObject::connect(&view, &WorkbenchView::modelSettingsRequested, &calls,
+        [&](const QString& provider, const QString& model, const QString& url, const QString& key, bool clear) {
+            saved = provider == QStringLiteral("vllm") && model == id && url == endpoint
+                && key == QStringLiteral("test-value") && !clear;
+        });
+    field->setText(QStringLiteral("test-value"));
+    item<QDialogButtonBox>(*dialog, "loomAiModelActions")->button(QDialogButtonBox::Save)->click();
+    require(saved && field->text().isEmpty(), "save hands credential to controller then clears its widget");
+}
+
+void presetFlow(WorkbenchView& view)
+{
+    const QVector<SessionSummary> sessions{{"a", "A"}, {"b", "B"}};
+    const QVector<PresetChoice> choices{{"materials","Materials"}, {"analysis","Messages"}};
+    view.setSessions(sessions,"a");
+    view.setAgentAvailable(true);
+    view.setModelSettings({"replay",{}, {},false});
+    auto* mode = item<QComboBox>(view,"loomAiMode");
+    auto* preset = item<QComboBox>(view,"loomAiAgentPreset");
+    auto* prompt = item<QPlainTextEdit>(view,"loomAiPrompt");
+    auto* send = item<QPushButton>(view,"loomAiSend");
+    QString conversation, selected, submitted;
+    QObject owner;
+    QObject::connect(&view,&WorkbenchView::presetRequested,&owner,[&](const QString& id,const QString& value){
+        conversation=id; selected=value;
+    });
+    QObject::connect(&view,&WorkbenchView::sendRequested,&owner,
+        [&](const QString&,const QString&,bool,bool,const QString&,const QString& value){submitted=value;});
+    view.setPresets(choices,"analysis");
+    mode->setCurrentIndex(1);
+    require(!preset->isHidden() && preset->currentData()=="analysis" && selected.isEmpty(),"saved selection restored silently");
+    prompt->setPlainText("Analyze");
+    send->click();
+    require(submitted=="analysis","Run captures selected policy");
+    preset->setCurrentIndex(0);
+    QMetaObject::invokeMethod(preset,"activated",Q_ARG(int,0));
+    require(conversation=="a" && selected=="materials","selected policy targets originating session");
+    view.setRunState(true);
+    require(!preset->isEnabled(),"in-flight Run keeps accepted policy");
+    view.setRunState(false);
+    view.setSessions(sessions,"b");
+    view.setPresets({},"analysis");
+    prompt->setPlainText("Hi");
+    require(!send->isEnabled(),"missing optional port does not silently substitute saved policy");
+    mode->setCurrentIndex(0);
+    require(send->isEnabled() && preset->isHidden(),"direct Q&A remains available with stale policy");
+    send->click();
+    require(submitted.isEmpty(),"direct run carries no Agent preset");
+    view.setPresets({},{});
+    mode->setCurrentIndex(1);
+    require(preset->isHidden() && send->isEnabled(),"legacy Agent without optional interface is usable");
+}
+
+} // namespace
+
+int main(int argc, char* argv[])
+{
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+    QApplication app(argc, argv);
+    WorkbenchView view;
+    view.resize(980, 660);
+    view.show();
+    composerFlow(view);
+    overlappingSends(view);
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    transcriptAndApproval(view);
+    reportExport(view);
+    catalogActions(view);
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    modelSettingsFlow(view);
+    presetFlow(view);
+    std::cout << "workbench interactions passed\n";
+    return EXIT_SUCCESS;
+}

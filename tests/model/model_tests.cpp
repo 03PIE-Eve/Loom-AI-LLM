@@ -1,0 +1,173 @@
+#include "model_gateway.hpp"
+#include "stream_decoder.hpp"
+#include <QCoreApplication>
+#include <QDebug>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QUuid>
+#include <atomic>
+#include <future>
+
+using namespace loom_ai;
+#define VERIFY(condition) do { if (!(condition)) { qCritical() << __LINE__ << #condition; return false; } } while (false)
+
+static bool direct()
+{
+    ModelRequest request;
+    request.messages.append({"user", QStringLiteral("设计问题")});
+    request.materials.append({"design", "sample", false});
+    int deltas = 0;
+    const auto count = [&](const QString&) { ++deltas; };
+    VERIFY(runModel(request, {}, count).status == ModelStatus::Failed);
+    VERIFY(deltas == 0);
+    request.materials.first().allowModelSend = true;
+    QString chunks;
+    auto result = runModel(request, {}, [&](const QString& part) { chunks += part; });
+    VERIFY(result.status == ModelStatus::Completed && result.text == chunks);
+    VERIFY(chunks.contains("sample") && result.toolCalls.isEmpty());
+
+    result = runModel(request, [&] { return deltas == 1; }, count);
+    VERIFY(result.status == ModelStatus::Cancelled && deltas == 1);
+    VERIFY(runModel(request, {}, {}).status == ModelStatus::Completed);
+    VERIFY(runModel(request, [] { return true; }, count).status == ModelStatus::Cancelled);
+    VERIFY(deltas == 1);
+    return true;
+}
+
+static bool permissions()
+{
+    ModelRequest request;
+    request.config = {ModelProvider::Vllm, "configured", defaultVllmEndpoint()};
+    request.messages.append({"user", "hi"});
+    auto result = runModel(request, {}, {});
+    VERIFY(result.status == ModelStatus::Failed && result.error.contains("approved"));
+    request.approvedEndpoint = QUrl("https://other.invalid/chat/completions");
+    VERIFY(runModel(request, {}, {}).error.contains("approved"));
+    request.approvedEndpoint = request.config.endpoint;
+    request.materials.append({"private", "PRIVATE-CONTENT", false});
+    result = runModel(request, {}, {});
+    VERIFY(result.status == ModelStatus::Failed && result.error.contains("Material"));
+    VERIFY(!result.error.contains("PRIVATE-CONTENT"));
+    request.config.endpoint = QUrl("http://not-local.invalid/chat/completions");
+    request.approvedEndpoint = request.config.endpoint;
+    VERIFY(runModel(request, {}, {}).error.contains("approved"));
+    VERIFY(!saveModelCredential(request.config.endpoint, "invalid").isEmpty());
+    VERIFY(!saveModelCredential(defaultVllmEndpoint(), "line\nbreak").isEmpty());
+    VERIFY(isLocalModelEndpoint(defaultVllmEndpoint()) && isLocalModelEndpoint(QUrl("https://localhost/v1/chat/completions")));
+    VERIFY(isLocalModelEndpoint(QUrl("http://[::1]/v1/chat/completions")) && isLocalModelEndpoint(QUrl("http://127.1.2.3/test")));
+    VERIFY(!isLocalModelEndpoint(QUrl("http://127.0.0.1.evil.invalid/v1/chat/completions")));
+    VERIFY(!isLocalModelEndpoint(QUrl("http://localhost@other.invalid/v1/chat/completions")));
+    VERIFY(!isLocalModelEndpoint(QUrl("http://localhost/v1/chat/completions?url=foo")));
+    return true;
+}
+
+static bool independentCalls()
+{
+    ModelRequest first, second;
+    first.messages.append({"user", "first question"});
+    second.messages.append({"user", "second question"});
+    std::atomic<bool> stop{false};
+    std::promise<void> started;
+    std::promise<void> resume;
+    auto released = resume.get_future();
+    auto cancelled = std::async(std::launch::async, [&] {
+        bool signaled = false;
+        return runModel(first, [&] { return stop.load(); }, [&](const QString&) {
+            if (!signaled) { signaled = true; started.set_value(); released.wait(); }
+        });
+    });
+    started.get_future().wait();
+    auto completed = std::async(std::launch::async, [&] { return runModel(second, {}, {}); });
+    stop.store(true);
+    resume.set_value();
+    VERIFY(cancelled.get().status == ModelStatus::Cancelled);
+    const auto answer = completed.get();
+    VERIFY(answer.status == ModelStatus::Completed && answer.text.contains("second question"));
+    return true;
+}
+
+static bool credentialScope()
+{
+    const auto path = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    const QUrl a(QStringLiteral("http://127.0.0.1/%1/a").arg(path));
+    const QUrl b(QStringLiteral("http://127.0.0.1/%1/b").arg(path));
+    struct Clean { QUrl endpoint; ~Clean() { clearModelCredential(endpoint); } } clean{a};
+    VERIFY(!hasModelCredential(a) && !hasModelCredential(b));
+    VERIFY(saveModelCredential(a, "offline-test-token").isEmpty());
+    VERIFY(hasModelCredential(a) && !hasModelCredential(b));
+    VERIFY(clearModelCredential(b).isEmpty() && hasModelCredential(a));
+    VERIFY(clearModelCredential(a).isEmpty() && !hasModelCredential(a));
+    return true;
+}
+
+static bool tools()
+{
+    ModelRequest request;
+    request.messages.append({"user", "Summarize a material"});
+    request.materialIds << "m-1";
+    VERIFY(runModel(request, {}, {}).toolCalls.isEmpty());
+    request.tools.append(QJsonObject{{"type", "function"}, {"function", QJsonObject{{"name", "read_material"}}}});
+    const auto result = runModel(request, {}, {});
+    VERIFY(result.status == ModelStatus::Completed && result.toolCalls.size() == 1);
+    auto call = result.toolCalls.first().toObject();
+    auto fn = call["function"].toObject();
+    VERIFY(fn["name"] == "read_material");
+    VERIFY(QJsonDocument::fromJson(fn["arguments"].toString().toUtf8()).object()["materialId"] == "m-1");
+    request.messages.append({"assistant", {}, {}, result.toolCalls});
+    request.messages.append({"tool", "evidence", call["id"].toString(), {}});
+    const auto answer = runModel(request, {}, {});
+    VERIFY(answer.status == ModelStatus::Completed && answer.text.contains("evidence") && answer.toolCalls.isEmpty());
+    return true;
+}
+
+static bool sse()
+{
+    QByteArray data = ": keepalive\r\n\r\ndata: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"";
+    data += QStringLiteral("材料").toUtf8();
+    data += "\"}}]}\r\n\r\n";
+    data += R"(data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call1","type":"function","function":{"name":"read_material","arguments":"{\"ma"}}]}}]})";
+    data += "\n\n";
+    data += R"(data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"terialId\":\"m-1\"}"}}]},"finish_reason":"tool_calls"}]})";
+    data += "\n\ndata: [DONE]\n\n";
+    QString chunks;
+    detail::StreamDecoder decoder([&](const QString& v) { chunks += v; });
+    for (char byte : data) VERIFY(decoder.consume(QByteArray(1, byte)));
+    auto res = decoder.result();
+    VERIFY(decoder.finished() && res.status == ModelStatus::Completed);
+    VERIFY(res.text == QStringLiteral("材料") && res.text == chunks && res.toolCalls.size() == 1);
+    const auto function = res.toolCalls.first().toObject()["function"].toObject();
+    VERIFY(function["arguments"] == QStringLiteral("{\"materialId\":\"m-1\"}"));
+    VERIFY(!res.usage);
+    const QByteArray body = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}],\"usage\":null}\n\n";
+    const QByteArray usage = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":13,\"completion_tokens\":4,\"total_tokens\":17}}\n\n";
+    const QByteArray end = "data: [DONE]\n\n";
+    detail::StreamDecoder counted({});
+    VERIFY(counted.consume(body + usage + usage + end));
+    VERIFY(counted.result().usage && counted.result().usage->inputTokens == 13 && counted.result().usage->totalTokens == 17);
+    for (const auto& badUsage : {QByteArray("-1"), QByteArray("2.5"), QByteArray("null"), QByteArray("\"4\""), QByteArray("3")}) {
+        detail::StreamDecoder invalid({});
+        auto malformed = usage;
+        malformed.replace("\"completion_tokens\":4", "\"completion_tokens\":" + badUsage);
+        VERIFY(invalid.consume(body + malformed + end));
+        VERIFY(invalid.result().status == ModelStatus::Completed && !invalid.result().usage);
+    }
+    detail::StreamDecoder cut({});
+    VERIFY(cut.consume(body + usage) && !cut.result().usage && cut.result().status == ModelStatus::Failed);
+    detail::StreamDecoder truncated({});
+    VERIFY(truncated.consume("data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\n"));
+    VERIFY(truncated.result().status == ModelStatus::Failed);
+    detail::StreamDecoder bad({});
+    VERIFY(!bad.consume("data: {\"error\":{\"message\":\"PRIVATE\"}}\n\n"));
+    VERIFY(!bad.result().error.contains("PRIVATE"));
+    detail::StreamDecoder empty({});
+    VERIFY(empty.consume("data: [DONE]\n\n") && empty.result().status == ModelStatus::Failed);
+    detail::StreamDecoder limited({});
+    VERIFY(!limited.consume("data: {\"choices\":[{\"finish_reason\":\"length\",\"delta\":{}}]}\n\n"));
+    return true;
+}
+
+int main(int argc, char** argv)
+{
+    QCoreApplication app(argc, argv);
+    return direct() && permissions() && credentialScope() && independentCalls() && tools() && sse() ? 0 : 1;
+}

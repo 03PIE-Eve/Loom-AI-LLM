@@ -1,0 +1,117 @@
+#include "model_dispatch.hpp"
+#include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QElapsedTimer>
+#include <QDebug>
+#include <QThread>
+#include <atomic>
+#include <stdexcept>
+
+using namespace loom_ai;
+using namespace loom_ai::ports;
+namespace pr = plugin_runtime;
+#define CHECK(x) do { if (!(x)) throw std::runtime_error(#x); } while (false)
+
+template<class T> static void wait(T ready)
+{
+    QElapsedTimer timer;
+    timer.start();
+    while (!ready() && timer.elapsed() < 3000) {
+        QCoreApplication::processEvents();
+        QThread::msleep(1);
+    }
+    CHECK(ready());
+}
+
+static void materials(bool allow)
+{
+    const QByteArray bytes("snapshot body");
+    Material mat{"M", "readme.md", bytes, QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()};
+    ModelRequest baseline;
+    baseline.config = {ModelProvider::Vllm, "test", defaultVllmEndpoint()};
+    baseline.approvedEndpoint = baseline.config.endpoint;
+    baseline.messages = {{"user", "analyze"}};
+    baseline.materialIds = QStringList{"M"};
+    QJsonObject function{{"name", "read_material"}, {"arguments", "{\"materialId\":\"M\"}"}};
+    QJsonObject call{{"type", "function"}, {"id","call-1"}, {"function",function}};
+    std::atomic<int> invoked{0};
+    // An in-memory provider records exactly what the remote transport would see.
+    ModelDispatch dispatch([&](const ModelRequest& req, const Cancelled&, const TextDelta& delta) -> ModelResult {
+        ++invoked;
+        if (req.messages.last().role == "user") return {ModelStatus::Completed, {}, {}, {call}, TokenCounts{10, 4, 14}};
+        if (req.messages.last().content != "snapshot body") return {ModelStatus::Failed, "Wrong material"};
+        delta("report");
+        return {ModelStatus::Completed, {}, "report", {}};
+    }, nullptr);
+    dispatch.admit("run", baseline, {mat}, allow ? QSet<QString>{"M"} : QSet<QString>{}, {});
+    ModelStep step{"run", {}, {{"read_material", "g1", {{"name", "read_material"}}}}, {}, {}};
+    auto output = std::make_shared<ModelReply>();
+    auto spoof = step;
+    spoof.continuation = {QJsonObject{{"role", "assistant"}, {"content","private"}}};
+    CHECK(!dispatch.generate(spoof, {}, output).tryResult()->hasValue() && invoked == 0);
+    auto task = dispatch.generate(step, {}, output);
+    wait([&] { return task.isReady(); });
+    CHECK(task.tryResult()->hasValue() && invoked == 1);
+    QJsonObject assistant{{"role", "assistant"}, {"content", output->text}, {"tool_calls", output->toolCalls}};
+    QJsonObject result{{"role","tool"}, {"tool_call_id","call-1"}, {"content","snapshot body"}};
+    step.continuation = {assistant, result};
+    step.referencedMaterials = QStringList{"M"};
+
+    auto forged = step;
+    auto message = result; message["content"] = "unknown private bytes";
+    forged.continuation = {assistant, message};
+    CHECK(!dispatch.generate(forged, {}, output).tryResult()->hasValue() && invoked == 1);
+    message = assistant; message["content"] = "sensitive assistant history";
+    forged.continuation = {message, result};
+    CHECK(!dispatch.generate(forged, {}, output).tryResult()->hasValue() && invoked == 1);
+    forged = step; forged.referencedMaterials.clear();
+    CHECK(!dispatch.generate(forged, {}, output).tryResult()->hasValue() && invoked == 1);
+    bool owner = false;
+    task = dispatch.generate(step, [&](const QString& part) {
+        owner = QThread::currentThread() == dispatch.thread() && part == "report";
+    }, output);
+    wait([&] { return task.isReady(); });
+    CHECK(task.tryResult()->hasValue() == allow);
+    CHECK(invoked == (allow ? 2 : 1));
+    CHECK(owner == allow);
+    if (allow) CHECK(output->text == "report");
+    const auto counts = dispatch.usage("run");
+    CHECK(counts.completedCalls == (allow ? 2 : 1) && counts.reportedCalls == 1 &&
+          counts.inputTokens == 10 && counts.outputTokens == 4 && counts.totalTokens == 14);
+    dispatch.release("run");
+    CHECK(!dispatch.generate(step, {}, output).tryResult()->hasValue());
+}
+
+static void concurrent()
+{
+    ModelDispatch dispatch;
+    ModelRequest request;
+    request.messages = {{"user", QString(100, 'A')}};
+    dispatch.admit("a", request, {}, {}, {});
+    request.messages = {{"user", "second"}};
+    dispatch.admit("b", request, {}, {}, {});
+    auto a = std::make_shared<ModelReply>();
+    auto b = std::make_shared<ModelReply>();
+    int deltas = 0;
+    auto one = dispatch.generate({"a"}, [&](const QString&) { ++deltas; dispatch.release("a"); }, a);
+    CHECK(!dispatch.generate({"a"}, {}, a).tryResult()->hasValue());
+    QString content;
+    auto two = dispatch.generate({"b"}, [&](const QString& text) { content += text; }, b);
+    wait([&] { return one.isReady() && two.isReady(); });
+    CHECK(deltas == 1 && one.tryResult()->error().code == pr::ErrorCode::OperationCancelled);
+    CHECK(two.tryResult()->hasValue() && content == b->text && content.contains("second"));
+
+    dispatch.admit("c", request, {}, {}, {});
+    auto three = dispatch.generate({"c"}, {}, b);
+    auto stopped = dispatch.shutdown();
+    wait([&] { return stopped.isReady() && three.isReady(); });
+    CHECK(stopped.tryResult()->hasValue() && three.tryResult()->error().code == pr::ErrorCode::OperationCancelled);
+}
+
+int main(int argc, char** argv)
+{
+    QCoreApplication app(argc, argv);
+    try { materials(false); materials(true); concurrent(); }
+    catch (const std::exception& ex) { qCritical() << ex.what(); return 1; }
+    return 0;
+}

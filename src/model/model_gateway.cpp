@@ -1,0 +1,121 @@
+#include "model_gateway.hpp"
+#include "transport.hpp"
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QThread>
+
+namespace loom_ai {
+namespace {
+
+ModelResult failure(const QString& why) { return {ModelStatus::Failed, why, {}, {}}; }
+
+QJsonObject functionCall(const QString& materialId)
+{
+    const QJsonObject args{{"materialId", materialId}};
+    const QString arguments = QString::fromUtf8(QJsonDocument(args).toJson(QJsonDocument::Compact));
+    return {{"id", "replay-read-1"}, {"type", "function"},
+            {"function", QJsonObject{{"name", "read_material"}, {"arguments", arguments}}}};
+}
+
+ModelResult replay(const ModelRequest& request, const Cancelled& stopped, const TextDelta& delta)
+{
+    const auto& last = request.messages.last();
+    if (last.role == "user" && !request.materialIds.isEmpty()) {
+        for (const auto& tool : request.tools) {
+            if (tool.toObject().value("function").toObject().value("name") == "read_material")
+                return {ModelStatus::Completed, {}, {}, QJsonArray{functionCall(request.materialIds.first())}};
+        }
+    }
+    QString reply = last.role == "tool" ? QStringLiteral("离线重放 · 资料读取结果\n") : QStringLiteral("离线重放 · 已收到\n");
+    reply += last.content.left(512);
+    for (const auto& material : request.materials)
+        reply += QStringLiteral("\n\n%1\n%2").arg(material.name, material.content.left(512));
+
+    for (int offset = 0; offset < reply.size(); offset += 8) {
+        if (stopped && stopped()) return {ModelStatus::Cancelled, {}, {}, {}};
+        if (delta) delta(reply.mid(offset, 8));
+        QThread::msleep(15);
+    }
+    if (stopped && stopped()) return {ModelStatus::Cancelled, {}, {}, {}};
+    return {ModelStatus::Completed, {}, reply, {}};
+}
+}
+
+QUrl defaultVllmEndpoint()
+{
+    return QUrl(QStringLiteral("http://127.0.0.1:8000/v1/chat/completions"));
+}
+
+bool isLocalModelEndpoint(const QUrl& url)
+{
+    if (!url.isValid() || (url.scheme() != "http" && url.scheme() != "https") || url.path().size() < 2 ||
+        !url.userInfo().isEmpty() || url.hasQuery() || url.hasFragment() || url.port(80) <= 0 || url.port(80) > 65535)
+        return false;
+    const QString host = url.host();
+    if (host == "localhost" || host == "::1") return true;
+    const auto parts = host.split('.');
+    if (parts.size() != 4 || parts.first() != "127") return false;
+    for (const auto& part : parts) {
+        bool ok = false;
+        const auto value = part.toUInt(&ok, 10);
+        if (!ok || value > 255 || QString::number(value) != part) return false;
+    }
+    return true;
+}
+
+ModelResult runModel(const ModelRequest& input, const Cancelled& stopped, const TextDelta& delta)
+{
+    const ModelRequest request = input;
+    if (stopped && stopped()) return {ModelStatus::Cancelled, {}, {}, {}};
+    if (request.messages.isEmpty()) return failure(QStringLiteral("The conversation is empty."));
+    if (request.config.provider != ModelProvider::Replay && request.config.provider != ModelProvider::Vllm)
+        return failure(QStringLiteral("Unsupported model provider."));
+    if (request.config.provider == ModelProvider::Vllm) {
+        if (!isLocalModelEndpoint(request.config.endpoint) || request.config.endpoint != request.approvedEndpoint)
+            return failure(QStringLiteral("The local vLLM endpoint has not been approved."));
+        if (request.config.model.trimmed().isEmpty()) return failure(QStringLiteral("A model name is required."));
+    }
+    QJsonArray messages;
+    for (const auto& msg : request.messages) {
+        if (msg.role != "system" && msg.role != "user" && msg.role != "assistant" && msg.role != "tool")
+            return failure(QStringLiteral("Invalid message role."));
+        QJsonObject item{{"role", msg.role}, {"content", msg.content}};
+        if (msg.role == "tool") {
+            if (msg.toolCallId.isEmpty()) return failure(QStringLiteral("Missing tool call identifier."));
+            item.insert("tool_call_id", msg.toolCallId);
+        }
+        if (!msg.toolCalls.isEmpty()) {
+            if (msg.role != "assistant") return failure(QStringLiteral("Unexpected tool calls on message."));
+            item.insert("tool_calls", msg.toolCalls);
+        }
+        messages.append(item);
+    }
+    QString attachment;
+    for (const auto& material : request.materials) {
+        if (!material.allowModelSend) return failure(QStringLiteral("Material is not approved for model input."));
+        attachment += QStringLiteral("\n\n[%1]\n%2").arg(material.name, material.content);
+    }
+    if (!attachment.isEmpty()) {
+        auto last = messages.last().toObject();
+        if (last.value("role") != "user")
+            return failure(QStringLiteral("Attach materials to a user message."));
+        last.insert("content", last.value("content").toString() + attachment);
+        messages.replace(messages.size() - 1, last);
+    }
+    if (!request.materialIds.isEmpty()) {
+        // A tool continuation must preserve the original user prompt including its accepted references.
+        int user = messages.size() - 1;
+        while (user >= 0 && request.messages.at(user).role != "user") --user;
+        if (user < 0) return failure(QStringLiteral("Material references require a user message."));
+        auto original = messages.at(user).toObject();
+        original.insert("content", original.value("content").toString() +
+                        QStringLiteral("\n\nMaterialId: ") + request.materialIds.join(", "));
+        messages.replace(user, original);
+    }
+    if (request.config.provider == ModelProvider::Replay) return replay(request, stopped, delta);
+    QJsonObject payload{{"messages", messages}, {"model", request.config.model}, {"stream", true},
+                        {"stream_options", QJsonObject{{"include_usage", true}}}};
+    if (!request.tools.isEmpty()) payload.insert("tools", request.tools);
+    return detail::streamVllm(request.config.endpoint, QJsonDocument(payload).toJson(QJsonDocument::Compact), stopped, delta);
+}
+}

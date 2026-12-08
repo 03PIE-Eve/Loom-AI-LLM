@@ -1,0 +1,62 @@
+#pragma once
+#include "../model_usage.hpp"
+
+#include <QJsonArray>
+#include <QStringList>
+#include <QUrl>
+#include <QVector>
+#include <functional>
+#include <optional>
+
+namespace loom_ai {
+
+enum class ModelProvider { Replay, Vllm };
+
+struct ModelConfig {
+    ModelProvider provider = ModelProvider::Replay;
+    QString model;
+    QUrl endpoint;
+};
+
+struct ModelMessage {
+    QString role;
+    QString content;
+    QString toolCallId;
+    QJsonArray toolCalls;
+};
+
+struct ModelMaterial {
+    QString name;
+    QString content;
+    bool allowModelSend = false;
+};
+
+struct ModelRequest {
+    ModelConfig config;
+    QVector<ModelMessage> messages;
+    QVector<ModelMaterial> materials;
+    QUrl approvedEndpoint;
+    QJsonArray tools;
+    QStringList materialIds;
+};
+
+enum class ModelStatus { Completed, Cancelled, Failed };
+
+struct ModelResult {
+    ModelStatus status;
+    QString error;
+    QString text;
+    QJsonArray toolCalls;
+    std::optional<TokenCounts> usage;
+};
+
+using Cancelled = std::function<bool()>;
+using TextDelta = std::function<void(const QString&)>;
+
+QUrl defaultVllmEndpoint();
+bool isLocalModelEndpoint(const QUrl& endpoint);
+QString saveModelCredential(const QUrl& endpoint, const QString& apiKey);
+QString clearModelCredential(const QUrl& endpoint);
+bool hasModelCredential(const QUrl& endpoint);
+ModelResult runModel(const ModelRequest& request, const Cancelled& cancelled, const TextDelta& onDelta);
+}

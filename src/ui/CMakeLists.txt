@@ -1,0 +1,5 @@
+add_library(loom_ai_ui STATIC workbench_view.cpp workbench_view.hpp)
+set_target_properties(loom_ai_ui PROPERTIES AUTOMOC ON)
+target_compile_features(loom_ai_ui PUBLIC cxx_std_17)
+target_include_directories(loom_ai_ui PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
+target_link_libraries(loom_ai_ui PUBLIC Qt5::Widgets)

@@ -1,0 +1,813 @@
+#include "workbench_view.hpp"
+
+#include <QAbstractTextDocumentLayout>
+#include <QCheckBox>
+#include <QComboBox>
+#include <QDialog>
+#include <QDialogButtonBox>
+#include <QDir>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFormLayout>
+#include <QHBoxLayout>
+#include <QLabel>
+#include <QInputDialog>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QMenu>
+#include <QPlainTextEdit>
+#include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
+#include <QSaveFile>
+#include <QShortcut>
+#include <QSignalBlocker>
+#include <QTextBrowser>
+#include <QTextDocument>
+#include <QTimer>
+#include <QToolButton>
+#include <QUrl>
+#include <QUuid>
+#include <QVBoxLayout>
+#include <QtMath>
+#include <algorithm>
+
+namespace loom::ai::ui {
+namespace {
+
+QLabel* plainLabel(const QString& text, QWidget* parent = nullptr)
+{
+    auto* label = new QLabel(text, parent);
+    label->setTextFormat(Qt::PlainText);
+    label->setWordWrap(true);
+    label->setTextInteractionFlags(Qt::TextSelectableByMouse);
+    return label;
+}
+
+class MarkdownView final : public QTextBrowser {
+public:
+    explicit MarkdownView(const QString& text)
+    {
+        setOpenLinks(false);
+        setOpenExternalLinks(false);
+        setFrameShape(QFrame::NoFrame);
+        setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setStyleSheet(QStringLiteral("QTextBrowser { background: transparent; border: 0; }"));
+        document()->setDocumentMargin(0);
+        connect(document()->documentLayout(), &QAbstractTextDocumentLayout::documentSizeChanged,
+                this, [this](const QSizeF& size) {
+                    setFixedHeight(qMax(fontMetrics().height(), qCeil(size.height()) + 2));
+                });
+        const auto features = QTextDocument::MarkdownFeatures(QTextDocument::MarkdownDialectGitHub)
+            | QTextDocument::MarkdownNoHTML;
+        document()->setMarkdown(text, features);
+    }
+
+protected:
+    QVariant loadResource(int, const QUrl&) override
+    {
+        return {};
+    }
+};
+
+bool sameTranscript(const QVector<Message>& previous, const QVector<Message>& next)
+{
+    if (previous.size() != next.size()) return false;
+    for (int i = 0; i < previous.size(); ++i) {
+        const auto& a = previous.at(i);
+        const auto& b = next.at(i);
+        if (a.kind != b.kind || a.text != b.text || a.detail != b.detail || a.runId != b.runId || a.retryTaskId != b.retryTaskId
+            || a.references.size() != b.references.size()) return false;
+        for (int j = 0; j < a.references.size(); ++j) {
+            if (a.references.at(j).label != b.references.at(j).label
+                || a.references.at(j).text != b.references.at(j).text
+                || a.references.at(j).materialId != b.references.at(j).materialId) return false;
+        }
+    }
+    return true;
+}
+
+QString providerLabel(const QString& id)
+{
+    return id == QStringLiteral("vllm") ? QObject::tr("本机 vLLM") : QObject::tr("离线重放");
+}
+
+} // namespace
+
+WorkbenchView::WorkbenchView(QWidget* parent) : QWidget(parent)
+{
+    setObjectName(QStringLiteral("loomAiWorkbench"));
+    buildPage();
+    setModelSettings(modelSettings_);
+    setAgentAvailable(false);
+    updateControls();
+}
+
+void WorkbenchView::buildPage()
+{
+    setStyleSheet(QStringLiteral(
+        "QWidget#loomAiWorkbench { background: palette(base); }"
+        "QFrame#loomAiSidebar { background: palette(window); border-right: 1px solid palette(mid); }"
+        "QListWidget#loomAiSessions { background: transparent; border: 0; outline: 0; }"
+        "QListWidget#loomAiSessions::item { padding: 7px 6px; }"
+        "QLabel#loomAiTitle { font-weight: 600; }"
+        "QFrame#loomAiComposer, QFrame#loomAiApproval { border: 1px solid palette(mid);"
+        " border-radius: 10px; background: palette(base); }"
+        "QPlainTextEdit#loomAiPrompt { border: 0; background: transparent; }"
+        "QFrame#loomAiUserBubble { background: palette(alternate-base); border-radius: 9px; }"
+        "QPushButton#loomAiSend:enabled { background: palette(highlight);"
+        " color: palette(highlighted-text); border: 1px solid palette(highlight); border-radius: 5px; padding: 4px 12px; }"));
+
+    auto* split = new QHBoxLayout(this);
+    split->setContentsMargins(0, 0, 0, 0);
+    split->setSpacing(0);
+
+    auto* sidebar = new QFrame(this);
+    sidebar->setObjectName(QStringLiteral("loomAiSidebar"));
+    sidebar->setMinimumWidth(156);
+    sidebar->setMaximumWidth(218);
+    auto* navigation = new QVBoxLayout(sidebar);
+    navigation->setContentsMargins(12, 14, 12, 12);
+    navigation->setSpacing(8);
+    newSession_ = new QPushButton(tr("新建会话"), sidebar);
+    newSession_->setObjectName(QStringLiteral("loomAiNew"));
+    navigation->addWidget(newSession_);
+    auto* search = new QLineEdit(sidebar);
+    search->setObjectName("loomAiCatalogSearch");
+    search->setPlaceholderText(tr("搜索会话标题"));
+    search->setAccessibleName(tr("搜索会话标题"));
+    search->setClearButtonEnabled(true);
+    navigation->addWidget(search);
+    auto* archived = new QCheckBox(tr("已归档"), sidebar);
+    archived->setObjectName("loomAiCatalogArchived");
+    navigation->addWidget(archived);
+    auto filter = [this, search, archived] { emit catalogFilterRequested(search->text(), archived->isChecked()); };
+    connect(search, &QLineEdit::textChanged, this, filter);
+    connect(archived, &QCheckBox::toggled, this, filter);
+    sessions_ = new QListWidget(sidebar);
+    sessions_->setObjectName(QStringLiteral("loomAiSessions"));
+    sessions_->setAccessibleName(tr("会话历史"));
+    sessions_->setContextMenuPolicy(Qt::CustomContextMenu);
+    connect(sessions_, &QWidget::customContextMenuRequested, this, &WorkbenchView::sessionMenu);
+    navigation->addWidget(sessions_, 1);
+    openHistory_ = new QPushButton(tr("打开任务历史…"), sidebar);
+    openHistory_->setObjectName(QStringLiteral("loomAiOpenHistory"));
+    navigation->addWidget(openHistory_);
+    split->addWidget(sidebar);
+
+    auto* main = new QWidget(this);
+    auto* pane = new QVBoxLayout(main);
+    pane->setContentsMargins(24, 14, 24, 14);
+    pane->setSpacing(8);
+    auto* header = new QHBoxLayout;
+    auto* toggle = new QPushButton(tr("会话"), main);
+    toggle->setCheckable(true);
+    toggle->setChecked(true);
+    toggle->setToolTip(tr("展开或折叠会话侧栏"));
+    title_ = plainLabel(tr("新会话"), main);
+    title_->setObjectName(QStringLiteral("loomAiTitle"));
+    header->addWidget(toggle);
+    header->addWidget(title_, 1);
+    pane->addLayout(header);
+
+    scroll_ = new QScrollArea(main);
+    scroll_->setFrameShape(QFrame::NoFrame);
+    scroll_->setWidgetResizable(true);
+    scroll_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto* content = new QWidget;
+    content->setBackgroundRole(QPalette::Base);
+    content->setAutoFillBackground(true);
+    messagesLayout_ = new QVBoxLayout(content);
+    messagesLayout_->setContentsMargins(4, 12, 4, 12);
+    messagesLayout_->setSpacing(14);
+    emptyMessage_ = plainLabel(tr("在下方输入第一条消息"), content);
+    emptyMessage_->setAlignment(Qt::AlignHCenter);
+    messagesLayout_->addWidget(emptyMessage_);
+    draftReply_ = plainLabel({}, content);
+    draftReply_->setObjectName(QStringLiteral("loomAiStreamDraft"));
+    draftReply_->hide();
+    messagesLayout_->addWidget(draftReply_);
+    messagesLayout_->addStretch();
+    scroll_->setWidget(content);
+    pane->addWidget(scroll_, 1);
+
+    status_ = plainLabel({}, main);
+    status_->setObjectName(QStringLiteral("loomAiStatus"));
+    status_->hide();
+    pane->addWidget(status_);
+    buildApproval(*pane);
+    buildComposer(*pane);
+    split->addWidget(main, 1);
+
+    connect(toggle, &QPushButton::toggled, sidebar, &QFrame::setVisible);
+    connect(newSession_, &QPushButton::clicked, this, &WorkbenchView::newSessionRequested);
+    connect(openHistory_, &QPushButton::clicked, this, &WorkbenchView::openHistoryRequested);
+    connect(sessions_, &QListWidget::currentItemChanged, this, [this](QListWidgetItem* item) {
+        if (item) emit sessionRequested(item->data(Qt::UserRole).toString());
+    });
+}
+
+void WorkbenchView::sessionMenu(const QPoint& point)
+{
+    auto* item = sessions_->itemAt(point);
+    if (!item) return;
+    const auto id = item->data(Qt::UserRole).toString();
+    const auto title = item->data(Qt::UserRole + 1).toString();
+    const bool pinned = item->data(Qt::UserRole + 2).toBool();
+    const bool archived = item->data(Qt::UserRole + 3).toBool();
+    auto* menu = new QMenu(this);
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    auto* rename = menu->addAction(tr("重命名…"));
+    rename->setObjectName("loomAiRename");
+    auto* pin = menu->addAction(pinned ? tr("取消置顶") : tr("置顶"));
+    pin->setObjectName("loomAiPin");
+    auto* archive = menu->addAction(archived ? tr("从归档恢复") : tr("归档"));
+    archive->setObjectName("loomAiArchive");
+    connect(rename, &QAction::triggered, this, [this, id, title] {
+        auto* input = new QInputDialog(this);
+        input->setAttribute(Qt::WA_DeleteOnClose);
+        input->setObjectName("loomAiRenameDialog");
+        input->setWindowTitle(tr("重命名会话"));
+        input->setLabelText(tr("会话标题"));
+        input->setTextValue(title);
+        connect(input, &QInputDialog::textValueSelected, this, [this, id](const QString& text) {
+            if (!text.trimmed().isEmpty()) emit renameSessionRequested(id, text.trimmed());
+        });
+        input->open();
+    });
+    connect(pin, &QAction::triggered, this, [this, id, pinned] { emit pinSessionRequested(id, !pinned); });
+    connect(archive, &QAction::triggered, this, [this, id, archived] { emit archiveSessionRequested(id, !archived); });
+    menu->popup(sessions_->viewport()->mapToGlobal(point));
+}
+
+void WorkbenchView::buildApproval(QVBoxLayout& layout)
+{
+    approvalCard_ = new QFrame(this);
+    approvalCard_->setObjectName(QStringLiteral("loomAiApproval"));
+    auto* box = new QVBoxLayout(approvalCard_);
+    approvalTitle_ = plainLabel({}, approvalCard_);
+    approvalDetail_ = plainLabel({}, approvalCard_);
+    box->addWidget(approvalTitle_);
+    box->addWidget(approvalDetail_);
+
+    auto* actions = new QHBoxLayout;
+    auto* deny = new QPushButton(tr("拒绝"), approvalCard_);
+    deny->setObjectName(QStringLiteral("loomAiDeny"));
+    auto* allow = new QPushButton(tr("仅允许本次"), approvalCard_);
+    allow->setObjectName(QStringLiteral("loomAiAllow"));
+    actions->addStretch();
+    actions->addWidget(deny);
+    actions->addWidget(allow);
+    box->addLayout(actions);
+    layout.addWidget(approvalCard_);
+    approvalCard_->hide();
+
+    connect(deny, &QPushButton::clicked, this, [this] {
+        if (!approval_.id.isEmpty()) emit approvalRequested(approval_.id, false);
+    });
+    connect(allow, &QPushButton::clicked, this, [this] {
+        if (!approval_.id.isEmpty()) emit approvalRequested(approval_.id, true);
+    });
+}
+
+void WorkbenchView::buildComposer(QVBoxLayout& layout)
+{
+    auto* composer = new QFrame(this);
+    composer->setObjectName(QStringLiteral("loomAiComposer"));
+    auto* box = new QVBoxLayout(composer);
+    box->setContentsMargins(9, 6, 9, 7);
+    box->setSpacing(4);
+    auto* attachment = new QHBoxLayout;
+    material_ = plainLabel({}, composer);
+    material_->setObjectName(QStringLiteral("loomAiMaterial"));
+    removeMaterial_ = new QPushButton(tr("移除"), composer);
+    removeMaterial_->setObjectName(QStringLiteral("loomAiRemoveMaterial"));
+    attachment->addWidget(material_, 1);
+    attachment->addWidget(removeMaterial_);
+    box->addLayout(attachment);
+
+    upload_ = new QCheckBox(composer);
+    upload_->setObjectName(QStringLiteral("loomAiAllowMaterialUpload"));
+    box->addWidget(upload_);
+    prompt_ = new QPlainTextEdit(composer);
+    prompt_->setObjectName(QStringLiteral("loomAiPrompt"));
+    prompt_->setAccessibleName(tr("消息"));
+    prompt_->setPlaceholderText(tr("输入消息，继续追问…"));
+    prompt_->setMaximumHeight(112);
+    prompt_->setMinimumHeight(58);
+    prompt_->setTabChangesFocus(true);
+    box->addWidget(prompt_);
+
+    auto* actions = new QHBoxLayout;
+    addMaterial_ = new QPushButton(tr("添加资料…"), composer);
+    addMaterial_->setObjectName(QStringLiteral("loomAiAddMaterial"));
+    model_ = new QPushButton(composer);
+    model_->setObjectName(QStringLiteral("loomAiModel"));
+    mode_ = new QComboBox(composer);
+    mode_->setObjectName(QStringLiteral("loomAiMode"));
+    mode_->setAccessibleName(tr("问答模式"));
+    mode_->addItem(tr("直接问答"), false);
+    mode_->addItem(tr("Agent"), true);
+    preset_ = new QComboBox(composer);
+    preset_->setObjectName("loomAiAgentPreset");
+    preset_->setAccessibleName(tr("Agent 预设"));
+    send_ = new QPushButton(tr("发送"), composer);
+    send_->setObjectName(QStringLiteral("loomAiSend"));
+    send_->setToolTip(tr("发送消息（Ctrl+Enter）"));
+    stop_ = new QPushButton(tr("停止"), composer);
+    stop_->setObjectName(QStringLiteral("loomAiStop"));
+    actions->addWidget(addMaterial_);
+    actions->addWidget(model_);
+    actions->addWidget(mode_);
+    actions->addWidget(preset_);
+    actions->addStretch();
+    actions->addWidget(send_);
+    actions->addWidget(stop_);
+    box->addLayout(actions);
+    layout.addWidget(composer);
+
+    connect(addMaterial_, &QPushButton::clicked, this, &WorkbenchView::chooseMaterial);
+    connect(removeMaterial_, &QPushButton::clicked, this, [this] {
+        auto& draft = drafts_[activeId_];
+        draft.materialPath.clear();
+        draft.upload = false;
+        ++draft.revision;
+        updateControls();
+    });
+    connect(upload_, &QCheckBox::toggled, this, [this](bool enabled) {
+        auto& draft = drafts_[activeId_];
+        draft.upload = enabled;
+        ++draft.revision;
+        updateControls();
+    });
+    connect(prompt_, &QPlainTextEdit::textChanged, this, [this] {
+        auto& draft = drafts_[activeId_];
+        draft.text = prompt_->toPlainText();
+        ++draft.revision;
+        updateControls();
+    });
+    connect(model_, &QPushButton::clicked, this, &WorkbenchView::openModelSettings);
+    connect(mode_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this] { updateControls(); });
+    connect(preset_, QOverload<int>::of(&QComboBox::activated), this, [this] {
+        if (preset_->currentData(Qt::UserRole + 1).toBool())
+            emit presetRequested(activeId_, preset_->currentData().toString());
+        updateControls();
+    });
+    connect(send_, &QPushButton::clicked, this, &WorkbenchView::submit);
+    connect(stop_, &QPushButton::clicked, this, &WorkbenchView::stopRequested);
+    auto* sendShortcut = new QShortcut(QKeySequence(Qt::CTRL + Qt::Key_Return), prompt_);
+    sendShortcut->setContext(Qt::WidgetShortcut);
+    connect(sendShortcut, &QShortcut::activated, this, &WorkbenchView::submit);
+}
+
+void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const QString& activeId)
+{
+    const bool changed = activeId_ != activeId;
+    activeId_ = activeId;
+    const QSignalBlocker sidebarBlocker(sessions_);
+    while (sessions_->count() > sessions.size()) delete sessions_->takeItem(sessions_->count() - 1);
+    while (sessions_->count() < sessions.size()) new QListWidgetItem(sessions_);
+    title_->setText(tr("新会话"));
+    QListWidgetItem* selected = nullptr;
+    for (int row = 0; row < sessions.size(); ++row) {
+        const auto& session = sessions.at(row);
+        const auto displayTitle = session.title.isEmpty() ? tr("新会话") : session.title;
+        auto* item = sessions_->item(row);
+        auto rowTitle = session.pinned ? tr("置顶 · %1").arg(displayTitle) : displayTitle;
+        item->setText(session.running ? tr("%1 · 生成中").arg(rowTitle) : rowTitle);
+        item->setData(Qt::UserRole, session.id);
+        item->setData(Qt::UserRole + 1, displayTitle);
+        item->setData(Qt::UserRole + 2, session.pinned);
+        item->setData(Qt::UserRole + 3, session.archived);
+        item->setToolTip(displayTitle);
+        if (session.id == activeId_) {
+            title_->setText(displayTitle);
+            selected = item;
+        }
+    }
+    sessions_->setCurrentItem(selected);
+    if (changed) {
+        const QSignalBlocker inputBlocker(prompt_);
+        prompt_->setPlainText(drafts_.value(activeId_).text);
+        showStatus({});
+        QTimer::singleShot(0, this, [this] {
+            auto* bar = scroll_->verticalScrollBar();
+            bar->setValue(bar->maximum());
+        });
+    }
+    updateControls();
+}
+
+void WorkbenchView::setTranscript(const QVector<Message>& messages, const QString& draft)
+{
+    if (!sameTranscript(messages_, messages)) {
+        messages_ = messages;
+        renderMessages();
+    }
+    setStreamingDraft(draft);
+}
+
+void WorkbenchView::setStreamingDraft(const QString& draft)
+{
+    auto* bar = scroll_->verticalScrollBar();
+    const bool follow = bar->maximum() - bar->value() <= 16;
+    emptyMessage_->setVisible(messages_.isEmpty() && draft.isEmpty());
+    draftReply_->setText(draft);
+    draftReply_->setVisible(!draft.isEmpty());
+    if (follow) QTimer::singleShot(0, this, [bar] { bar->setValue(bar->maximum()); });
+}
+
+void WorkbenchView::setRunState(bool running, bool stopping)
+{
+    running_ = running;
+    stopping_ = running && stopping;
+    updateControls();
+}
+
+void WorkbenchView::setHistoryRequired(bool required)
+{
+    historyRequired_ = required;
+    emptyMessage_->setText(required ? tr("打开任务历史后开始会话") : tr("在下方输入第一条消息"));
+    updateControls();
+}
+
+void WorkbenchView::setModelSettings(const ModelSettings& settings)
+{
+    const bool routeChanged = modelSettings_.provider != settings.provider
+        || modelSettings_.endpoint != settings.endpoint || modelSettings_.model != settings.model;
+    modelSettings_ = settings;
+    if (routeChanged) {
+        for (auto& draft : drafts_) {
+            if (draft.upload) { draft.upload = false; ++draft.revision; }
+        }
+    }
+    const auto label = providerLabel(settings.provider);
+    model_->setText(settings.model.isEmpty() || settings.provider == QStringLiteral("replay")
+        ? label : tr("%1 · %2").arg(label, settings.model));
+    model_->setToolTip(tr("模型与凭据设置"));
+    updateControls();
+}
+
+void WorkbenchView::setAgentAvailable(bool available, const QString& reason)
+{
+    agentAvailable_ = available;
+    if (!available) mode_->setCurrentIndex(0);
+    mode_->setToolTip(available ? tr("选择直接问答或 Agent 模式")
+        : (reason.isEmpty() ? tr("启用兼容的 Agent 与 Harness 后可使用增强执行") : reason));
+    updateControls();
+}
+
+void WorkbenchView::setApproval(const Approval& approval)
+{
+    approval_ = approval;
+    approvalTitle_->setText(approval.title);
+    approvalDetail_->setText(approval.detail);
+    approvalCard_->setVisible(!approval.id.isEmpty());
+    updateControls();
+}
+
+void WorkbenchView::setPresets(const QVector<PresetChoice>& choices, const QString& selectedId)
+{
+    // A session can be reopened with a different Agent version. Preserve an unavailable choice visibly.
+    const bool missing = !selectedId.isEmpty() && !(choices.isEmpty() && selectedId == "materials") &&
+        std::none_of(choices.cbegin(), choices.cend(), [&](const auto& p) { return p.id == selectedId; });
+    const auto add = [this](const QString& label, const QString& id, bool available) {
+        preset_->addItem(label, id);
+        preset_->setItemData(preset_->count() - 1, available, Qt::UserRole + 1);
+    };
+    const QSignalBlocker block(preset_);
+    bool same = !missing && choices.size() == preset_->count();
+    for (int i = 0; same && i < choices.size(); ++i)
+        same = choices[i].id == preset_->itemData(i).toString() && choices[i].label == preset_->itemText(i);
+    if (!same) {
+        preset_->clear();
+        for (const auto& choice : choices) add(choice.label, choice.id, true);
+        if (missing) {
+            if (choices.isEmpty()) add(tr("使用默认 Agent"), {}, true);
+            add(tr("预设不可用 · %1").arg(selectedId), selectedId, false);
+        }
+    }
+    const int selected = preset_->findData(selectedId);
+    preset_->setCurrentIndex(selected >= 0 ? selected : (preset_->count() ? 0 : -1));
+    updateControls();
+}
+
+void WorkbenchView::showStatus(const QString& text)
+{
+    status_->setText(text);
+    status_->setVisible(!text.isEmpty());
+}
+
+void WorkbenchView::setHistoryLoading(bool loading)
+{
+    historyLoading_ = loading;
+    updateControls();
+}
+
+void WorkbenchView::updateControls()
+{
+    const auto draft = drafts_.value(activeId_);
+    const bool attached = !draft.materialPath.isEmpty();
+    const bool remoteUpload = attached && modelSettings_.provider == QStringLiteral("vllm");
+    material_->setText(QFileInfo(draft.materialPath).fileName());
+    material_->setToolTip(draft.materialPath);
+    material_->setVisible(attached);
+    removeMaterial_->setVisible(attached);
+    {
+        const QSignalBlocker blocker(upload_);
+        upload_->setChecked(remoteUpload && draft.upload);
+    }
+    upload_->setVisible(remoteUpload);
+    upload_->setText(tr("允许本轮将所选资料发送至本机模型 %1").arg(modelSettings_.endpoint));
+    openHistory_->setVisible(historyRequired_);
+    newSession_->setEnabled(!historyRequired_);
+    prompt_->setEnabled(!historyRequired_);
+    addMaterial_->setEnabled(!historyRequired_);
+    mode_->setEnabled(agentAvailable_ && !running_ && !historyRequired_);
+    const bool enhanced = agentAvailable_ && mode_->currentData().toBool();
+    preset_->setVisible(enhanced && preset_->count() > 0);
+    preset_->setEnabled(!running_ && !historyRequired_);
+    const bool presetReady = !enhanced || !preset_->count() || preset_->currentData(Qt::UserRole + 1).toBool();
+    send_->setVisible(!running_);
+    send_->setEnabled(presetReady && !running_ && !historyLoading_ && !historyRequired_ && approval_.id.isEmpty()
+        && !draft.text.trimmed().isEmpty() && (!remoteUpload || draft.upload));
+    stop_->setVisible(running_);
+    stop_->setEnabled(running_ && !stopping_);
+    stop_->setText(stopping_ ? tr("正在停止…") : tr("停止"));
+}
+
+void WorkbenchView::chooseMaterial()
+{
+    auto* chooser = new QFileDialog(this, tr("选择资料"));
+    chooser->setAttribute(Qt::WA_DeleteOnClose);
+    chooser->setFileMode(QFileDialog::ExistingFile);
+    chooser->setNameFilter(tr("文本与 Markdown (*.txt *.md *.markdown)"));
+    const auto session = activeId_;
+    connect(chooser, &QFileDialog::fileSelected, this, [this, session](const QString& path) {
+        auto& draft = drafts_[session];
+        draft.materialPath = path;
+        draft.upload = false;
+        ++draft.revision;
+        updateControls();
+    });
+    chooser->open();
+}
+
+void WorkbenchView::submit()
+{
+    if (historyLoading_ || !send_->isEnabled()) return;
+    const auto draft = drafts_.value(activeId_);
+    const auto token = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    submissions_.insert(activeId_, {token, draft.revision});
+    const bool remoteUpload = modelSettings_.provider == QStringLiteral("vllm")
+        && !draft.materialPath.isEmpty() && draft.upload;
+    const bool enhanced = agentAvailable_ && mode_->currentData().toBool();
+    emit sendRequested(draft.text.trimmed(), draft.materialPath, remoteUpload, enhanced, token,
+                       enhanced ? preset_->currentData().toString() : QString{});
+}
+
+void WorkbenchView::acceptSend(const QString& originSession, const QString& submissionId)
+{
+    const auto it = submissions_.find(originSession);
+    if (it == submissions_.end() || it->id != submissionId) return;
+    const auto revision = it->revision;
+    submissions_.erase(it);
+    if (drafts_.value(originSession).revision == revision) {
+        drafts_.remove(originSession);
+        if (activeId_ == originSession) {
+            const QSignalBlocker blocker(prompt_);
+            prompt_->clear();
+        }
+    }
+    updateControls();
+}
+
+void WorkbenchView::renderMessages()
+{
+    while (messagesLayout_->count() > 3) {
+        auto* item = messagesLayout_->takeAt(1);
+        delete item->widget();
+        delete item;
+    }
+    for (const auto& message : messages_) addMessage(message);
+}
+
+void WorkbenchView::rejectSend(const QString& originSession, const QString& submissionId)
+{
+    const auto it = submissions_.find(originSession);
+    if (it != submissions_.end() && it->id == submissionId) submissions_.erase(it);
+}
+
+void WorkbenchView::addMessage(const Message& message)
+{
+    auto* row = new QFrame;
+    auto* line = new QHBoxLayout(row);
+    line->setContentsMargins(0, 0, 0, 0);
+    auto* body = new QFrame(row);
+    auto* parts = new QVBoxLayout(body);
+    parts->setContentsMargins(8, 5, 8, 5);
+    parts->setSpacing(5);
+    if (message.kind == Message::Kind::User) {
+        line->addStretch(1);
+        body->setObjectName(QStringLiteral("loomAiUserBubble"));
+        const auto width = body->fontMetrics().horizontalAdvance(message.text.left(500)) + 24;
+        body->setMaximumWidth(qBound(48, width, 680));
+        parts->addWidget(plainLabel(message.text, body));
+    } else if (message.kind == Message::Kind::Assistant) {
+        parts->addWidget(new MarkdownView(message.text));
+        auto* report = new QPushButton(tr("预览或导出 Markdown…"), body);
+        report->setObjectName(QStringLiteral("loomAiReport"));
+        connect(report, &QPushButton::clicked, this, [this, message] { showReport(message); });
+        auto* actions = new QHBoxLayout;
+        actions->addWidget(report);
+        if (!message.runId.isEmpty()) {
+            auto* branch = new QPushButton(tr("从此处分支"), body);
+            branch->setObjectName("loomAiBranch");
+            connect(branch, &QPushButton::clicked, this, [this, id = message.runId] { emit branchRequested(id); });
+            actions->addWidget(branch);
+        }
+        actions->addStretch();
+        parts->addLayout(actions);
+    } else if (message.kind == Message::Kind::Tool) {
+        auto* disclose = new QToolButton(body);
+        disclose->setObjectName(QStringLiteral("loomAiToolProcess"));
+        disclose->setText(message.text);
+        disclose->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        disclose->setArrowType(Qt::RightArrow);
+        disclose->setCheckable(true);
+        disclose->setAutoRaise(true);
+        auto* detail = plainLabel(message.detail, body);
+        detail->hide();
+        connect(disclose, &QToolButton::toggled, detail, &QLabel::setVisible);
+        connect(disclose, &QToolButton::toggled, disclose, [disclose](bool open) {
+            disclose->setArrowType(open ? Qt::DownArrow : Qt::RightArrow);
+        });
+        parts->addWidget(disclose, 0, Qt::AlignLeft);
+        parts->addWidget(detail);
+    } else {
+        parts->addWidget(plainLabel(message.text, body));
+        if (!message.retryTaskId.isEmpty()) {
+            auto* retry = new QPushButton(tr("重试"), body);
+            retry->setObjectName("loomAiRetry");
+            connect(retry, &QPushButton::clicked, this, [this, id = message.retryTaskId] { emit retryRequested(id); });
+            parts->addWidget(retry, 0, Qt::AlignLeft);
+        }
+    }
+    for (const auto& reference : message.references) {
+        auto* button = new QPushButton(reference.label, body);
+        button->setObjectName(QStringLiteral("loomAiReference"));
+        connect(button, &QPushButton::clicked, this, [this, reference] { showReference(reference); });
+        parts->addWidget(button, 0, Qt::AlignLeft);
+    }
+    line->addWidget(body, message.kind == Message::Kind::User ? 4 : 1);
+    messagesLayout_->insertWidget(messagesLayout_->count() - 2, row);
+}
+
+void WorkbenchView::showReference(const Reference& reference)
+{
+    auto* dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setWindowTitle(reference.label);
+    dialog->resize(570, 330);
+    auto* box = new QVBoxLayout(dialog);
+    auto* text = new QPlainTextEdit(reference.text, dialog);
+    text->setReadOnly(true);
+    box->addWidget(text, 1);
+    auto* actions = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
+    box->addWidget(actions);
+    connect(actions, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    dialog->open();
+}
+
+void WorkbenchView::showReport(const Message& message)
+{
+    QString markdown = message.text;
+    if (!markdown.endsWith('\n')) markdown += '\n';
+    if (!message.references.isEmpty()) {
+        markdown += QStringLiteral("\n## ") + tr("引用资料") + QStringLiteral("\n\n");
+        for (const auto& ref : message.references) {
+            // Indented literals preserve filenames as text even if they contain Markdown syntax.
+            markdown += QStringLiteral("    ") + ref.label.simplified();
+            if (!ref.materialId.isEmpty()) markdown += QStringLiteral(" · ") + ref.materialId.simplified();
+            markdown += '\n';
+        }
+    }
+    auto* dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName("loomAiReportPreview");
+    dialog->setWindowTitle(tr("Markdown 报告"));
+    dialog->resize(640, 440);
+    auto* box = new QVBoxLayout(dialog);
+    auto* scroll = new QScrollArea(dialog);
+    scroll->setWidgetResizable(true);
+    scroll->setWidget(new MarkdownView(markdown));
+    box->addWidget(scroll, 1);
+    auto* status = plainLabel({}, dialog);
+    status->setObjectName("loomAiExportStatus");
+    box->addWidget(status);
+    auto* actions = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
+    auto* save = actions->addButton(tr("导出 Markdown…"), QDialogButtonBox::ActionRole);
+    save->setObjectName("loomAiExport");
+    box->addWidget(actions);
+    connect(actions, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    connect(save, &QPushButton::clicked, dialog, [dialog, status, markdown] {
+        auto* picker = new QFileDialog(dialog, tr("导出 Markdown"));
+        picker->setAttribute(Qt::WA_DeleteOnClose);
+        picker->setObjectName("loomAiExportPath");
+        picker->setAcceptMode(QFileDialog::AcceptSave);
+        picker->setFileMode(QFileDialog::AnyFile);
+        picker->setNameFilter(tr("Markdown (*.md)"));
+        picker->setDefaultSuffix("md");
+        picker->selectFile(tr("回答.md"));
+        connect(picker, &QFileDialog::fileSelected, dialog, [status, markdown](const QString& path) {
+            QSaveFile file(path);
+            const auto bytes = markdown.toUtf8();
+            if (!QFileInfo(path).isAbsolute() || !file.open(QIODevice::WriteOnly)
+                || file.write(bytes) != bytes.size() || !file.commit()) {
+                status->setText(tr("导出失败。请选择可写的位置后重试。"));
+                return;
+            }
+            status->setText(tr("已导出到 %1").arg(QDir::toNativeSeparators(path)));
+        });
+        picker->open();
+    });
+    dialog->open();
+}
+
+void WorkbenchView::openModelSettings()
+{
+    auto* dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName(QStringLiteral("loomAiModelSettings"));
+    dialog->setWindowTitle(tr("模型与凭据"));
+    dialog->setMinimumWidth(410);
+    auto* layout = new QVBoxLayout(dialog);
+    auto* fields = new QFormLayout;
+    auto* provider = new QComboBox(dialog);
+    provider->setObjectName(QStringLiteral("loomAiProvider"));
+    provider->addItem(tr("离线重放"), QStringLiteral("replay"));
+    provider->addItem(tr("本机 vLLM"), QStringLiteral("vllm"));
+    provider->setCurrentIndex(qMax(0, provider->findData(modelSettings_.provider)));
+    const ModelSettings localDefault;
+    auto* modelId = new QLineEdit(modelSettings_.model.isEmpty() || modelSettings_.provider == "replay"
+        ? localDefault.model : modelSettings_.model, dialog);
+    modelId->setObjectName(QStringLiteral("loomAiModelId"));
+    auto* endpoint = new QLineEdit(modelSettings_.endpoint.isEmpty() || modelSettings_.provider == "replay"
+        ? localDefault.endpoint : modelSettings_.endpoint, dialog);
+    endpoint->setObjectName(QStringLiteral("loomAiEndpoint"));
+    endpoint->setPlaceholderText(localDefault.endpoint);
+    auto* key = new QLineEdit(dialog);
+    key->setObjectName(QStringLiteral("loomAiApiKey"));
+    key->setEchoMode(QLineEdit::Password);
+    key->setPlaceholderText(modelSettings_.hasApiKey ? tr("已配置，留空保留") : tr("可选，服务启用鉴权时填写"));
+    auto* clear = new QCheckBox(tr("删除已保存密钥"), dialog);
+    clear->setObjectName(QStringLiteral("loomAiClearApiKey"));
+    fields->addRow(tr("提供方"), provider);
+    fields->addRow(tr("模型 ID"), modelId);
+    fields->addRow(tr("WSL vLLM 回环端点"), endpoint);
+    fields->addRow(tr("API 密钥"), key);
+    fields->addRow(clear);
+    layout->addLayout(fields);
+
+    auto updateFields = [provider, modelId, endpoint, key, clear, saved = modelSettings_] {
+        const bool remote = provider->currentData() == QStringLiteral("vllm");
+        const bool stored = remote && saved.hasApiKey && endpoint->text().trimmed() == saved.endpoint;
+        modelId->setEnabled(remote);
+        endpoint->setEnabled(remote);
+        key->setEnabled(remote && !clear->isChecked());
+        key->setPlaceholderText(stored ? tr("已配置，留空保留") : tr("可选，服务启用鉴权时填写"));
+        clear->setEnabled(stored);
+    };
+    updateFields();
+    connect(provider, QOverload<int>::of(&QComboBox::currentIndexChanged), dialog,
+        [updateFields](int) { updateFields(); });
+    connect(clear, &QCheckBox::toggled, dialog, [key, updateFields](bool remove) {
+        if (remove) key->clear();
+        updateFields();
+    });
+    connect(endpoint, &QLineEdit::textChanged, dialog, [key, clear, updateFields] {
+        clear->setChecked(false);
+        key->clear();
+        updateFields();
+    });
+    auto* actions = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, dialog);
+    actions->setObjectName(QStringLiteral("loomAiModelActions"));
+    layout->addWidget(actions);
+    connect(actions, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    connect(dialog, &QDialog::finished, key, [key](int) { key->clear(); });
+    connect(actions, &QDialogButtonBox::accepted, this, [this, dialog, provider, modelId, endpoint, key, clear] {
+        const auto id = provider->currentData().toString();
+        const bool remote = id == QStringLiteral("vllm");
+        auto credential = remote && !clear->isChecked() ? key->text() : QString{};
+        key->clear();
+        emit modelSettingsRequested(id, remote ? modelId->text().trimmed() : QString{},
+            remote ? endpoint->text().trimmed() : QString{}, credential, remote && clear->isChecked());
+        credential.fill(QChar{});
+        dialog->accept();
+    });
+    dialog->open();
+}
+
+} // namespace loom::ai::ui

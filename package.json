@@ -1,0 +1,10 @@
+{
+  "formatVersion": 1,
+  "kind": "business",
+  "name": "Loom AI",
+  "publisher": "Loom AI",
+  "categories": [
+    "Workspace"
+  ],
+  "description": "Multi-turn AI conversations, model settings and session history."
+}
