@@ -9,6 +9,7 @@ include(CTest)
 set(LOOM_AI_TEST_RUNTIME "" CACHE PATH "Loom release directory with system bundles and runtime DLLs")
 set(LOOM_AI_TEST_MODULE_BUILD "" CACHE PATH "Loom Release build directory containing src/module private host libraries")
 option(LOOM_AI_TEST_LIVE_VLLM "Run installed chat, tools, planning, and context summary cases using local vLLM" OFF)
+option(LOOM_AI_TEST_DELEGATED_REVIEW "Verify installed delegated-review providers and cold report recovery" OFF)
 set(LOOM_AI_TEST_FILES "" CACHE FILEPATH "Optional installed Files package for the local workspace browser")
 foreach(role IN ITEMS LLM AGENT HARNESS MATERIALS)
     set(LOOM_AI_TEST_${role} "" CACHE FILEPATH "Installed integration input for ${role}")
@@ -45,10 +46,15 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/workflow_recovery.py" $<TARGET_FILE:loom_ai_installed_test> ${installed_inputs})
         set_tests_properties(ai.installed_workflow_recovery PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 240)
         if(LOOM_AI_TEST_FILES)
-            add_test(NAME ai.installed_workspace_files COMMAND "${Python3_EXECUTABLE}"
+            add_test(NAME ai.installed_workspace_files COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/files_wire.py" "${LOOM_AI_TEST_FILES}"
                 $<TARGET_FILE:loom_ai_installed_test> ${installed_inputs})
             set_tests_properties(ai.installed_workspace_files PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 200)
+        endif()
+        if(LOOM_AI_TEST_DELEGATED_REVIEW)
+            add_test(NAME ai.installed_delegated_review COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/delegation_wire.py" $<TARGET_FILE:loom_ai_installed_test> ${installed_inputs})
+            set_tests_properties(ai.installed_delegated_review PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 200)
         endif()
         set_tests_properties(ai.installed_llm_vllm ai.installed_llm_vllm_catalog ai.installed_four_packages_vllm_tool
             ai.installed_four_packages_vllm_plan ai.installed_llm_vllm_summary ai.installed_workflow_vllm

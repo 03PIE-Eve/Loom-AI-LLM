@@ -23,6 +23,7 @@
 #include <QPlainTextEdit>
 #include <QProcess>
 #include <QPushButton>
+#include <QScrollArea>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QTemporaryDir>
@@ -63,12 +64,12 @@ bool modeAvailable(const InstalledHost& host)
     return control<QComboBox>(host, "loomAiMode")->isEnabled();
 }
 
-int answersWith(const InstalledHost& host, const QString& text)
+int answersWith(const InstalledHost& host, const QString& text, Qt::CaseSensitivity match = Qt::CaseSensitive)
 {
     if (!host.chat()) return 0;
     int count = 0;
     for (const auto* browser : host.chat()->findChildren<QTextBrowser*>()) {
-        if (browser->toPlainText().contains(text)) ++count;
+        if (browser->toPlainText().contains(text, match)) ++count;
     }
     return count;
 }
@@ -365,6 +366,80 @@ int toolEvents(const InstalledHost& host, const QString& title)
     for (const auto* button : host.chat()->findChildren<QToolButton*>("loomAiToolProcess"))
         if (button->text() == title) ++count;
     return count;
+}
+
+void exerciseDelegatedReview(const Inputs& input, const QString& root, bool reopen)
+{
+    const QDir trial(root);
+    InstalledHost host(input.runtime, trial.absoluteFilePath("workspace"));
+    if (!reopen) {
+        install(host, input.llmPackage, llm);
+        install(host, input.harnessPackage, harness);
+        install(host, input.agentPackage, agent);
+        host.configureHistory(prepareHistory(trial, "vllm"));
+    }
+    host.showChat();
+    if (!reopen) {
+        until([&] { return modeAvailable(host); }, "delegation providers not ready");
+        const auto path = writeFixtureFile(trial, "parent-only.md", "ATTACHMENT_FOR_PARENT_ONLY_741\n");
+        chooseMaterial(host, path);
+        control<QCheckBox>(host, "loomAiAllowMaterialUpload")->click();
+        submit(host, "PARENT_HISTORY_741. Reply with only the word marigold.");
+        until([&] { return answersWith(host, "marigold", Qt::CaseInsensitive) == 1 && control<QPushButton>(host, "loomAiStop")->isHidden(); },
+              "parent history turn did not complete", 65000);
+        chooseMaterial(host, writeFixtureFile(trial, "excluded.md", "DRAFT_ATTACHMENT_PRIVATE_741\n"));
+        control<QCheckBox>(host, "loomAiAllowMaterialUpload")->click();
+        control<QComboBox>(host, "loomAiMode")->setCurrentIndex(1);
+        auto* presets = control<QComboBox>(host, "loomAiAgentPreset");
+        until([&] { return presets->findData("delegated-review") >= 0; }, "delegated-review preset unavailable");
+        presets->setCurrentIndex(presets->findData("delegated-review"));
+        verify(QMetaObject::invokeMethod(presets, "activated", Q_ARG(int, presets->currentIndex())),
+               "could not activate delegated-review in the preset picker");
+        auto* scope = control<QLabel>(host, "loomAiDelegationScope");
+        auto* draft = control<QLabel>(host, "loomAiMaterial");
+        verify(scope->isVisible() && scope->text().contains(QStringLiteral("仅发送本轮输入的文字")),
+               "composer did not show text-only delegation scope");
+        verify(draft->isVisible() && draft->text().contains("excluded.md") &&
+               !control<QCheckBox>(host, "loomAiAllowMaterialUpload")->isVisible(),
+               "delegation composer did not retain the selected file in the draft");
+        submit(host, QStringLiteral("Review the spelling in this sentence: The sky is bleue. Include the corrected word."), true);
+    }
+    until([&] {
+        return toolEvents(host, QStringLiteral("委派审阅已完成")) == 1 && answersWith(host, "blue", Qt::CaseInsensitive) == 1 &&
+               control<QPushButton>(host, "loomAiStop")->isHidden();
+    }, "delegated report or public child completion missing", 65000);
+    verify(toolEvents(host, QStringLiteral("委派审阅已开始")) == 1 &&
+           toolEvents(host, QStringLiteral("资料读取申请")) == 0 &&
+           toolEvents(host, QStringLiteral("资料读取完成")) == 0, "wrong delegated event or tool count");
+    if (reopen) waitForDirectOnly(host);
+    QPushButton* preview = nullptr;
+    for (auto* answer : host.chat()->findChildren<QTextBrowser*>()) {
+        if (answer->toPlainText().contains("blue", Qt::CaseInsensitive))
+            preview = answer->parentWidget()->findChild<QPushButton*>("loomAiReport");
+    }
+    verify(preview, "delegated answer has no report action");
+    control<QScrollArea>(host, "loomAiTranscriptScroll")->ensureWidgetVisible(preview, 0, 10);
+    host.capture(QDir(input.evidence).absoluteFilePath(reopen ? "delegated-review-reopened.png" : "delegated-review.png"));
+    preview->click();
+    auto* dialog = control<QDialog>(host, "loomAiReportPreview");
+    auto* body = dialog->findChild<QTextBrowser*>();
+    verify(dialog->isVisible() && body && body->toPlainText().contains("blue", Qt::CaseInsensitive),
+           "delegated Markdown report did not contain the review");
+    const auto report = body->toPlainText().toUtf8();
+    if (reopen) {
+        QFile previous(trial.absoluteFilePath("original-report.txt"));
+        verify(previous.open(QIODevice::ReadOnly) && previous.readAll() == report,
+               "cold reopen changed the original delegated Markdown report");
+    } else {
+        writeFixtureFile(trial, "original-report.txt", report);
+    }
+    dialog->reject();
+    if (!reopen) {
+        host.setEnabled(agent, false);
+        host.setEnabled(harness, false);
+        waitForDirectOnly(host);
+    }
+    host.close();
 }
 
 void exerciseWorkflow(const Inputs& input, const QString& root, const QString& phase)
@@ -694,7 +769,8 @@ int main(int argc, char** argv)
         if (arguments.size() <= 7) {
             const auto live = arguments.size() == 7 ? arguments.takeLast() : QString{};
             const QStringList workflowPhases{"live-workflow","workflow-deny","workflow-crash","workflow-unknown","workflow-retry"};
-            verify(live.isEmpty() || workflowPhases.contains(live) || live == "live-files" || live == QStringLiteral("live") || live == QStringLiteral("live-tool")
+            verify(live.isEmpty() || workflowPhases.contains(live) || live == "live-files" || live == "live-delegation" ||
+                live == QStringLiteral("live") || live == QStringLiteral("live-tool")
                 || live == QStringLiteral("live-plan") || live == QStringLiteral("live-summary") || live == QStringLiteral("live-catalog"),
                 "unknown optional integration mode");
             verify(QDir().mkpath(input.evidence), "cannot create screenshot directory");
@@ -705,6 +781,13 @@ int main(int argc, char** argv)
                 "cannot allocate isolated workspaces");
             stageRuntime(input.runtime, runtimeCopy.path());
             arguments[0] = runtimeCopy.path();
+            if (live == "live-delegation") {
+                const auto shared = qEnvironmentVariable("LOOM_AI_DELEGATION_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated delegation trial");
+                child(arguments, live, shared);
+                child(arguments, "reopen-delegation", shared);
+                return 0;
+            }
             if (live.startsWith("workflow-")) {
                 const auto shared = qEnvironmentVariable("LOOM_AI_WORKFLOW_TRIAL");
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated workflow trial");
@@ -744,6 +827,8 @@ int main(int argc, char** argv)
         else if (phase == QStringLiteral("live")) exerciseLive(input, root);
         else if (phase == QStringLiteral("live-catalog")) exerciseLiveCatalog(input, root, false);
         else if (phase == QStringLiteral("reopen-catalog")) exerciseLiveCatalog(input, root, true);
+        else if (phase == "live-delegation" || phase == "reopen-delegation")
+            exerciseDelegatedReview(input, root, phase == "reopen-delegation");
         else if (phase == "live-files" || phase == "reopen-files") {
             const QDir trial(root);
             InstalledHost host(input.runtime, trial.absoluteFilePath("workspace"));

@@ -28,6 +28,12 @@ ctest --preset msvc-release --no-tests=error
 
 回环测试端点核对两次用户提交的实际请求。浏览、预览、重开及切换工作区期间的额外请求会使测试失败。第二个工作台进程复查工作区关联，并用同名新目录替换原根目录，验证旧授权不能读取替换后的目录。成功截图在 `artifacts/files-local-preview.png` 和 `artifacts/files-reopened.png`。
 
+## 委派文字审阅的安装验证
+
+安装支持 `delegated-review` 的 LLM、Agent 和 Harness，在本目录的 CMake 配置中添加 `-DLOOM_AI_TEST_DELEGATED_REVIEW=ON -DLOOM_AI_TEST_LIVE_VLLM=ON`，然后执行 `ctest --preset msvc-release -R installed_delegated_review --no-tests=error`。此项默认关闭，旧版本的四包和五包组合可继续复测。
+
+测试在同一个会话先提交带合成附件的普通问答，再保留另一份附件草稿并选择「委派文字审阅」。回环端点逐字段核对一条审阅请求，实际转发给 WSL vLLM 的两条消息是固定审阅说明和本轮用户文字。用例核对父 Run 下唯一的子任务开始与完成事件，停用 Agent、Harness 并启动新进程，再从 LLM 界面打开 Markdown 报告，比对完整报告正文。截图保存在 `artifacts/delegated-review.png` 和 `artifacts/delegated-review-reopened.png`。
+
 ## 正式启动入口验收
 
 在 Loom 平台源码目录中，用独立发行身份构建主入口。发行身份决定应用数据目录。测试使用新的 `dataDirectory`，避免启动时复用已有扩展目录与偏好。
