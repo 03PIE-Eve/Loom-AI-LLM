@@ -79,6 +79,11 @@ struct HistorySummary {
     QByteArray digest;
 };
 
+struct HistoryReminder {
+    QString id, conversationId, title, prompt;
+    qint64 dueAtUtcMs = 0;
+};
+
 // Synchronous. Create, use and destroy on the controller's serial worker.
 // Storage, authorization metadata and admission errors throw std::runtime_error.
 class HistoryStore final {
@@ -121,6 +126,9 @@ public:
     void restoreFullHistory(const QString& conversationId);
     QVector<HistoryTurn> turns(const QString& conversationId) const;
     QVector<HistoryEvent> eventsAfter(const QString& conversationId, qint64 cursor) const;
+    QString reminderScope() const;
+    bool recordReminder(const QString& scope, const HistoryReminder& reminder);
+    QVector<HistoryReminder> reminderInbox(const QString& conversationId = {}) const;
 
 private:
     struct Database;

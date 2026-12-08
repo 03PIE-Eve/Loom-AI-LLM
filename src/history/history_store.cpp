@@ -188,6 +188,15 @@ CREATE INDEX task_runs ON runs(task);
 PRAGMA user_version=7;
 )sql";
 
+constexpr const char* RemindersMigration = R"sql(
+CREATE TABLE reminder_identity(slot INTEGER PRIMARY KEY CHECK(slot=1),scope TEXT NOT NULL CHECK(length(scope)=64));
+CREATE TABLE reminder_inbox(id TEXT NOT NULL,due_ms INTEGER NOT NULL CHECK(due_ms>0),
+    conversation TEXT NOT NULL REFERENCES conversations(id), title TEXT NOT NULL,prompt TEXT NOT NULL,
+    PRIMARY KEY(id,due_ms));
+CREATE INDEX reminder_inbox_conversation ON reminder_inbox(conversation,due_ms);
+PRAGMA user_version=9;
+)sql";
+
 void bindWorkspaceFilter(Statement& statement, int index, const std::optional<QString>& workspace)
 {
     if (workspace) statement.bind(index, *workspace);
@@ -293,7 +302,7 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
     if (version == 0 && application == 0 && scalar(db, "SELECT count(*) FROM sqlite_schema") == 0) {
         execute(db, Schema);
     } else {
-        require(version >= 1 && version <= 8 && application == 1280266061, "Unsupported history database");
+        require(version >= 1 && version <= 9 && application == 1280266061, "Unsupported history database");
     }
     if (version < 2) execute(db, CatalogMigration);
     if (version < 3) execute(db, UsageMigration);
@@ -304,6 +313,12 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
     if (version < 8) execute(db, "ALTER TABLE workspaces ADD COLUMN root_path TEXT NOT NULL DEFAULT '';"
                                  "ALTER TABLE workspaces ADD COLUMN root_identity TEXT NOT NULL DEFAULT '';"
                                  "PRAGMA user_version=8;");
+    if (version < 9) {
+        execute(db, RemindersMigration);
+        Statement identity(db, "INSERT INTO reminder_identity(slot,scope) VALUES(1,?)");
+        identity.bind(1, QString::fromLatin1(digest(newId().toUtf8())));
+        identity.next();
+    }
     execute(db, "INSERT INTO events(run,kind,text) SELECT id,'interrupted','' FROM runs"
                 " WHERE status IN ('running','cancelling');"
                 "UPDATE runs SET status='interrupted' WHERE status IN ('running','cancelling');");
@@ -311,6 +326,53 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
 }
 
 HistoryStore::~HistoryStore() = default;
+
+QString HistoryStore::reminderScope() const
+{
+    Statement identity(database_->handle, "SELECT scope FROM reminder_identity WHERE slot=1");
+    require(identity.next(), "Missing history reminder identity");
+    return identity.string(0);
+}
+
+bool HistoryStore::recordReminder(const QString& scope, const HistoryReminder& reminder)
+{
+    require(scope == reminderScope(), "Reminder targets another history");
+    require(!reminder.id.isEmpty() && !reminder.conversationId.isEmpty() && reminder.dueAtUtcMs > 0 &&
+            !reminder.title.trimmed().isEmpty(), "Invalid reminder delivery");
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    Statement previous(db, "SELECT conversation,title,prompt FROM reminder_inbox WHERE id=? AND due_ms=?");
+    previous.bind(1, reminder.id);
+    previous.bind(2, reminder.dueAtUtcMs);
+    if (previous.next()) {
+        require(previous.string(0) == reminder.conversationId && previous.string(1) == reminder.title &&
+                previous.string(2) == reminder.prompt, "Reminder delivery differs from the committed occurrence");
+        transaction.commit();
+        return false;
+    }
+    Statement insert(db, "INSERT INTO reminder_inbox(id,due_ms,conversation,title,prompt) VALUES(?,?,?,?,?)");
+    insert.bind(1, reminder.id);
+    insert.bind(2, reminder.dueAtUtcMs);
+    insert.bind(3, reminder.conversationId);
+    insert.bind(4, reminder.title);
+    insert.bind(5, reminder.prompt);
+    insert.next();
+    transaction.commit();
+    return true;
+}
+
+QVector<HistoryReminder> HistoryStore::reminderInbox(const QString& conversationId) const
+{
+    Statement inbox(database_->handle, R"sql(
+        SELECT id,conversation,title,prompt,due_ms FROM reminder_inbox WHERE ?='' OR conversation=?
+        ORDER BY due_ms DESC,id LIMIT 100)sql");
+    inbox.bind(1, conversationId);
+    inbox.bind(2, conversationId);
+    QVector<HistoryReminder> result;
+    while (inbox.next())
+        result.append({inbox.string(0), inbox.string(1), inbox.string(2), inbox.string(3), inbox.number(4)});
+    return result;
+}
 
 QString HistoryStore::createWorkspace(const QString& name)
 {

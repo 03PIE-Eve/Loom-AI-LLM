@@ -92,7 +92,7 @@ static void workspaceRootsUpgrade()
     sqlite3* db = nullptr;
     const auto file = dir.filePath("history.sqlite3").toUtf8();
     check(sqlite3_open_v2(file.constData(), &db, SQLITE_OPEN_READWRITE, nullptr) == SQLITE_OK, "v7 fixture open");
-    const int result = sqlite3_exec(db, "BEGIN; ALTER TABLE workspaces DROP COLUMN root_path;"
+    const int result = sqlite3_exec(db, "BEGIN;" LOOM_TEST_REMOVE_REMINDERS_SQL "ALTER TABLE workspaces DROP COLUMN root_path;"
         "ALTER TABLE workspaces DROP COLUMN root_identity; PRAGMA user_version=7; COMMIT;", nullptr, nullptr, nullptr);
     sqlite3_close(db);
     check(result == SQLITE_OK, "v7 fixture downgrade");
