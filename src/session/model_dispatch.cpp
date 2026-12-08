@@ -1,4 +1,5 @@
 #include "model_dispatch.hpp"
+#include "../skill_scope.hpp"
 #include <QCryptographicHash>
 #include <QHash>
 #include <QJsonDocument>
@@ -59,13 +60,14 @@ struct Admission {
     ModelRequest baseline;
     QString preset;
     ModelDispatch::WorkflowTask workflowTask;
+    std::function<bool()> skillAvailable;
     QString proposedRead;
     QHash<QString, Material> materials;
     QSet<QString> permitted;
     pr::CancellationToken stop;
     bool released = false;
     bool completedStep = false;
-    bool reviewConsumed = false;
+    bool textCallConsumed = false;
     ModelUsage usage;
     QJsonArray verifiedPrefix, issuedTools;
     QHash<QString, PreparedRead> reads;
@@ -302,13 +304,15 @@ ModelDispatch::~ModelDispatch()
 }
 
 void ModelDispatch::admit(const QString& id, ModelRequest baseline, QVector<ports::Material> materials,
-                          QSet<QString> permitted, pr::CancellationToken stop, QString presetId, WorkflowTask task)
+                          QSet<QString> permitted, pr::CancellationToken stop, QString presetId, WorkflowTask task,
+                          std::function<bool()> skillAvailable)
 {
     if (state_->closing || id.isEmpty() || state_->runs.contains(id)) return;
     auto a = std::make_shared<Admission>();
     a->baseline = std::move(baseline);
     a->preset = std::move(presetId);
     a->workflowTask = std::move(task);
+    a->skillAvailable = std::move(skillAvailable);
     a->permitted = std::move(permitted);
     a->stop = std::move(stop);
     for (const auto& material : materials) {
@@ -436,7 +440,7 @@ ports::Task ModelDispatch::send(ports::ModelStep step, ports::Delta delta, std::
         return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "Model call requires the owning thread"));
     auto a = state_->runs.value(step.runId);
     if (!a || a->released || state_->closing || (!output && !plan) ||
-        a->preset == "material-workflow" || a->preset == "delegated-review" || (a->preset == "plan") != static_cast<bool>(plan))
+        a->preset == "material-workflow" || usesOnlyCurrentText(a->preset) || (a->preset == "plan") != static_cast<bool>(plan))
         return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Model Run is not admitted"));
     if (a->stop.isCancellationRequested() || step.cancel.isCancellationRequested())
         return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Model request cancelled"));
@@ -459,36 +463,62 @@ ports::Task ModelDispatch::send(ports::ModelStep step, ports::Delta delta, std::
 ports::Task ModelDispatch::review(QString parentRunId, QString childId, pr::CancellationToken cancel,
                                   ports::Delta delta, std::shared_ptr<ports::AgentReply> output)
 {
+    if (childId != ports::delegatedReviewChildId(parentRunId))
+        return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Unknown delegated child"));
+    return runCurrentText(parentRunId, "delegated-review", QStringLiteral(
+        "Review only the text in the next user message. In the user's language, "
+        "give a concise assessment, identify issues supported by the text, and suggest specific improvements. "
+        "If the text is insufficient, say what is missing."), cancel, std::move(delta), std::move(output));
+}
+
+ports::Task ModelDispatch::generateWithSkill(QString runId, QString presetId, QString instructions,
+                                            pr::CancellationToken cancel, ports::Delta delta, std::shared_ptr<ports::AgentReply> output)
+{
+    if (!ports::matchesSkillInstructions(presetId, instructions))
+        return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Instructions do not match the selected skill"));
+    const auto system = QStringLiteral("Apply the selected skill instructions to the current user message. "
+        "Follow the user's requested language and format.\n\n") + instructions;
+    return runCurrentText(runId, presetId, system, cancel, std::move(delta), std::move(output));
+}
+
+ports::Task ModelDispatch::runCurrentText(const QString& id, const QString& expectedPreset, QString system,
+                                         pr::CancellationToken cancel, ports::Delta delta, std::shared_ptr<ports::AgentReply> output)
+{
     if (thread() != QThread::currentThread())
-        return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "Review requires the owning thread"));
-    const auto a = state_->runs.value(parentRunId);
-    if (!a || a->released || state_->closing || a->preset != "delegated-review" ||
-        !output || childId != ports::delegatedReviewChildId(parentRunId))
-        return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Delegated review is outside the admitted Run"));
+        return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "Model call requires the owner's thread"));
+    const auto a = state_->runs.value(id);
+    if (!a || a->released || state_->closing || a->preset != expectedPreset || !output)
+        return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Preset does not match the admitted Run"));
     if (a->stop.isCancellationRequested() || cancel.isCancellationRequested())
-        return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Delegated review cancelled"));
-    if (a->reviewConsumed)
-        return pr::failedTask(pr::makeError(pr::ErrorCode::ConfigConflict, "Delegated review already consumed"));
+        return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Model call cancelled"));
+    if (a->textCallConsumed)
+        return pr::failedTask(pr::makeError(pr::ErrorCode::ConfigConflict, "Current-text model call already consumed"));
 
     const auto& baseline = a->baseline;
     if (baseline.messages.isEmpty() || baseline.messages.last().role != "user" || baseline.messages.last().content.trimmed().isEmpty() ||
         !baseline.messages.last().toolCallId.isEmpty() || !baseline.messages.last().toolCalls.isEmpty() ||
         (baseline.config.provider == ModelProvider::Vllm &&
          (!isLocalModelEndpoint(baseline.config.endpoint) || baseline.config.endpoint != baseline.approvedEndpoint)))
-        return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Review requires authorized current user text and destination"));
+        return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Preset requires authorized current user text and destination"));
 
+    // Reserve before consulting another plugin; a reentrant call cannot consume the same Run.
+    a->textCallConsumed = true;
+    if (isSkillFamily(expectedPreset)) {
+        if (!a->skillAvailable || !a->skillAvailable())
+            return pr::failedTask(pr::makeError(pr::ErrorCode::DependencyMissing, "Selected skill version was withdrawn"));
+        if (state_->runs.value(id) != a || a->released || state_->closing || a->stop.isCancellationRequested() ||
+            cancel.isCancellationRequested())
+            return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Skill Run retired"));
+    }
     ModelRequest request;
     request.config = baseline.config;
     request.approvedEndpoint = baseline.approvedEndpoint;
-    request.messages = {{"system", QStringLiteral("Review only the text in the next user message. In the user's language, "
-        "give a concise assessment, identify issues supported by the text, and suggest specific improvements. "
-        "If the text is insufficient, say what is missing.")}, {"user", baseline.messages.last().content}};
+    request.messages = {{"system", std::move(system)}, {"user", baseline.messages.last().content}};
     auto call = std::make_shared<Call>();
     call->ownerStop = a->stop;
     call->stepStop = cancel;
     call->delta = std::move(delta);
     call->agentReply = std::move(output);
-    a->reviewConsumed = true;
     return state_->start(a, call, std::move(request));
 }
 

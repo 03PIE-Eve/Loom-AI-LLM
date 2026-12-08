@@ -1,4 +1,5 @@
 #include "workbench_view.hpp"
+#include <loom_ai/skills.hpp>
 
 #include <QApplication>
 #include <QCheckBox>
@@ -90,6 +91,56 @@ void commandFlow(WorkbenchView& view)
     key(editor, Qt::Key_Slash, "/");
     key(editor, Qt::Key_Escape);
     check(menu->isHidden() && editor->toPlainText() == "/", "escape preserves a literal trigger");
+}
+
+void skillFlow(WorkbenchView& view)
+{
+    using loom_ai::ports::skillPresetId;
+    const auto selected = skillPresetId("outline", "1.2", QString(64, 'a'), "Outline the text.");
+    const auto replacement = skillPresetId("outline", "1.3", QString(64, 'b'), "Outline approved text.");
+    const auto reserved = skillPresetId("new", "1", QString(64, 'c'), "Describe a change.");
+    const QVector<PresetChoice> options{{"materials", "Materials", true}, {selected, "Outline 1.2"}, {reserved, "New 1"}};
+    auto* editor = get<QPlainTextEdit>(view, "loomAiPrompt");
+    auto* menu = get<QListWidget>(view, "loomAiComposerMenu");
+    auto* mode = get<QComboBox>(view, "loomAiMode");
+    auto* preset = get<QComboBox>(view, "loomAiAgentPreset");
+    auto* scope = get<QLabel>(view, "loomAiSkillScope");
+    auto* send = get<QPushButton>(view, "loomAiSend");
+    view.setAgentAvailable(true);
+    view.setPresets({{selected, "Outline 1.2"}}, {});
+    mode->setCurrentIndex(1);
+    check(preset->currentIndex() == -1 && !scope->isVisible(), "catalog implicitly selected a skill");
+    view.setPresets(options, "materials");
+    mode->setCurrentIndex(0);
+    focusEditor(view, editor, "keep ");
+    editor->insertPlainText("/outline");
+    check(menu->count() == 1 && menu->item(0)->data(Qt::UserRole).toString() == selected, "wrong version in slash menu");
+    key(editor, Qt::Key_Return);
+    check(editor->toPlainText() == "keep " && mode->currentData().toBool() && preset->currentData() == selected &&
+          scope->isVisible() && scope->toolTip() == selected && scope->text().contains("1.2"), "slash lost scope or draft");
+    editor->insertPlainText("this text");
+    QString applied, question;
+    QObject receiver;
+    QObject::connect(&view, &WorkbenchView::sendRequested, &receiver,
+        [&](const QString& text, const QString& path, bool upload, bool, const QString&, const QString& preset) {
+            applied = preset; question = text;
+            check(path.isEmpty() && !upload, "skill acquired a file grant");
+        });
+    send->click();
+    check(question == "keep this text" && applied == selected, "slash choice did not reach normal submission");
+    focusEditor(view, editor);
+    editor->insertPlainText("/new");
+    check(menu->count() == 1 && menu->item(0)->data(Qt::UserRole).toString() == "new", "built-in command shadowed");
+    key(editor, Qt::Key_Escape);
+
+    view.setPresets({{"materials", "Materials", true}, {replacement, "Outline 1.3"}}, selected);
+    editor->setPlainText("ordinary");
+    check(preset->currentData() == selected && !send->isEnabled() && scope->isHidden(), "old version substituted");
+    mode->setCurrentIndex(0);
+    send->click();
+    check(send->isEnabled() && applied.isEmpty() && question == "ordinary" && scope->isHidden(), "direct Q&A retained skill");
+    view.setPresets({}, {});
+    view.setAgentAvailable(false);
 }
 
 void excerptFlow(WorkbenchView& view)
@@ -194,6 +245,7 @@ int main(int argc, char** argv)
     view.show();
     view.setSessions({{"a", "A"}, {"b", "B"}}, "a");
     commandFlow(view);
+    skillFlow(view);
     excerptFlow(view);
     std::cout << "composer interactions passed\n";
 }

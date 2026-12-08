@@ -1,4 +1,5 @@
 #include "workbench_view.hpp"
+#include "../skill_scope.hpp"
 #include "composer_menu.hpp"
 #include "transcript_navigation.hpp"
 #include "plan_checklist.hpp"
@@ -22,6 +23,7 @@
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSaveFile>
+#include <QSet>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QTextBrowser>
@@ -349,6 +351,10 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
     reviewScope_ = plainLabel(tr("审阅范围：仅发送本轮输入的文字。"), composer);
     reviewScope_->setObjectName("loomAiDelegationScope");
     box->addWidget(reviewScope_);
+    skillScope_ = plainLabel({}, composer);
+    skillScope_->setWordWrap(true);
+    skillScope_->setObjectName("loomAiSkillScope");
+    box->addWidget(skillScope_);
     upload_ = new QCheckBox(composer);
     upload_->setObjectName(QStringLiteral("loomAiAllowMaterialUpload"));
     box->addWidget(upload_);
@@ -366,6 +372,13 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
             choices = {{"new", tr("/new　新建会话")}, {"sessions", tr("/sessions　搜索已有会话")},
                        {"file", tr("/attach　选取本地文档…")}, {"model", tr("/model　模型设置…")}};
             if (summaryCanGenerate_ || summaryStored_) choices.append({"compact", tr("/compact　会话摘要…")});
+            for (int index = 0; agentAvailable_ && !running_ && index < preset_->count(); ++index) {
+                const auto token = preset_->itemData(index).toString();
+                const auto command = loom_ai::ports::skillCommandName(token);
+                static const QSet<QString> reserved{"new", "sessions", "attach", "model", "compact"};
+                if (!command.isEmpty() && !reserved.contains(command.toLower()) && preset_->itemData(index, Qt::UserRole + 1).toBool())
+                    choices.append({token, QStringLiteral("/%1　%2").arg(command, preset_->itemText(index))});
+            }
         } else {
             choices.append({"file", tr("本地文档…")});
             if (!historyLoading_ && transcriptSession_ == activeId_ && !activeId_.isEmpty()) {
@@ -378,7 +391,15 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
         }
         return choices;
     }, [this](const QString& action) {
-        if (action == "compact") summaryButton_->click();
+        if (loom_ai::ports::isSkillPreset(action)) {
+            const auto index = preset_->findData(action);
+            if (agentAvailable_ && !running_ && index >= 0 && preset_->itemData(index, Qt::UserRole + 1).toBool()) {
+                mode_->setCurrentIndex(mode_->findData(true));
+                preset_->setCurrentIndex(index);
+                emit presetRequested(activeId_, action);
+                updateControls();
+            }
+        } else if (action == "compact") summaryButton_->click();
         else if (action == "new") newSession_->click();
         else if (action == "sessions") {
             sidebarToggle_->setChecked(true);
@@ -595,6 +616,7 @@ void WorkbenchView::setPresets(const QVector<PresetChoice>& choices, const QStri
         preset_->addItem(label, id);
         preset_->setItemData(preset_->count() - 1, available, Qt::UserRole + 1);
         preset_->setItemData(preset_->count() - 1, acceptsMaterials, Qt::UserRole + 2);
+        if (loom_ai::ports::isSkillPreset(id)) preset_->setItemData(preset_->count() - 1, id, Qt::ToolTipRole);
     };
     const QSignalBlocker block(preset_);
     bool same = !missing && choices.size() == preset_->count();
@@ -606,11 +628,18 @@ void WorkbenchView::setPresets(const QVector<PresetChoice>& choices, const QStri
         for (const auto& choice : choices) add(choice.label, choice.id, true, choice.acceptsMaterials);
         if (missing) {
             if (choices.isEmpty()) add(tr("使用默认 Agent"), {}, true, true);
-            add(tr("预设不可用 · %1").arg(selectedId), selectedId, false, false);
+            const auto label = loom_ai::ports::isSkillPreset(selectedId) ? selectedId.section('#', 0, 0).mid(5) : selectedId;
+            add(tr("预设不可用 · %1").arg(label), selectedId, false, false);
         }
     }
-    const int selected = preset_->findData(selectedId);
-    preset_->setCurrentIndex(selected >= 0 ? selected : (preset_->count() ? 0 : -1));
+    int selected = preset_->findData(selectedId);
+    if (selected < 0) {
+        for (int i = 0; i < preset_->count(); ++i) {
+            if (!loom_ai::isSkillFamily(preset_->itemData(i).toString())) { selected = i; break; }
+        }
+    }
+    preset_->setCurrentIndex(selected);
+    composerMenu_->refreshIfOpen();
     updateControls();
 }
 
@@ -634,7 +663,14 @@ void WorkbenchView::updateControls()
     const bool attached = draft.hasMaterial();
     const bool enhanced = agentAvailable_ && mode_->currentData().toBool();
     const bool onlyMessages = enhanced && preset_->count() && !preset_->currentData(Qt::UserRole + 2).toBool();
-    reviewScope_->setVisible(enhanced && preset_->currentData().toString() == "delegated-review");
+    const auto selectedPreset = preset_->currentData().toString();
+    reviewScope_->setVisible(enhanced && selectedPreset == "delegated-review");
+    const bool skill = enhanced && loom_ai::ports::isSkillPreset(selectedPreset) && preset_->currentData(Qt::UserRole + 1).toBool();
+    skillScope_->setVisible(skill);
+    if (skill) {
+        skillScope_->setText(tr("技能 %1 · 仅发送本轮输入的文字").arg(preset_->currentText()));
+        skillScope_->setToolTip(selectedPreset);
+    }
     const bool remoteUpload = attached && !onlyMessages && modelSettings_.provider == QStringLiteral("vllm");
     QString name = QFileInfo(draft.materialPath).fileName();
     QString tooltip = draft.materialPath;

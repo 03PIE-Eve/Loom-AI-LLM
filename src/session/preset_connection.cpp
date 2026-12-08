@@ -1,4 +1,6 @@
 #include "preset_connection.hpp"
+#include "../skill_scope.hpp"
+#include <algorithm>
 
 namespace loom_ai {
 namespace pr = plugin_runtime;
@@ -53,7 +55,7 @@ bool PresetConnection::available() const
 
 bool PresetConnection::acceptsMaterials(const QString& id) const
 {
-    if (id == "delegated-review") return false; // The LLM owner admits only the current user message.
+    if (usesOnlyCurrentText(id)) return false; // The LLM owner admits only the current user message.
     if (id.isEmpty()) return true; // AgentPort v1 default.
     if (!policies_.ready()) return id == "materials"; // Published by the 1.1 Agent.
     bool accepts = false;
@@ -71,6 +73,12 @@ QVector<ports::AgentPreset> PresetConnection::choices() const
     if (available())
         presets_.ref->withService([&](ports::AgentPresetPort& port) { values = port.presets(); });
     return values;
+}
+
+bool PresetConnection::offers(const QString& presetId) const
+{
+    const auto current = choices();
+    return std::any_of(current.cbegin(), current.cend(), [&](const auto& item) { return item.id == presetId; });
 }
 
 ports::Task PresetConnection::start(const QString& presetId, ports::RunInput run, ports::Delta delta,

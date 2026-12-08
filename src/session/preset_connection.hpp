@@ -11,6 +11,7 @@ public:
     explicit PresetConnection(std::function<void()> changed);
     plugin_runtime::Result<void> mount(plugin_runtime::Context root);
     bool available() const;
+    bool offers(const QString& presetId) const;
     bool acceptsMaterials(const QString& presetId) const;
     QVector<ports::AgentPreset> choices() const;
     ports::Task start(const QString& presetId, ports::RunInput run, ports::Delta delta,

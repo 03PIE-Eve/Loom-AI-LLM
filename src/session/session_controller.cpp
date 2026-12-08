@@ -1,4 +1,5 @@
 #include "session_controller.hpp"
+#include "../skill_scope.hpp"
 #include "transcript.hpp"
 #include "send_scope.hpp"
 #include <QDir>
@@ -284,6 +285,10 @@ void SessionController::submit(const QString& text, const QString& path, bool up
     if (agentMode && (!agent_ || agentLifetime_.isCancellationRequested())) {
         return reject(tr("Agent 当前不可用。请选择直接问答或重新启用插件。"));
     }
+    if (agentMode && isSkillFamily(presetId) && (!ports::isSkillPreset(presetId) || !presets_->offers(presetId))) {
+        render();
+        return reject(tr("所选技能版本已下线，请重新选择"));
+    }
     const auto excerpt = page_ ? page_->submittedExcerpt(before, submissionId) : ui::HistoryExcerpt{};
     const bool withExcerpt = !excerpt.runId.isEmpty();
     const auto file = page_ ? page_->submittedFile(before, submissionId) : ui::WorkspaceFileDraft{};
@@ -311,10 +316,10 @@ void SessionController::submit(const QString& text, const QString& path, bool up
         const auto bytes = content.toUtf8();
         if (bytes.size() > 4 * 1024 * 1024) return reject(tr("请选择不超过 4 MiB 的历史片段"));
         run->input.materials.append({excerpt.materialName(), bytes, true, run->input.endpoint, {}, {}});
-    } else if (run->presetId != "delegated-review") {
+    } else if (!usesOnlyCurrentText(run->presetId)) {
         run->previous = summaries_.messagesForRun();
     }
-    if (run->presetId != "delegated-review" && !withExcerpt && usesEndpoint(run->settings) && std::any_of(turns_.begin(), turns_.end(), [&](const HistoryTurn& turn) {
+    if (!usesOnlyCurrentText(run->presetId) && !withExcerpt && usesEndpoint(run->settings) && std::any_of(turns_.begin(), turns_.end(), [&](const HistoryTurn& turn) {
         return turn.status == "completed" && (!turn.materials.isEmpty() || turn.endpoint != settings_.endpoint);
     })) {
         const auto historyText = summaries_.usesStoredSummary() ? tr("已应用的会话摘要及后续问答") : tr("本会话以前已完成的问答文字");
@@ -345,6 +350,9 @@ void SessionController::retry(const QString& taskId)
     if (original.mode == "agent" && (!agent_ || agentLifetime_.isCancellationRequested())) {
         showError(tr("重试此任务需要 Agent 和 Harness")); return;
     }
+    if (isSkillFamily(original.presetId) && (!ports::isSkillPreset(original.presetId) || !presets_->offers(original.presetId))) {
+        showError(tr("原技能版本已下线，无法重试")); return;
+    }
     if (original.provider != "replay" && original.provider != "vllm") { showError(tr("原模型尚未接入")); return; }
     const auto origin = selected_;
     auto run = std::make_shared<Run>();
@@ -357,8 +365,8 @@ void SessionController::retry(const QString& taskId)
     if (usesEndpoint(run->settings)) {
         QStringList files;
         for (const auto& m : original.materials) files << m.name;
-        const auto scopeText = original.presetId == "delegated-review"
-            ? tr("将原问题的本轮文字重新发送至 %1 进行委派审阅？").arg(original.endpoint)
+        const auto scopeText = usesOnlyCurrentText(original.presetId)
+            ? tr("将原问题的本轮文字重新发送至 %1？").arg(original.endpoint)
             : tr("重发原问题及已选快照到 %1？\n%2").arg(original.endpoint, files.join(", "));
         ui::askSendScope(page_, this, ui::SendScope::Retry, scopeText,
             [this, run, taskId, origin, page = page_, epoch = refresh_](std::optional<bool> consent) {
@@ -481,8 +489,12 @@ void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> 
         run->draft += text;
         if (page_ && selected_ == run->admission.conversationId) page_->setStreamingDraft(run->draft);
     };
+    std::function<bool()> skillAvailable;
+    if (ports::isSkillPreset(run->presetId)) {
+        skillAvailable = [catalog = presets_, preset = run->presetId] { return catalog->offers(preset); };
+    }
     model_->admit(id, baseline, run->acceptsMaterials ? materials : QVector<ports::Material>{},
-                  run->acceptsMaterials ? permitted : QSet<QString>{}, run->stop.token(), run->presetId, std::move(run->workflow));
+                  run->acceptsMaterials ? permitted : QSet<QString>{}, run->stop.token(), run->presetId, std::move(run->workflow), std::move(skillAvailable));
     if (run->stop.token().isCancellationRequested()) {
         run->pending = pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Cancelled"));
     } else if (!enhanced) {
@@ -514,6 +526,8 @@ void SessionController::update(const std::shared_ptr<Run>& run, const ports::Pub
         if (run->presetId != "delegated-review" || event.id != expected ||
             event.text != ports::delegatedReviewChildId(run->admission.runId)) return;
     }
+    if (event.kind == "skill_activated" &&
+        (!ports::isSkillPreset(run->presetId) || event.id != "skill.activated" || event.text != run->presetId)) return;
     if (event.kind == "agent_preset") {
         for (const auto& preset : presets_->choices())
             if (preset.id == event.text) { canonical.text = preset.label; break; }

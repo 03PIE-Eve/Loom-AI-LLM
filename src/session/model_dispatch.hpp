@@ -5,6 +5,7 @@
 #include <loom_ai/workflow_material.hpp>
 #include <loom_ai/action_receipts.hpp>
 #include <loom_ai/delegated_review.hpp>
+#include <loom_ai/skills.hpp>
 #include <loom_ai/planning.hpp>
 #include <QObject>
 #include <QSet>
@@ -12,7 +13,7 @@
 namespace loom_ai {
 
 class ModelDispatch final : public QObject, public ports::ModelPort, public ports::MaterialSourcePort, public ports::PlanningPort,
-                            public ports::DelegatedReviewPort {
+                            public ports::DelegatedReviewPort, public ports::SkillModelPort {
 public:
     using Runner = std::function<ModelResult(const ModelRequest&, const Cancelled&, const TextDelta&)>;
     explicit ModelDispatch(QObject* parent = nullptr);
@@ -26,7 +27,8 @@ public:
         QSet<QString> decidedRuns;
     };
     void admit(const QString& runId, ModelRequest baseline, QVector<ports::Material> materials,
-               QSet<QString> remotelyPermitted, plugin_runtime::CancellationToken stop, QString presetId = {}, WorkflowTask task = {});
+               QSet<QString> remotelyPermitted, plugin_runtime::CancellationToken stop, QString presetId = {}, WorkflowTask task = {},
+               std::function<bool()> skillAvailable = {});
     void release(const QString& runId);
     ModelUsage usage(const QString& runId) const;
     bool approveMaterial(const QString& runId, const QString& actionId, bool allow);
@@ -41,11 +43,15 @@ public:
     ports::Task plan(const QString& runId, plugin_runtime::CancellationToken cancel, std::shared_ptr<ports::PlanReply>) override;
     ports::Task review(QString parentRunId, QString childId, plugin_runtime::CancellationToken cancel,
                        ports::Delta delta, std::shared_ptr<ports::AgentReply> output) override;
+    ports::Task generateWithSkill(QString runId, QString presetId, QString instructions, plugin_runtime::CancellationToken,
+                                  ports::Delta, std::shared_ptr<ports::AgentReply>) override;
     ports::Task shutdown();
 
 private:
     friend class MaterialWorkflow;
     ports::Task send(ports::ModelStep, ports::Delta, std::shared_ptr<ports::ModelReply>, std::shared_ptr<ports::PlanReply>);
+    ports::Task runCurrentText(const QString& id, const QString& expectedPreset, QString instructions,
+                               plugin_runtime::CancellationToken, ports::Delta, std::shared_ptr<ports::AgentReply>);
     struct State;
     std::shared_ptr<State> state_;
 };
