@@ -144,6 +144,9 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     if (!goals.hasValue()) return goals;
     const auto schedules = mountConnection<ScheduledWorkflowPort>(root, session, scheduledWorkflowKey, &SessionController::scheduledWorkflows);
     if (!schedules.hasValue()) return schedules;
+    const auto recurringSchedules = mountConnection<ScheduledWorkflowCalendarPort>(root, session, scheduledWorkflowCalendarKey,
+        &SessionController::scheduledWorkflows, &loom_ai::ScheduledWorkflowConnection::detachCalendar);
+    if (!recurringSchedules.hasValue()) return recurringSchedules;
     const auto scheduleTools = mountConnection<HarnessPort>(root, session, harnessKey, &SessionController::scheduledWorkflows,
         &loom_ai::ScheduledWorkflowConnection::detachTools);
     if (!scheduleTools.hasValue()) return scheduleTools;

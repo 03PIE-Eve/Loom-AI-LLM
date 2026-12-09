@@ -262,10 +262,173 @@ void exerciseScheduledWorkflow()
     sqlite3_close(raw);
     check(unchanged, "optional scheduled history made ordinary v10 data incompatible");
 }
+
+void exerciseRecurringWorkflow()
+{
+    using State = HistoryRecurringWorkflowState;
+    using Decision = RecurringResolution::Decision;
+    QTemporaryDir original;
+    QTemporaryDir copy;
+    constexpr qint64 first = 1796798400000LL;
+    constexpr qint64 minute = 60000;
+    const HistoryScheduledRoute route{"vllm", "qwen35-4b", "http://127.0.0.1:8000/v1/chat/completions"};
+    const HistoryScheduledRoute wrongRoute{"vllm", "other", route.endpoint};
+    const ports::ReminderCalendarRule rule{ports::ReminderCalendarKind::Cron, "UTC", 0, 0, 0, "* * * * *"};
+    const QByteArray bytes("Recurring snapshot\n");
+    QString owner, scope;
+    HistoryAdmission firstRun, finalRun, interruptedRun;
+    ports::RecurringWorkflowEntry interrupted, waiting;
+    {
+        HistoryStore store(original.path());
+        scope = store.recurringWorkflowScope();
+        check(scope.size() == 64 && scope != store.scheduledWorkflowScope() && scope != store.reminderScope(),
+              "recurring permission reused a product scope");
+        owner = store.createConversation("Recurring owner");
+        const auto neighbor = store.createConversation("Other owner");
+        const HistoryRecurringWorkflowGrant templateGrant{{{}, scope, owner, rule}, "Recurring", "Read the approved snapshot",
+            route, "notes.md", bytes, first + 30 * minute, 2};
+        const auto create = [&](const QString& id, int cap = 2) {
+            auto grant = templateGrant;
+            grant.definition.id = id;
+            grant.approvedRuns = cap;
+            check(store.saveRecurringWorkflow(grant, first - 1).state == State::Arming, "recurring permission was not stored");
+            return grant;
+        };
+        const auto grant = create("primary");
+        auto modified = grant;
+        modified.approvedRuns = 3;
+        rejected([&] { store.saveRecurringWorkflow(modified, first - 1); });
+        const auto entry = [&](const ports::RecurringWorkflowDefinition& definition, int ordinal, bool newerDue = false) {
+            const auto pending = first + ordinal * minute;
+            return ports::RecurringWorkflowEntry{definition, first, newerDue ? pending + minute : pending + 2 * minute,
+                                                 pending, ordinal ? pending - minute : 0};
+        };
+        auto wrongRule = grant.definition;
+        wrongRule.rule.expression = "0 * * * *";
+        check(!store.markRecurringWorkflowArmed(wrongRule) && store.markRecurringWorkflowArmed(grant.definition),
+              "arming did not bind the originally approved rule");
+        auto wrongOwner = grant.definition;
+        wrongOwner.conversationId = neighbor;
+        check(store.resolveRecurringWorkflow(entry(wrongOwner, 0), route, true, first).decision == Decision::Wait &&
+              store.resolveRecurringWorkflow(entry(wrongRule, 0), route, true, first).decision == Decision::Wait,
+              "unrelated timing definition was eligible");
+        const auto firstSlot = entry(grant.definition, 0, true);
+        check(store.resolveRecurringWorkflow(firstSlot, route, false, first + minute).decision == Decision::AckSkipped &&
+              store.resolveRecurringWorkflow(firstSlot, route, true, first + minute).decision == Decision::AckExisting &&
+              !store.recurringWorkflows(owner).front().admittedRuns && store.turns(owner).isEmpty(),
+              "obsolete pending slot consumed Run budget");
+
+        const auto following = entry(grant.definition, 1);
+        const auto ordinary = store.submit({owner, "prior", "Manual", "replay", "replay", "local:replay"});
+        check(store.resolveRecurringWorkflow(following, route, true, first + minute).decision == Decision::Wait &&
+              store.resolveRecurringWorkflow(following, route, false, first + minute).decision == Decision::Wait,
+              "recurring admission bypassed owner readiness");
+        check(store.finish(ordinary.runId, ordinary.attemptId, HistoryOutcome::Completed, "Prior"), "could not release owner");
+        const auto launched = store.resolveRecurringWorkflow(following, route, true, first + minute);
+        check(launched.decision == Decision::AckThenDispatch && launched.launch &&
+              launched.launch->input.materials.front().content == bytes, "next valid timing did not admit immutable material");
+        firstRun = launched.launch->admission;
+        check(store.resolveRecurringWorkflow(following, route, true, first + minute).decision == Decision::AckExisting &&
+              store.canDispatchScheduledWorkflow(firstRun, route, first + minute), "recurring receipt was not exact-once");
+        const auto material = launched.launch->input.materials.front();
+        check(store.appendPublicEvent(firstRun.runId, "workflow-read", "approval_requested", "Approved") &&
+              !store.recordScheduledWorkflowRead(firstRun, wrongRoute, material.materialId, material.sha256,
+                                                 "Approved", first + minute) &&
+              store.recordScheduledWorkflowRead(firstRun, route, material.materialId, material.sha256,
+                                                "Approved", first + minute),
+              "shared read approval did not validate the recurring owner and digest");
+        check(store.finish(firstRun.runId, firstRun.attemptId, HistoryOutcome::Completed, "Recurring result", {material.materialId}),
+              "first recurring result did not settle");
+        const auto branch = store.branchFrom(firstRun.runId);
+        check(store.turns(branch).last().text == "Recurring result" && store.turns(branch).last().materials.isEmpty() &&
+              store.recurringWorkflows(branch).isEmpty(), "branch did not isolate the recurring grant");
+        for (const auto& event : store.eventsAfter(branch, 0))
+            check(event.updateId != "llm.decision/workflow-read", "branch retained standing recurring decision");
+
+        const auto last = store.resolveRecurringWorkflow(entry(grant.definition, 2), route, true, first + 2 * minute);
+        check(last.decision == Decision::AckThenDispatch && last.launch &&
+              last.launch->admission.taskId != firstRun.taskId, "later occurrence reused the prior Task");
+        finalRun = last.launch->admission;
+        const auto exhausted = store.recurringWorkflows(owner).front();
+        check(exhausted.state == State::Exhausted && exhausted.admittedRuns == 2 && exhausted.runId == finalRun.runId &&
+              store.canDispatchScheduledWorkflow(finalRun, route, first + 2 * minute),
+              "exhaustion blocked the claimed final Run");
+        check(store.resolveRecurringWorkflow(entry(grant.definition, 3), route, true, first + 3 * minute).decision == Decision::AckSkipped &&
+              !store.cancelRecurringWorkflow(neighbor, grant.definition.id) &&
+              store.cancelRecurringWorkflow(owner, grant.definition.id).value_or(QString{}) == finalRun.runId &&
+              !store.canDispatchScheduledWorkflow(finalRun, route, first + 3 * minute),
+              "exhausted or revoked scope admitted extra work");
+        check(store.finish(finalRun.runId, finalRun.attemptId, HistoryOutcome::Cancelled, "Stopped"),
+              "cancellation did not settle the exact active Run");
+
+        const auto invalid = create("invalid");
+        check(store.markRecurringWorkflowInvalidRule(invalid.definition) && !store.markRecurringWorkflowArmed(invalid.definition),
+              "provider rule rejection did not terminate the grant");
+        const auto expired = create("expired");
+        store.expireRecurringWorkflows(expired.expiresAtUtcMs);
+        check(store.resolveRecurringWorkflow(entry(expired.definition, 0), route, true, expired.expiresAtUtcMs).decision == Decision::AckSkipped,
+              "expiry failed to consume timing without Run");
+        const auto changed = create("changed");
+        check(store.resolveRecurringWorkflow(entry(changed.definition, 0), wrongRoute, true, first).decision == Decision::AckSkipped &&
+              store.resolveRecurringWorkflow(entry(changed.definition, 1), route, true, first + minute).decision == Decision::AckSkipped,
+              "route restoration resurrected permission");
+        const auto pendingCancel = create("cancel-unused");
+        const auto cancelled = store.cancelRecurringWorkflow(owner, pendingCancel.definition.id);
+        check(cancelled && cancelled->isEmpty(), "unstarted grant made cancellation look like a Run");
+        interrupted = entry(create("interrupted").definition, 0);
+        waiting = entry(create("waiting", 1).definition, 0);
+        const auto active = store.resolveRecurringWorkflow(interrupted, route, true, first);
+        check(active.launch.has_value(), "could not create restart Run");
+        interruptedRun = active.launch->admission;
+        check(store.resolveRecurringWorkflow(waiting, route, true, first).decision == Decision::Wait &&
+              store.scheduledWorkflows().isEmpty(), "recurring shadow appeared to the one-time scheduler");
+    }
+    check(QFile::copy(original.filePath("history.sqlite3"), copy.filePath("history.sqlite3")), "could not copy recurring history");
+    {
+        HistoryStore cloned(copy.path());
+        check(cloned.recurringWorkflowScope() != scope && cloned.recurringWorkflows().isEmpty() &&
+              cloned.resolveRecurringWorkflow(waiting, route, true, first).decision == Decision::Wait &&
+              !cloned.canDispatchScheduledWorkflow(interruptedRun, route, first), "copied history acquired recurring permission");
+    }
+    {
+        HistoryStore reopened(original.path());
+        check(reopened.resolveRecurringWorkflow(interrupted, route, true, first).decision == Decision::AckExisting &&
+              !reopened.canDispatchScheduledWorkflow(interruptedRun, route, first) &&
+              reopened.resolveRecurringWorkflow(waiting, route, true, first).decision == Decision::AckThenDispatch,
+              "restart replay reissued a claim or lost eligible pending work");
+    }
+    sqlite3* raw = nullptr;
+    const auto file = original.filePath("history.sqlite3").toUtf8();
+    check(sqlite3_open_v2(file.constData(), &raw, SQLITE_OPEN_READONLY, nullptr) == SQLITE_OK, "cannot inspect recurring shadows");
+    sqlite3_stmt* query = nullptr;
+    check(sqlite3_prepare_v2(raw, "SELECT count(*),count(DISTINCT run) FROM scheduled_workflow_grants_v1 "
+                                 "WHERE origin_scope=? AND state='cancelled' AND length(material_bytes)=0 AND prompt='' AND endpoint=''",
+                                 -1, &query, nullptr) == SQLITE_OK,
+          "legacy filter index cannot be read");
+    const auto encodedScope = scope.toUtf8();
+    sqlite3_bind_text(query, 1, encodedScope.constData(), encodedScope.size(), SQLITE_TRANSIENT);
+    check(sqlite3_step(query) == SQLITE_ROW && sqlite3_column_int(query, 0) == 4 && sqlite3_column_int(query, 1) == 4,
+          "legacy filter rows were executable, missing, or duplicated");
+    sqlite3_finalize(query);
+    query = nullptr;
+    check(sqlite3_prepare_v2(raw, "SELECT count(*) FROM materials m WHERE m.task=? AND NOT EXISTS("
+                                 "SELECT 1 FROM scheduled_workflow_grants_v1 s JOIN runs r ON r.id=s.run WHERE r.task=m.task)",
+                             -1, &query, nullptr) == SQLITE_OK, "old branch filter could not run against the history");
+    const auto task = firstRun.taskId.toUtf8();
+    sqlite3_bind_text(query, 1, task.constData(), task.size(), SQLITE_TRANSIENT);
+    check(sqlite3_step(query) == SQLITE_ROW && sqlite3_column_int(query, 0) == 0,
+          "an older reader could copy a recurring material snapshot into a branch");
+    sqlite3_finalize(query);
+    query = nullptr;
+    check(sqlite3_prepare_v2(raw, "PRAGMA user_version", -1, &query, nullptr) == SQLITE_OK &&
+          sqlite3_step(query) == SQLITE_ROW && sqlite3_column_int(query, 0) == 10, "recurring feature rewrote core schema version");
+    sqlite3_finalize(query);
+    sqlite3_close(raw);
+}
 }
 
 int main()
 {
-    try { exercise(); exerciseScheduledWorkflow(); }
+    try { exercise(); exerciseScheduledWorkflow(); exerciseRecurringWorkflow(); }
     catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
 }

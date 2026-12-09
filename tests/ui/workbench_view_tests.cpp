@@ -31,6 +31,8 @@
 #include <QTextBrowser>
 #include <QTreeWidget>
 #include <QShortcut>
+#include <QSpinBox>
+#include <QStandardItemModel>
 
 #include <cstdlib>
 #include <iostream>
@@ -1060,6 +1062,131 @@ void scheduledWorkflowReviewFlow()
 }
 
 
+void recurringWorkflowCalendarFlow()
+{
+    WorkbenchView view;
+    view.resize(980, 690);
+    view.show();
+    view.setSessions({{"origin", "Original"}}, "origin");
+    view.setScheduledWorkflowAccess(true, true, false);
+    item<QPushButton>(view, "loomAiScheduledWorkflows")->click();
+    auto* dialog = item<QDialog>(view, "loomAiScheduledWorkflowDialog");
+    auto* kind = item<QComboBox>(*dialog, "loomAiScheduledWorkflowKind");
+    auto* model = qobject_cast<QStandardItemModel*>(kind->model());
+    auto* runs = item<QSpinBox>(*dialog, "loomAiScheduledWorkflowMaxRuns");
+    auto* due = item<QDateTimeEdit>(*dialog, "loomAiScheduledWorkflowDue");
+    auto* request = item<QPushButton>(*dialog, "loomAiScheduledWorkflowReviewButton");
+    require(kind->currentData() == "fixed" && due->isVisible() && !runs->isVisible() &&
+            model && !model->item(kind->findData("cron"))->isEnabled(),
+            "legacy Harness did not retain the original Once draft");
+
+    QObject calls;
+    QVector<ScheduledWorkflowDraft> drafts;
+    QStringList cancelled;
+    QString confirmed;
+    QObject::connect(&view, &WorkbenchView::scheduledWorkflowReviewRequested, &calls,
+        [&](const QString& session, const ScheduledWorkflowDraft& draft) {
+            require(session == "origin", "recurring draft lost its conversation");
+            drafts.append(draft);
+        });
+    QObject::connect(&view, &WorkbenchView::scheduledWorkflowConfirmRequested, &calls,
+        [&](const QString& session, const QString& id) { confirmed += session + "/" + id; });
+    QObject::connect(&view, &WorkbenchView::scheduledWorkflowCancelRequested, &calls,
+        [&](const QString& session, const QString& id) { cancelled.append(session + "/" + id); });
+
+    view.setScheduledWorkflowAccess(true, true, true);
+    item<QPushButton>(*dialog, "loomAiScheduledWorkflowChoose")->click();
+    auto* picker = item<QFileDialog>(*dialog, "loomAiScheduledWorkflowPicker");
+    require(QMetaObject::invokeMethod(picker, "fileSelected", Q_ARG(QString, QStringLiteral("C:/fixture/periodic.md"))),
+            "could not choose the isolated scheduled file");
+    picker->reject();
+    item<QPlainTextEdit>(*dialog, "loomAiScheduledWorkflowPrompt")->setPlainText("periodic instruction");
+    const auto expires = QDateTime::currentDateTime().addSecs(7200);
+    item<QDateTimeEdit>(*dialog, "loomAiScheduledWorkflowExpires")->setDateTime(expires);
+
+    using loom_ai::ports::ReminderCalendarKind;
+    kind->setCurrentIndex(kind->findData("daily"));
+    auto* zone = item<QComboBox>(*dialog, "loomAiScheduledWorkflowZone");
+    zone->setCurrentText("America/New_York");
+    item<QTimeEdit>(*dialog, "loomAiScheduledWorkflowClock")->setTime(QTime(9, 5));
+    require(!due->isVisible() && runs->isVisible() && runs->value() == 2, "recurring draft lost its default limit");
+    runs->setValue(3);
+    request->click();
+    require(drafts.size() == 1 && drafts.back().rule && drafts.back().rule->kind == ReminderCalendarKind::Daily &&
+            drafts.back().rule->hour == 9 && drafts.back().rule->minute == 5 &&
+            drafts.back().rule->timeZone == "America/New_York", "daily rule did not retain its local time and zone");
+
+    kind->setCurrentIndex(kind->findData("weekly"));
+    request->click();
+    require(drafts.size() == 1, "weekly workflow accepted no weekdays");
+    item<QCheckBox>(*dialog, "loomAiScheduledWorkflowDay2")->setChecked(true);
+    item<QCheckBox>(*dialog, "loomAiScheduledWorkflowDay7")->setChecked(true);
+    request->click();
+    require(drafts.size() == 2 && drafts.back().rule && drafts.back().rule->kind == ReminderCalendarKind::Weekly &&
+            drafts.back().rule->weekdays == 66, "weekly workflow changed the selected weekdays");
+
+    kind->setCurrentIndex(kind->findData("cron"));
+    auto* cron = item<QLineEdit>(*dialog, "loomAiScheduledWorkflowCron");
+    cron->setText("*/5 9 *");
+    request->click();
+    require(drafts.size() == 2, "recurring workflow accepted incomplete Cron");
+    cron->setText("*/5 9-17 * * 1-5");
+    request->click();
+    require(drafts.size() == 3 && drafts.back().rule && drafts.back().rule->kind == ReminderCalendarKind::Cron &&
+            drafts.back().rule->expression == cron->text() && drafts.back().dueAtUtcMs == 0 &&
+            drafts.back().expiresAtUtcMs == expires.toMSecsSinceEpoch() && drafts.back().maxRuns == 3,
+            "Cron workflow lost the exact rule, limit or expiry");
+
+    const ModelSettings route;
+    ScheduledWorkflowReview review{"recurring", "periodic.md", drafts.back().prompt, route.model, route.endpoint,
+                                   QString(64, 'c'), {}, 0, expires.toMSecsSinceEpoch(), drafts.front().requestId,
+                                   drafts.front().rule, drafts.front().maxRuns};
+    view.showScheduledWorkflowReview("origin", review);
+    require(!view.findChild<QDialog*>("loomAiScheduledWorkflowReviewDialog"), "late daily response replaced the Cron draft");
+    review.requestId = drafts.back().requestId;
+    review.rule = drafts.back().rule;
+    review.maxRuns = drafts.back().maxRuns;
+    view.showScheduledWorkflowReview("origin", review);
+    auto* approval = item<QDialog>(view, "loomAiScheduledWorkflowReviewDialog");
+    require(item<QLabel>(*approval, "loomAiScheduledWorkflowReviewRule")->text() == QStringLiteral("Cron */5 9-17 * * 1-5") &&
+            item<QLabel>(*approval, "loomAiScheduledWorkflowReviewZone")->text() == "America/New_York" &&
+            item<QLabel>(*approval, "loomAiScheduledWorkflowReviewMaxRuns")->text() == "3" &&
+            item<QLabel>(*approval, "loomAiScheduledWorkflowReviewExpires")->text().contains(expires.toUTC().toString(Qt::ISODateWithMs)) &&
+            item<QLabel>(*approval, "loomAiScheduledWorkflowReviewSha256")->text() == review.sha256 &&
+            !approval->findChild<QLabel*>("loomAiScheduledWorkflowReviewDue"),
+            "periodic grant review substituted timing, zone, digest or limit");
+
+    auto* confirm = item<QPushButton>(*approval, "loomAiScheduledWorkflowConfirm");
+    view.setScheduledWorkflowAccess(true, true, false);
+    confirm->click();
+    require(dialog->isVisible() && !approval->isVisible() && !request->isEnabled() && confirmed.isEmpty(),
+            "losing recurring capability left the old grant confirmable");
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    kind->setCurrentIndex(kind->findData("fixed"));
+    require(request->isEnabled() && due->isVisible() && !runs->isVisible(), "Once creation did not survive losing recurring support");
+    request->click();
+    require(drafts.size() == 4 && !drafts.back().rule && drafts.back().maxRuns == 1 && drafts.back().dueAtUtcMs > 0,
+            "Once inherited the periodic execution budget or rule");
+    view.setScheduledWorkflowAccess(true, false, true);
+    require(!request->isEnabled() && model->item(kind->findData("cron"))->isEnabled(),
+            "losing Once support also disabled the independent calendar service");
+
+    view.showScheduledWorkflows("origin", {{"once", "once.md", route.model, "waiting", 1, true},
+        {"recurring", "periodic.md", route.model, "waiting", 0, true, review.rule, 3, 1}});
+    auto* rows = item<QListWidget>(*dialog, "loomAiScheduledWorkflowRows");
+    require(rows->count() == 2 && rows->item(1)->text().contains("America/New_York") &&
+            rows->item(1)->text().contains(QStringLiteral("1/3 次")) && !rows->item(1)->text().contains("1970"),
+            "mixed list hid the periodic rule, count or absence of a next occurrence");
+    view.setScheduledWorkflowAccess(true, false, false);
+    auto* cancel = item<QPushButton>(*dialog, "loomAiScheduledWorkflowCancel");
+    rows->setCurrentRow(0);
+    cancel->click();
+    rows->setCurrentRow(1);
+    cancel->click();
+    require(cancelled == QStringList({"origin/once", "origin/recurring"}), "both schedule kinds must be cancellable with providers down");
+}
+
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -1086,6 +1213,7 @@ int main(int argc, char* argv[])
     coldSearchPreviewHandoff();
     workspaceSearchArtifactResults();
     scheduledWorkflowReviewFlow();
+    recurringWorkflowCalendarFlow();
     std::cout << "workbench interactions passed\n";
     return EXIT_SUCCESS;
 }

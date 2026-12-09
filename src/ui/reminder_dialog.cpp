@@ -1,5 +1,4 @@
 #include "reminder_dialog.hpp"
-#include "reminder_schedule_editor.hpp"
 #include <QDateTime>
 #include <QTimeZone>
 #include <QDialogButtonBox>
@@ -17,19 +16,6 @@
 namespace loom::ai::ui {
 namespace {
 QString localTime(qint64 time) { return QDateTime::fromMSecsSinceEpoch(time, Qt::LocalTime).toString("yyyy-MM-dd HH:mm:ss"); }
-}
-CalendarLabel calendarLabel(const loom_ai::ports::ReminderCalendarRule& rule)
-{
-    using loom_ai::ports::ReminderCalendarKind;
-    if (rule.kind == ReminderCalendarKind::Cron) return {QObject::tr("Cron %1").arg(rule.expression), rule.timeZone};
-    const auto clock = QTime(rule.hour, rule.minute).toString("HH:mm");
-    if (rule.kind == ReminderCalendarKind::Daily) return {QObject::tr("每日 %1").arg(clock), rule.timeZone};
-    const QStringList labels{QObject::tr("周一"), QObject::tr("周二"), QObject::tr("周三"), QObject::tr("周四"),
-        QObject::tr("周五"), QObject::tr("周六"), QObject::tr("周日")};
-    QStringList days;
-    for (int i = 0; i < labels.size(); ++i)
-        if (rule.weekdays & (1u << i)) days.append(labels[i]);
-    return {QObject::tr("每周 %1 %2").arg(days.join(QObject::tr("、")), clock), rule.timeZone};
 }
 
 ReminderDialog::ReminderDialog(QWidget* parent) : QDialog(parent)

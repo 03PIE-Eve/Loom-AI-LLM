@@ -64,7 +64,7 @@ private:
     void commitAdmission(std::shared_ptr<Run> run, const QString& path, bool upload, const QString& retryTask);
     void rejectAdmission(const QString& before, const QString& token, const QString& reason);
     void dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> history);
-    bool startScheduledWorkflow(const HistoryScheduledWorkflowAdmission&, qint64 expiresAtUtcMs);
+    bool startScheduledWorkflow(const HistoryScheduledWorkflowAdmission&, qint64 expiresAtUtcMs, bool recurring);
     HistoryMaterial scheduledWorkflowSnapshot(const QString& path, const QString& endpoint) const;
     bool hasScheduledWorkflowRun(const QString& conversation, const QString& run) const;
     void cancelScheduledWorkflowRun(const QString& conversation, const QString& run);

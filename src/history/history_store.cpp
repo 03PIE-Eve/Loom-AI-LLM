@@ -242,6 +242,40 @@ CREATE TABLE IF NOT EXISTS scheduled_workflow_grants_v1(
 CREATE INDEX IF NOT EXISTS scheduled_workflow_owner_v1 ON scheduled_workflow_grants_v1(origin_scope,conversation,due_ms);
 )sql";
 
+constexpr const char* RecurringWorkflowSchema = R"sql(
+CREATE TABLE IF NOT EXISTS recurring_workflow_grants_v1(
+    id TEXT PRIMARY KEY NOT NULL, origin_scope TEXT NOT NULL,
+    conversation TEXT NOT NULL REFERENCES conversations(id),
+    title TEXT NOT NULL, prompt TEXT NOT NULL,
+    provider TEXT NOT NULL CHECK(provider='vllm'), model TEXT NOT NULL, endpoint TEXT NOT NULL,
+    material_id TEXT NOT NULL, material_name TEXT NOT NULL, material_bytes BLOB NOT NULL,
+    material_sha256 BLOB NOT NULL CHECK(length(material_sha256)=64),
+    calendar_rule BLOB NOT NULL, approved_ms INTEGER NOT NULL CHECK(approved_ms>0),
+    expires_ms INTEGER NOT NULL CHECK(expires_ms>approved_ms), approved_runs INTEGER NOT NULL CHECK(approved_runs>0),
+    state TEXT NOT NULL CHECK(state IN ('arming','armed','cancelled','expired','route_changed','exhausted','invalid_rule')),
+    UNIQUE(origin_scope,id));
+CREATE TABLE IF NOT EXISTS recurring_workflow_occurrences_v1(
+    origin_scope TEXT NOT NULL, schedule TEXT NOT NULL, pending_ms INTEGER NOT NULL CHECK(pending_ms>0),
+    disposition TEXT NOT NULL CHECK(disposition IN ('admitted','skipped')),
+    run TEXT UNIQUE REFERENCES runs(id),
+    CHECK((disposition='admitted')=(run IS NOT NULL)),
+    PRIMARY KEY(origin_scope,schedule,pending_ms),
+    FOREIGN KEY(origin_scope,schedule) REFERENCES recurring_workflow_grants_v1(origin_scope,id)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS recurring_workflow_owner_v1 ON recurring_workflow_grants_v1(origin_scope,conversation,id);
+CREATE INDEX IF NOT EXISTS recurring_workflow_admitted_v1 ON recurring_workflow_occurrences_v1(origin_scope,schedule,pending_ms)
+    WHERE run IS NOT NULL;
+CREATE VIEW IF NOT EXISTS scheduled_workflow_run_authority_v1 AS
+    SELECT s.run,s.origin_scope,s.conversation,s.due_ms,s.expires_ms,s.provider,s.model,s.endpoint,s.material_id,
+           s.material_sha256,s.state='admitted' AS active
+    FROM scheduled_workflow_grants_v1 s WHERE s.run IS NOT NULL
+        AND NOT EXISTS(SELECT 1 FROM recurring_workflow_occurrences_v1 o WHERE o.run=s.run)
+    UNION ALL
+    SELECT o.run,g.origin_scope,g.conversation,o.pending_ms,g.expires_ms,g.provider,g.model,g.endpoint,g.material_id,
+           g.material_sha256,g.state IN ('armed','exhausted')
+    FROM recurring_workflow_occurrences_v1 o JOIN recurring_workflow_grants_v1 g
+        ON g.id=o.schedule AND g.origin_scope=o.origin_scope WHERE o.run IS NOT NULL;
+)sql";
+
 constexpr const char* GoalsMigration = R"sql(
 CREATE TABLE conversation_goals(conversation TEXT PRIMARY KEY NOT NULL REFERENCES conversations(id),
     id TEXT UNIQUE NOT NULL, revision INTEGER NOT NULL CHECK(revision>0), objective TEXT NOT NULL,
@@ -432,6 +466,7 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
     }
     if (version < 10) execute(db, GoalsMigration);
     execute(db, ScheduledWorkflowSchema);
+    execute(db, RecurringWorkflowSchema);
     execute(db, "INSERT INTO events(run,kind,text) SELECT id,'interrupted','' FROM runs"
                 " WHERE status IN ('running','cancelling');"
                 "UPDATE runs SET status='interrupted' WHERE status IN ('running','cancelling');"
@@ -565,6 +600,32 @@ bool scheduledMaterialValid(const QByteArray& bytes)
     return !state.invalidChars && !state.remainingChars && !text.contains(QChar::Null);
 }
 
+bool scheduledMaterialNameValid(const QString& name)
+{
+    return scheduledText(name, 256) && !name.contains('/') && !name.contains('\\') && !name.contains(':');
+}
+
+bool scheduledConversationIdle(sqlite3* db, const QString& conversation)
+{
+    Statement eligible(db, R"sql(SELECT 1 FROM conversations c WHERE c.id=? AND c.archived=0
+        AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.conversation=c.id AND r.status IN ('running','cancelling')))sql");
+    eligible.bind(1, conversation);
+    return eligible.next();
+}
+
+HistoryScheduledWorkflowAdmission createScheduledRun(sqlite3* db, const QString& conversation, const QString& requestKey,
+                                                     const QString& prompt, const HistoryScheduledRoute& route,
+                                                     HistoryMaterial material)
+{
+    require(!material.materialId.isEmpty() && scheduledMaterialValid(material.content) &&
+            digest(material.content) == material.sha256, "Scheduled material snapshot does not match its approval");
+    HistorySubmission input{conversation, requestKey, prompt, route.provider, route.model, route.endpoint,
+        {std::move(material)}, "agent", "material-workflow"};
+    auto admitted = submitInConversation(db, input, conversation, fingerprint(input));
+    require(!admitted.replayed, "Scheduled admission already exists without a committed occurrence");
+    return {std::move(admitted), std::move(input)};
+}
+
 void bindScheduledDefinition(Statement& query, const ScheduledDefinition& definition, int start = 1)
 {
     query.bind(start, definition.id);
@@ -611,9 +672,7 @@ HistoryScheduledWorkflow HistoryStore::saveScheduledWorkflow(const HistorySchedu
     const auto materialHash = digest(grant.materialBytes);
     require(scheduledDefinitionValid(definition, scheduledWorkflowScope()) && scheduledText(grant.title, 160) &&
             scheduledText(grant.prompt, 4096) && scheduledRouteValid(grant.route) &&
-            scheduledText(grant.materialName, 256) && !grant.materialName.contains('/') &&
-            !grant.materialName.contains('\\') && !grant.materialName.contains(':') &&
-            scheduledMaterialValid(grant.materialBytes) && nowUtcMs > 0 &&
+            scheduledMaterialNameValid(grant.materialName) && scheduledMaterialValid(grant.materialBytes) && nowUtcMs > 0 &&
             grant.expiresAtUtcMs > definition.dueAtUtcMs && grant.expiresAtUtcMs <= lastScheduleUtcMs,
             "Invalid scheduled workflow grant");
     auto* db = database_->handle;
@@ -788,56 +847,47 @@ std::optional<HistoryScheduledWorkflowAdmission> HistoryStore::admitScheduledWor
     }
     if (grant->state != HistoryScheduledWorkflowState::Due || !sameScheduledRoute(route, grant->route) ||
         nowUtcMs >= grant->expiresAtUtcMs) return {};
-    Statement eligible(db, R"sql(SELECT 1 FROM conversations c WHERE c.id=? AND c.archived=0
-        AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.conversation=c.id AND r.status IN ('running','cancelling')))sql");
-    eligible.bind(1, definition.conversationId);
-    if (!eligible.next()) return {};
+    if (!scheduledConversationIdle(db, definition.conversationId)) return {};
     Statement snapshot(db, "SELECT material_id,material_bytes FROM scheduled_workflow_grants_v1 WHERE id=?");
     snapshot.bind(1, definition.id);
     require(snapshot.next(), "Missing scheduled material");
-    auto materialBytes = snapshot.bytes(1);
-    require(!snapshot.string(0).isEmpty() && scheduledMaterialValid(materialBytes) && digest(materialBytes) == grant->materialSha256,
-            "Scheduled material snapshot does not match its approval");
-
     const auto request = QStringLiteral("schedule/%1/%2").arg(definition.id).arg(definition.dueAtUtcMs);
-    HistorySubmission input{definition.conversationId, request, grant->prompt, route.provider, route.model, route.endpoint,
-        {{grant->materialName, std::move(materialBytes), true, route.endpoint, snapshot.string(0), grant->materialSha256}},
-        "agent", "material-workflow"};
-    auto admitted = submitInConversation(db, input, definition.conversationId, fingerprint(input));
-    require(!admitted.replayed, "Scheduled admission already exists without a committed occurrence");
+    auto launch = createScheduledRun(db, definition.conversationId, request, grant->prompt, route,
+        {grant->materialName, snapshot.bytes(1), true, route.endpoint, snapshot.string(0), grant->materialSha256});
     Statement claim(db, R"sql(UPDATE scheduled_workflow_grants_v1 SET state='admitted',run=?,material_bytes=X''
         WHERE id=? AND origin_scope=? AND conversation=? AND due_ms=? AND run IS NULL AND state='due' AND expires_ms>?)sql");
-    claim.bind(1, admitted.runId);
+    claim.bind(1, launch.admission.runId);
     bindScheduledDefinition(claim, definition, 2);
     claim.bind(6, nowUtcMs);
     claim.next();
     require(sqlite3_changes(db) == 1, "Scheduled occurrence changed while claiming the Run");
     transaction.commit();
-    return HistoryScheduledWorkflowAdmission{std::move(admitted), std::move(input)};
+    return launch;
 }
 
 bool HistoryStore::canDispatchScheduledWorkflow(const HistoryAdmission& admission, const HistoryScheduledRoute& route,
                                                 qint64 nowUtcMs) const
 {
-    const auto scope = scheduledWorkflowScope();
-    if (scope.isEmpty() || admission.replayed || nowUtcMs <= 0 || nowUtcMs > lastScheduleUtcMs) return false;
-    Statement query(database_->handle, R"sql(SELECT 1 FROM scheduled_workflow_grants_v1 s
+    const auto once = scheduledWorkflowScope();
+    if (once.isEmpty() || admission.replayed || nowUtcMs <= 0 || nowUtcMs > lastScheduleUtcMs) return false;
+    Statement query(database_->handle, R"sql(SELECT 1 FROM scheduled_workflow_run_authority_v1 s
         JOIN runs r ON r.id=s.run AND r.conversation=s.conversation JOIN tasks t ON t.id=r.task
         JOIN conversations c ON c.id=r.conversation
-        WHERE s.origin_scope=? AND s.state='admitted' AND s.due_ms<=? AND s.expires_ms>?
+        WHERE s.origin_scope IN (?,?) AND s.active AND s.due_ms<=? AND s.expires_ms>?
         AND c.archived=0 AND r.status='running' AND r.id=? AND r.attempt=? AND r.task=? AND r.conversation=?
         AND t.mode='agent' AND t.preset='material-workflow' AND t.provider=s.provider AND t.model=s.model
         AND t.endpoint=s.endpoint AND s.provider=? AND s.model=? AND s.endpoint=?)sql");
-    query.bind(1, scope);
-    query.bind(2, nowUtcMs);
+    query.bind(1, once);
+    query.bind(2, recurringWorkflowScope());
     query.bind(3, nowUtcMs);
-    query.bind(4, admission.runId);
-    query.bind(5, admission.attemptId);
-    query.bind(6, admission.taskId);
-    query.bind(7, admission.conversationId);
-    query.bind(8, route.provider);
-    query.bind(9, route.model);
-    query.bind(10, route.endpoint);
+    query.bind(4, nowUtcMs);
+    query.bind(5, admission.runId);
+    query.bind(6, admission.attemptId);
+    query.bind(7, admission.taskId);
+    query.bind(8, admission.conversationId);
+    query.bind(9, route.provider);
+    query.bind(10, route.model);
+    query.bind(11, route.endpoint);
     return query.next();
 }
 
@@ -849,7 +899,7 @@ bool HistoryStore::recordScheduledWorkflowRead(const HistoryAdmission& admission
     auto* db = database_->handle;
     Transaction transaction(db);
     if (!canDispatchScheduledWorkflow(admission, route, nowUtcMs)) return false;
-    Statement approvedMaterial(db, R"sql(SELECT m.content FROM scheduled_workflow_grants_v1 s
+    Statement approvedMaterial(db, R"sql(SELECT m.content FROM scheduled_workflow_run_authority_v1 s
         JOIN runs r ON r.id=s.run JOIN materials m ON m.task=r.task AND m.id=s.material_id
         WHERE s.run=? AND s.material_id=? AND s.material_sha256=? AND m.sha256=s.material_sha256
         AND m.allow_send=1 AND m.approved_endpoint=s.endpoint
@@ -868,6 +918,349 @@ bool HistoryStore::recordScheduledWorkflowRead(const HistoryAdmission& admission
     const bool recorded = sqlite3_changes(db) == 1;
     transaction.commit();
     return recorded;
+}
+
+namespace {
+using RecurringDefinition = ports::RecurringWorkflowDefinition;
+using RecurringEntry = ports::RecurringWorkflowEntry;
+using RecurringState = HistoryRecurringWorkflowState;
+
+bool recurringRuleShape(const ports::ReminderCalendarRule& rule)
+{
+    using Kind = ports::ReminderCalendarKind;
+    if (!scheduledText(rule.timeZone, 128) || rule.timeZone != rule.timeZone.trimmed() ||
+        rule.timeZone.contains('\n') || rule.timeZone.contains('\r') || rule.timeZone.contains('\t')) return false;
+    if (rule.kind == Kind::Cron)
+        return !rule.hour && !rule.minute && !rule.weekdays && scheduledText(rule.expression, 255) &&
+               rule.expression == rule.expression.trimmed();
+    if (!rule.expression.isEmpty() || rule.hour < 0 || rule.hour > 23 || rule.minute < 0 || rule.minute > 59)
+        return false;
+    return (rule.kind == Kind::Daily && !rule.weekdays) ||
+           (rule.kind == Kind::Weekly && rule.weekdays >= 1 && rule.weekdays <= 127);
+}
+
+QByteArray recurringRuleBytes(const ports::ReminderCalendarRule& rule)
+{
+    return QJsonDocument(QJsonObject{{"kind", static_cast<int>(rule.kind)}, {"zone", rule.timeZone},
+        {"hour", rule.hour}, {"minute", rule.minute}, {"weekdays", static_cast<int>(rule.weekdays)},
+        {"expression", rule.expression}}).toJson(QJsonDocument::Compact);
+}
+
+ports::ReminderCalendarRule recurringRule(const QByteArray& bytes)
+{
+    const auto object = QJsonDocument::fromJson(bytes).object();
+    const ports::ReminderCalendarRule rule{static_cast<ports::ReminderCalendarKind>(object.value("kind").toInt(-1)),
+        object.value("zone").toString(), object.value("hour").toInt(-1), object.value("minute").toInt(-1),
+        static_cast<unsigned>(object.value("weekdays").toInt(-1)), object.value("expression").toString()};
+    require(recurringRuleShape(rule) && recurringRuleBytes(rule) == bytes, "Invalid recurring workflow calendar");
+    return rule;
+}
+
+bool recurringDefinitionValid(const RecurringDefinition& definition, const QString& scope)
+{
+    return scheduledDefinitionValid({definition.id, definition.scope, definition.conversationId, 1}, scope) &&
+           recurringRuleShape(definition.rule);
+}
+
+bool recurringPending(const RecurringEntry& entry, const QString& scope, qint64 nowUtcMs)
+{
+    return recurringDefinitionValid(entry.definition, scope) && !entry.cancelled && entry.firstAtUtcMs > 0 &&
+        entry.pendingAtUtcMs >= entry.firstAtUtcMs && entry.pendingAtUtcMs <= nowUtcMs && nowUtcMs <= lastScheduleUtcMs &&
+        (entry.nextAtUtcMs == 0 || (entry.nextAtUtcMs > entry.pendingAtUtcMs && entry.nextAtUtcMs <= lastScheduleUtcMs)) &&
+        (entry.lastAcknowledgedAtUtcMs == 0 || (entry.lastAcknowledgedAtUtcMs >= entry.firstAtUtcMs &&
+         entry.lastAcknowledgedAtUtcMs < entry.pendingAtUtcMs));
+}
+
+void bindRecurringDefinition(Statement& query, const RecurringDefinition& definition)
+{
+    query.bind(1, definition.id);
+    query.bind(2, definition.scope);
+    query.bind(3, definition.conversationId);
+    query.bind(4, recurringRuleBytes(definition.rule));
+}
+
+constexpr char recurringProjection[] = R"sql(
+    SELECT g.id,g.origin_scope,g.conversation,g.calendar_rule,g.title,g.prompt,g.provider,g.model,g.endpoint,
+           g.material_name,g.material_sha256,g.expires_ms,g.approved_runs,g.state,g.approved_ms,
+           (SELECT count(*) FROM recurring_workflow_occurrences_v1 o WHERE o.origin_scope=g.origin_scope
+                AND o.schedule=g.id AND o.run IS NOT NULL),
+           (SELECT o.run FROM recurring_workflow_occurrences_v1 o JOIN runs r ON r.id=o.run
+                WHERE o.origin_scope=g.origin_scope AND o.schedule=g.id
+                ORDER BY (r.status IN ('running','cancelling')) DESC,o.pending_ms DESC LIMIT 1)
+    FROM recurring_workflow_grants_v1 g
+)sql";
+
+HistoryRecurringWorkflow recurringProjectionRow(const Statement& row)
+{
+    static const QHash<QString, RecurringState> states{
+        {"arming", RecurringState::Arming}, {"armed", RecurringState::Armed}, {"cancelled", RecurringState::Cancelled},
+        {"expired", RecurringState::Expired}, {"route_changed", RecurringState::RouteChanged},
+        {"exhausted", RecurringState::Exhausted}, {"invalid_rule", RecurringState::InvalidRule}
+    };
+    const auto state = states.constFind(row.string(13));
+    require(state != states.cend(), "Invalid recurring workflow state");
+    return {{row.string(0), row.string(1), row.string(2), recurringRule(row.bytes(3))}, row.string(4), row.string(5),
+            {row.string(6), row.string(7), row.string(8)}, row.string(9), row.bytes(10), row.number(11),
+            static_cast<int>(row.number(12)), static_cast<int>(row.number(15)), state.value(), row.string(16)};
+}
+
+void recordRecurringOccurrence(sqlite3* db, const RecurringEntry& entry, const QString& runId = {})
+{
+    Statement insert(db, R"sql(INSERT INTO recurring_workflow_occurrences_v1(origin_scope,schedule,pending_ms,disposition,run)
+        VALUES(?,?,?,?,?))sql");
+    insert.bind(1, entry.definition.scope);
+    insert.bind(2, entry.definition.id);
+    insert.bind(3, entry.pendingAtUtcMs);
+    insert.bind(4, runId.isEmpty() ? QStringLiteral("skipped") : QStringLiteral("admitted"));
+    if (runId.isEmpty()) insert.bindNull(5); else insert.bind(5, runId);
+    insert.next();
+}
+
+void bindRecurringSlot(Statement& query, const RecurringEntry& entry)
+{
+    query.bind(1, entry.definition.scope);
+    query.bind(2, entry.definition.id);
+    query.bind(3, entry.pendingAtUtcMs);
+}
+
+void clearRecurringGrant(sqlite3* db, const RecurringDefinition& definition, const QString& state)
+{
+    Statement update(db, "UPDATE recurring_workflow_grants_v1 SET state=?,material_bytes=X'' WHERE id=? AND origin_scope=?");
+    update.bind(1, state);
+    update.bind(2, definition.id);
+    update.bind(3, definition.scope);
+    update.next();
+}
+
+void preserveLegacyBranchFilter(sqlite3* db, const HistoryRecurringWorkflow& grant,
+                                const HistoryScheduledWorkflowAdmission& launch, qint64 approvedUtcMs, qint64 dueUtcMs)
+{
+    // The 0.17 branch copier recognizes scheduled Runs through this table. The
+    // terminal row is outside its one-time scope and never authorizes dispatch.
+    Statement legacy(db, R"sql(INSERT INTO scheduled_workflow_grants_v1(
+        id,origin_scope,conversation,title,prompt,provider,model,endpoint,material_id,material_name,material_bytes,
+        material_sha256,approved_ms,due_ms,expires_ms,state,run)
+        VALUES(?,?,?,'','','vllm','','','','',X'',?,?,?,?,'cancelled',?))sql");
+    legacy.bind(1, QStringLiteral("recurring-shadow-") + launch.admission.runId);
+    legacy.bind(2, grant.definition.scope);
+    legacy.bind(3, grant.definition.conversationId);
+    legacy.bind(4, grant.materialSha256);
+    legacy.bind(5, approvedUtcMs);
+    legacy.bind(6, dueUtcMs);
+    legacy.bind(7, grant.expiresAtUtcMs);
+    legacy.bind(8, launch.admission.runId);
+    legacy.next();
+}
+} // namespace
+
+QString HistoryStore::recurringWorkflowScope() const
+{
+    const auto scope = reminderScope();
+    return scope.isEmpty() ? QString{} :
+        QString::fromLatin1(digest(QByteArrayLiteral("loom.ai.recurring-workflow/v1:") + scope.toLatin1()));
+}
+
+HistoryRecurringWorkflow HistoryStore::saveRecurringWorkflow(const HistoryRecurringWorkflowGrant& grant, qint64 nowUtcMs)
+{
+    const auto& definition = grant.definition;
+    require(recurringDefinitionValid(definition, recurringWorkflowScope()) && scheduledText(grant.title, 160) &&
+            scheduledText(grant.prompt, 4096) && scheduledRouteValid(grant.route) &&
+            scheduledMaterialNameValid(grant.materialName) && scheduledMaterialValid(grant.materialBytes) &&
+            nowUtcMs > 0 && grant.expiresAtUtcMs <= lastScheduleUtcMs && grant.approvedRuns > 0,
+            "Invalid recurring workflow grant");
+    const auto hash = digest(grant.materialBytes);
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto lookup = QByteArray(recurringProjection) + "WHERE g.origin_scope=? AND g.id=?";
+    Statement previous(db, lookup.constData());
+    previous.bind(1, definition.scope);
+    previous.bind(2, definition.id);
+    if (previous.next()) {
+        auto row = recurringProjectionRow(previous);
+        require(row.definition.conversationId == definition.conversationId &&
+                recurringRuleBytes(row.definition.rule) == recurringRuleBytes(definition.rule) &&
+                row.title == grant.title && row.prompt == grant.prompt && sameScheduledRoute(row.route, grant.route) &&
+                row.materialName == grant.materialName && row.materialSha256 == hash &&
+                row.expiresAtUtcMs == grant.expiresAtUtcMs && row.approvedRuns == grant.approvedRuns,
+                "Recurring workflow ID already has different permission");
+        transaction.commit();
+        return row;
+    }
+    const auto target = conversation(definition.conversationId);
+    require(target && !target->archived && nowUtcMs < grant.expiresAtUtcMs, "Approve an unexpired workflow in an active conversation");
+    Statement insert(db, R"sql(INSERT INTO recurring_workflow_grants_v1(id,origin_scope,conversation,calendar_rule,
+        title,prompt,provider,model,endpoint,material_id,material_name,material_bytes,material_sha256,approved_ms,
+        expires_ms,approved_runs,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'arming'))sql");
+    bindRecurringDefinition(insert, definition);
+    insert.bind(5, grant.title);
+    insert.bind(6, grant.prompt);
+    insert.bind(7, grant.route.provider);
+    insert.bind(8, grant.route.model);
+    insert.bind(9, grant.route.endpoint);
+    insert.bind(10, newId());
+    insert.bind(11, grant.materialName);
+    insert.bind(12, grant.materialBytes);
+    insert.bind(13, hash);
+    insert.bind(14, nowUtcMs);
+    insert.bind(15, grant.expiresAtUtcMs);
+    insert.bind(16, qint64(grant.approvedRuns));
+    insert.next();
+    transaction.commit();
+    return {definition, grant.title, grant.prompt, grant.route, grant.materialName, hash,
+            grant.expiresAtUtcMs, grant.approvedRuns};
+}
+
+QVector<HistoryRecurringWorkflow> HistoryStore::recurringWorkflows(const QString& conversationId) const
+{
+    const auto scope = recurringWorkflowScope();
+    if (scope.isEmpty()) return {};
+    const auto sql = QByteArray(recurringProjection) +
+        "WHERE g.origin_scope=? AND (?='' OR g.conversation=?) ORDER BY g.approved_ms,g.id";
+    Statement query(database_->handle, sql.constData());
+    query.bind(1, scope);
+    query.bind(2, conversationId);
+    query.bind(3, conversationId);
+    QVector<HistoryRecurringWorkflow> rows;
+    while (query.next()) rows.append(recurringProjectionRow(query));
+    return rows;
+}
+
+bool HistoryStore::markRecurringWorkflowArmed(const RecurringDefinition& definition)
+{
+    if (!recurringDefinitionValid(definition, recurringWorkflowScope())) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    Statement update(db, R"sql(UPDATE recurring_workflow_grants_v1 SET state='armed'
+        WHERE id=? AND origin_scope=? AND conversation=? AND calendar_rule=? AND state IN ('arming','armed'))sql");
+    bindRecurringDefinition(update, definition);
+    update.next();
+    const bool changed = sqlite3_changes(db) == 1;
+    transaction.commit();
+    return changed;
+}
+
+bool HistoryStore::markRecurringWorkflowInvalidRule(const RecurringDefinition& definition)
+{
+    if (!recurringDefinitionValid(definition, recurringWorkflowScope())) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    Statement update(db, R"sql(UPDATE recurring_workflow_grants_v1 SET state='invalid_rule',material_bytes=X''
+        WHERE id=? AND origin_scope=? AND conversation=? AND calendar_rule=? AND state IN ('arming','invalid_rule'))sql");
+    bindRecurringDefinition(update, definition);
+    update.next();
+    const bool changed = sqlite3_changes(db) == 1;
+    transaction.commit();
+    return changed;
+}
+
+void HistoryStore::expireRecurringWorkflows(qint64 nowUtcMs)
+{
+    const auto scope = recurringWorkflowScope();
+    if (scope.isEmpty() || nowUtcMs <= 0 || nowUtcMs > lastScheduleUtcMs) return;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    Statement update(db, R"sql(UPDATE recurring_workflow_grants_v1 SET state='expired',material_bytes=X''
+        WHERE origin_scope=? AND expires_ms<=? AND state IN ('arming','armed'))sql");
+    update.bind(1, scope);
+    update.bind(2, nowUtcMs);
+    update.next();
+    transaction.commit();
+}
+
+std::optional<QString> HistoryStore::cancelRecurringWorkflow(const QString& conversationId, const QString& id)
+{
+    const auto scope = recurringWorkflowScope();
+    if (scope.isEmpty() || conversationId.isEmpty() || id.isEmpty()) return {};
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto sql = QByteArray(recurringProjection) + "WHERE g.origin_scope=? AND g.id=? AND g.conversation=?";
+    Statement selected(db, sql.constData());
+    selected.bind(1, scope);
+    selected.bind(2, id);
+    selected.bind(3, conversationId);
+    if (!selected.next()) return {};
+    const auto row = recurringProjectionRow(selected);
+    Statement active(db, "SELECT id FROM runs WHERE id=? AND conversation=? AND status IN ('running','cancelling')");
+    active.bind(1, row.runId);
+    active.bind(2, conversationId);
+    const auto activeRun = active.next() ? active.string(0) : QString{};
+    if (row.state != RecurringState::Arming && row.state != RecurringState::Armed &&
+        row.state != RecurringState::Cancelled && activeRun.isEmpty()) return {};
+    if (row.state != RecurringState::Cancelled) clearRecurringGrant(db, row.definition, QStringLiteral("cancelled"));
+    if (!activeRun.isEmpty()) cancelRun(db, activeRun);
+    transaction.commit();
+    return activeRun;
+}
+
+RecurringResolution HistoryStore::resolveRecurringWorkflow(const RecurringEntry& entry, const HistoryScheduledRoute& route,
+                                                           bool mayAdmit, qint64 nowUtcMs)
+{
+    using Decision = RecurringResolution::Decision;
+    const auto& definition = entry.definition;
+    if (!recurringPending(entry, recurringWorkflowScope(), nowUtcMs)) return {};
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto sql = QByteArray(recurringProjection) +
+        "WHERE g.id=? AND g.origin_scope=? AND g.conversation=? AND g.calendar_rule=?";
+    Statement selected(db, sql.constData());
+    bindRecurringDefinition(selected, definition);
+    if (!selected.next()) return {};
+    const auto approved = selected.number(14);
+    if (entry.firstAtUtcMs <= approved) return {};
+    const auto grant = recurringProjectionRow(selected);
+
+    Statement existing(db, R"sql(SELECT 1 FROM recurring_workflow_occurrences_v1
+        WHERE origin_scope=? AND schedule=? AND pending_ms=?)sql");
+    bindRecurringSlot(existing, entry);
+    if (existing.next()) {
+        transaction.commit();
+        return {Decision::AckExisting, {}};
+    }
+
+    const auto skip = [&] {
+        recordRecurringOccurrence(db, entry);
+        transaction.commit();
+        return RecurringResolution{Decision::AckSkipped, {}};
+    };
+    if (grant.state != RecurringState::Arming && grant.state != RecurringState::Armed) return skip();
+    if (nowUtcMs >= grant.expiresAtUtcMs) {
+        clearRecurringGrant(db, definition, QStringLiteral("expired"));
+        return skip();
+    }
+    if (!sameScheduledRoute(route, grant.route)) {
+        clearRecurringGrant(db, definition, QStringLiteral("route_changed"));
+        return skip();
+    }
+    if (grant.admittedRuns >= grant.approvedRuns) {
+        clearRecurringGrant(db, definition, QStringLiteral("exhausted"));
+        return skip();
+    }
+    if (grant.state == RecurringState::Arming) {
+        Statement armed(db, "UPDATE recurring_workflow_grants_v1 SET state='armed' WHERE id=? AND origin_scope=?");
+        armed.bind(1, definition.id);
+        armed.bind(2, definition.scope);
+        armed.next();
+    }
+    Statement newer(db, R"sql(SELECT 1 FROM recurring_workflow_occurrences_v1
+        WHERE origin_scope=? AND schedule=? AND pending_ms>?)sql");
+    bindRecurringSlot(newer, entry);
+    if ((entry.nextAtUtcMs && entry.nextAtUtcMs <= nowUtcMs) || newer.next()) return skip();
+    if (!mayAdmit || !scheduledConversationIdle(db, definition.conversationId)) {
+        transaction.commit();
+        return {};
+    }
+
+    Statement snapshot(db, "SELECT material_id,material_bytes FROM recurring_workflow_grants_v1 WHERE id=?");
+    snapshot.bind(1, definition.id);
+    require(snapshot.next(), "Missing recurring material");
+    const auto key = QStringLiteral("recurring-schedule/%1/%2/%3").arg(definition.scope, definition.id).arg(entry.pendingAtUtcMs);
+    auto launch = createScheduledRun(db, definition.conversationId, key, grant.prompt, grant.route,
+        {grant.materialName, snapshot.bytes(1), true, grant.route.endpoint, snapshot.string(0), grant.materialSha256});
+    recordRecurringOccurrence(db, entry, launch.admission.runId);
+    preserveLegacyBranchFilter(db, grant, launch, approved, entry.pendingAtUtcMs);
+    if (grant.admittedRuns + 1 == grant.approvedRuns) clearRecurringGrant(db, definition, QStringLiteral("exhausted"));
+    transaction.commit();
+    return {Decision::AckThenDispatch, std::move(launch)};
 }
 
 QString HistoryStore::createWorkspace(const QString& name)
@@ -1100,7 +1493,7 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
             task.next();
             Statement material(db, R"sql(INSERT INTO materials(task,id,name,content,sha256,allow_send,approved_endpoint)
                 SELECT ?,m.id,m.name,m.content,m.sha256,m.allow_send,m.approved_endpoint FROM materials m
-                WHERE m.task=? AND NOT EXISTS(SELECT 1 FROM scheduled_workflow_grants_v1 s JOIN runs r ON r.id=s.run
+                WHERE m.task=? AND NOT EXISTS(SELECT 1 FROM scheduled_workflow_run_authority_v1 s JOIN runs r ON r.id=s.run
                     WHERE r.task=m.task) ORDER BY m.rowid)sql");
             material.bind(1, copy);
             material.bind(2, sourceTask);
@@ -1124,7 +1517,7 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
             SELECT ?,update_id,kind,text FROM events WHERE run=? AND kind NOT IN ('branch_origin','workspace_search_artifact')
             AND (update_id IS NULL OR kind NOT IN ('workspace_review_requested','workspace_review'))
             AND (update_id IS NULL OR update_id<>'llm.decision/workflow-read'
-                OR NOT EXISTS(SELECT 1 FROM scheduled_workflow_grants_v1 s WHERE s.run=events.run)) ORDER BY seq)sql");
+                OR NOT EXISTS(SELECT 1 FROM scheduled_workflow_run_authority_v1 s WHERE s.run=events.run)) ORDER BY seq)sql");
         events.bind(1, runId);
         events.bind(2, sourceRun);
         events.next();

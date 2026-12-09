@@ -1,4 +1,5 @@
 #include "scheduled_workflow_dialog.hpp"
+#include "reminder_schedule_editor.hpp"
 #include "workbench_view.hpp"
 
 #include <QDateTimeEdit>
@@ -13,9 +14,12 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSignalBlocker>
+#include <QSpinBox>
 #include <QUrl>
 #include <QUuid>
 #include <QVBoxLayout>
+#include <algorithm>
+#include <limits>
 
 namespace loom::ai::ui {
 namespace {
@@ -56,7 +60,7 @@ ScheduledWorkflowDialog::ScheduledWorkflowDialog(const QString& conversation, QW
     setObjectName("loomAiScheduledWorkflowDialog");
     setWindowTitle(tr("定时摘要"));
     setAttribute(Qt::WA_DeleteOnClose);
-    resize(560, 470);
+    resize(580, 560);
     auto* layout = new QVBoxLayout(this);
     form_ = new QGroupBox(tr("新建预约"), this);
     auto* fields = new QFormLayout(form_);
@@ -73,10 +77,15 @@ ScheduledWorkflowDialog::ScheduledWorkflowDialog(const QString& conversation, QW
     prompt_->setObjectName("loomAiScheduledWorkflowPrompt");
     prompt_->setMaximumHeight(96);
     fields->addRow(tr("摘要指令"), prompt_);
-    const auto now = QDateTime::currentDateTime();
-    due_ = timeEdit(now.addSecs(300), "loomAiScheduledWorkflowDue", form_);
-    expires_ = timeEdit(now.addSecs(3900), "loomAiScheduledWorkflowExpires", form_);
-    fields->addRow(tr("执行时间（本机时间）"), due_);
+    schedule_ = new ReminderScheduleEditor(form_, ReminderScheduleEditor::Mode::Workflow);
+    fields->addRow(schedule_);
+    maxRuns_ = new QSpinBox(form_);
+    maxRuns_->setObjectName("loomAiScheduledWorkflowMaxRuns");
+    maxRuns_->setRange(1, std::numeric_limits<int>::max());
+    maxRuns_->setValue(2);
+    fields->addRow(tr("最多执行次数"), maxRuns_);
+    auto* maxRunsLabel = fields->labelForField(maxRuns_);
+    expires_ = timeEdit(QDateTime::currentDateTime().addSecs(3900), "loomAiScheduledWorkflowExpires", form_);
     fields->addRow(tr("许可到期（本机时间）"), expires_);
     review_ = new QPushButton(tr("核对预约…"), form_);
     review_->setObjectName("loomAiScheduledWorkflowReviewButton");
@@ -115,21 +124,39 @@ ScheduledWorkflowDialog::ScheduledWorkflowDialog(const QString& conversation, QW
     };
     connect(material_, &QLineEdit::textChanged, this, edited);
     connect(prompt_, &QPlainTextEdit::textChanged, this, edited);
-    connect(due_, &QDateTimeEdit::dateTimeChanged, this, edited);
+    const auto updateRuleFields = [this, maxRunsLabel] {
+        const bool recurring = isRecurring();
+        maxRuns_->setVisible(recurring);
+        maxRunsLabel->setVisible(recurring);
+    };
+    connect(schedule_, &ReminderScheduleEditor::changed, this, [edited, updateRuleFields] {
+        updateRuleFields();
+        edited();
+    });
+    connect(maxRuns_, QOverload<int>::of(&QSpinBox::valueChanged), this, edited);
     connect(expires_, &QDateTimeEdit::dateTimeChanged, this, edited);
+    updateRuleFields();
     connect(rows_, &QListWidget::currentRowChanged, this, &ScheduledWorkflowDialog::updateActions);
     connect(actions, &QDialogButtonBox::rejected, this, &QDialog::reject);
     connect(review_, &QPushButton::clicked, this, [this] {
-        const auto due = due_->dateTime().toMSecsSinceEpoch();
+        const auto issue = schedule_->validationError();
+        if (!issue.isEmpty()) { showError(issue); return; }
+        const bool recurring = isRecurring();
+        const qint64 due = recurring ? 0 : schedule_->firstAtUtcMs();
         const auto expires = expires_->dateTime().toMSecsSinceEpoch();
-        if (due <= QDateTime::currentMSecsSinceEpoch() || expires <= due) {
-            showError(tr("请选择将来的执行时间和更晚的许可到期时间。"));
+        if (expires <= std::max(due, QDateTime::currentMSecsSinceEpoch())) {
+            showError(recurring ? tr("请选择将来的许可到期时间。") : tr("许可到期时间必须晚于执行时间。"));
             return;
         }
         reviewRequest_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
+        ScheduledWorkflowDraft draft{material_->text(), prompt_->toPlainText(), due, expires, reviewRequest_};
+        if (recurring) {
+            draft.rule = schedule_->rule();
+            draft.maxRuns = maxRuns_->value();
+        }
         showError({});
         updateActions();
-        emit reviewRequested({material_->text(), prompt_->toPlainText(), due, expires, reviewRequest_});
+        emit reviewRequested(draft);
     });
     connect(cancel_, &QPushButton::clicked, this, [this] {
         const auto* row = rows_->currentItem();
@@ -141,7 +168,8 @@ ScheduledWorkflowDialog::ScheduledWorkflowDialog(const QString& conversation, QW
 
 void ScheduledWorkflowDialog::updateActions()
 {
-    review_->setEnabled(form_->isEnabled() && reviewRequest_.isEmpty() && !material_->text().isEmpty() &&
+    review_->setEnabled(form_->isEnabled() && schedule_->canSubmitMode() && reviewRequest_.isEmpty() &&
+                        !material_->text().isEmpty() &&
                         !prompt_->toPlainText().trimmed().isEmpty());
     const auto* row = rows_->currentItem();
     cancel_->setEnabled(row && row->data(Qt::UserRole + 1).toBool());
@@ -154,8 +182,14 @@ void ScheduledWorkflowDialog::setRows(const QVector<ScheduledWorkflowRow>& rows)
     const QSignalBlocker blocker(rows_);
     rows_->clear();
     for (const auto& row : rows) {
-        auto* item = new QListWidgetItem(tr("%1 · %2\n%3 · %4")
-            .arg(row.materialName, row.model, localTime(row.dueAtUtcMs), row.status), rows_);
+        QStringList details{row.status};
+        if (row.rule) {
+            const auto calendar = calendarLabel(*row.rule);
+            details << calendar.summary << calendar.zone << tr("%1/%2 次").arg(row.admittedRuns).arg(row.approvedRuns);
+        }
+        if (row.dueAtUtcMs > 0) details << localTime(row.dueAtUtcMs);
+        auto* item = new QListWidgetItem(tr("%1 · %2\n%3")
+            .arg(row.materialName, row.model, details.join(tr(" · "))), rows_);
         item->setData(Qt::UserRole, row.id);
         item->setData(Qt::UserRole + 1, row.canCancel);
         if (row.id == selectedId) rows_->setCurrentItem(item);
@@ -164,12 +198,18 @@ void ScheduledWorkflowDialog::setRows(const QVector<ScheduledWorkflowRow>& rows)
     updateActions();
 }
 
-void ScheduledWorkflowDialog::setCreationAvailable(bool available)
+void ScheduledWorkflowDialog::setCreationAvailable(bool once, bool recurring)
 {
-    if (form_->isEnabled() == available) return;
-    form_->setEnabled(available);
-    if (available) updateActions();
+    form_->setEnabled(once || recurring);
+    schedule_->setFixedAvailable(once);
+    schedule_->setCalendarAvailable(recurring);
+    if (schedule_->canSubmitMode()) updateActions();
     else invalidateReview();
+}
+
+bool ScheduledWorkflowDialog::isRecurring() const
+{
+    return !schedule_->isFixed();
 }
 
 void ScheduledWorkflowDialog::invalidateReview()
@@ -199,16 +239,24 @@ void WorkbenchView::setScheduledWorkflowAvailable(bool available)
 
 void WorkbenchView::setScheduledWorkflowAccess(bool manage, bool create)
 {
+    setScheduledWorkflowAccess(manage, create, false);
+}
+
+void WorkbenchView::setScheduledWorkflowAccess(bool manage, bool once, bool recurring)
+{
     scheduledWorkflowManage_ = manage;
-    scheduledWorkflowCreate_ = manage && create;
+    scheduledWorkflowCreateOnce_ = manage && once;
+    scheduledWorkflowCreateRecurring_ = manage && recurring;
     if (!manage) dismissScheduledWorkflows();
-    else if (!mayCreateScheduledWorkflow()) retireScheduledWorkflowReview();
+    else if (scheduledWorkflowDialog_ && !mayCreateScheduledWorkflow(scheduledWorkflowDialog_->isRecurring()))
+        retireScheduledWorkflowReview();
     updateScheduledWorkflowAction();
 }
 
-bool WorkbenchView::mayCreateScheduledWorkflow() const
+bool WorkbenchView::mayCreateScheduledWorkflow(bool recurring) const
 {
-    return scheduledWorkflowCreate_ && modelSettings_.provider == QStringLiteral("vllm");
+    return modelSettings_.provider == QStringLiteral("vllm") &&
+           (recurring ? scheduledWorkflowCreateRecurring_ : scheduledWorkflowCreateOnce_);
 }
 
 void WorkbenchView::updateScheduledWorkflowAction()
@@ -216,7 +264,8 @@ void WorkbenchView::updateScheduledWorkflowAction()
     scheduledWorkflowButton_->setVisible(scheduledWorkflowManage_ && !activeId_.isEmpty() &&
                                          !historyRequired_ && !scheduledWorkflowOwnerArchived_);
     scheduledWorkflowButton_->setEnabled(!historyLoading_);
-    if (scheduledWorkflowDialog_) scheduledWorkflowDialog_->setCreationAvailable(mayCreateScheduledWorkflow());
+    if (scheduledWorkflowDialog_)
+        scheduledWorkflowDialog_->setCreationAvailable(mayCreateScheduledWorkflow(false), mayCreateScheduledWorkflow(true));
 }
 
 bool WorkbenchView::scheduledWorkflowCurrent(const QString& conversation) const
@@ -234,9 +283,9 @@ void WorkbenchView::openScheduledWorkflows()
     const auto conversation = activeId_;
     auto* dialog = new ScheduledWorkflowDialog(conversation, this);
     scheduledWorkflowDialog_ = dialog;
-    dialog->setCreationAvailable(mayCreateScheduledWorkflow());
+    dialog->setCreationAvailable(mayCreateScheduledWorkflow(false), mayCreateScheduledWorkflow(true));
     connect(dialog, &ScheduledWorkflowDialog::reviewRequested, this, [this, conversation](const ScheduledWorkflowDraft& draft) {
-        if (mayCreateScheduledWorkflow() && scheduledWorkflowCurrent(conversation))
+        if (mayCreateScheduledWorkflow(draft.rule.has_value()) && scheduledWorkflowCurrent(conversation))
             emit scheduledWorkflowReviewRequested(conversation, draft);
     });
     connect(dialog, &ScheduledWorkflowDialog::cancelRequested, this, [this, conversation](const QString& id) {
@@ -260,12 +309,17 @@ void WorkbenchView::showScheduledWorkflowError(const QString& conversation, cons
 
 void WorkbenchView::showScheduledWorkflowReview(const QString& conversation, const ScheduledWorkflowReview& review)
 {
-    if (!mayCreateScheduledWorkflow() || !scheduledWorkflowCurrent(conversation) ||
+    const bool recurring = review.rule.has_value();
+    if (!mayCreateScheduledWorkflow(recurring) || !scheduledWorkflowCurrent(conversation) ||
+        scheduledWorkflowDialog_->isRecurring() != recurring ||
         !scheduledWorkflowDialog_->completeReview(review.requestId)) return;
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    const bool timingValid = recurring
+        ? review.maxRuns > 0 && review.expiresAtUtcMs > now
+        : review.dueAtUtcMs > now && review.expiresAtUtcMs > review.dueAtUtcMs && review.maxRuns == 1;
     if (review.id.isEmpty() || review.materialName.isEmpty() || review.sha256.size() != 64 ||
         review.prompt.trimmed().isEmpty() || review.model.isEmpty() || review.model != modelSettings_.model ||
-        review.endpoint.isEmpty() || QUrl(review.endpoint) != QUrl(modelSettings_.endpoint) ||
-        review.dueAtUtcMs <= QDateTime::currentMSecsSinceEpoch() || review.expiresAtUtcMs <= review.dueAtUtcMs) {
+        review.endpoint.isEmpty() || QUrl(review.endpoint) != QUrl(modelSettings_.endpoint) || !timingValid) {
         scheduledWorkflowDialog_->showError(tr("无法核对该预约。请检查资料、指令和时间后重试。"));
         return;
     }
@@ -284,7 +338,14 @@ void WorkbenchView::showScheduledWorkflowReview(const QString& conversation, con
     details->addRow(tr("SHA-256"), valueLabel(review.sha256, "loomAiScheduledWorkflowReviewSha256", dialog));
     details->addRow(tr("模型"), valueLabel(review.model, "loomAiScheduledWorkflowReviewModel", dialog));
     details->addRow(tr("端点"), valueLabel(review.endpoint, "loomAiScheduledWorkflowReviewEndpoint", dialog));
-    details->addRow(tr("执行时间"), valueLabel(reviewTime(review.dueAtUtcMs), "loomAiScheduledWorkflowReviewDue", dialog));
+    if (review.rule) {
+        const auto calendar = calendarLabel(*review.rule);
+        details->addRow(tr("重复规则"), valueLabel(calendar.summary, "loomAiScheduledWorkflowReviewRule", dialog));
+        details->addRow(tr("IANA 时区"), valueLabel(calendar.zone, "loomAiScheduledWorkflowReviewZone", dialog));
+        details->addRow(tr("最多执行次数"), valueLabel(QString::number(review.maxRuns), "loomAiScheduledWorkflowReviewMaxRuns", dialog));
+    } else {
+        details->addRow(tr("执行时间"), valueLabel(reviewTime(review.dueAtUtcMs), "loomAiScheduledWorkflowReviewDue", dialog));
+    }
     details->addRow(tr("许可到期"), valueLabel(reviewTime(review.expiresAtUtcMs), "loomAiScheduledWorkflowReviewExpires", dialog));
     auto* prompt = new QPlainTextEdit(review.prompt, dialog);
     prompt->setObjectName("loomAiScheduledWorkflowReviewPrompt");
@@ -306,16 +367,19 @@ void WorkbenchView::showScheduledWorkflowReview(const QString& conversation, con
     confirm->setAutoDefault(false);
     layout->addWidget(actions);
     connect(actions, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
-    connect(confirm, &QPushButton::clicked, this, [this, dialog, conversation, id = review.id, due = review.dueAtUtcMs] {
-        if (scheduledWorkflowReview_ != dialog || !mayCreateScheduledWorkflow() || !scheduledWorkflowCurrent(conversation)) return;
+    connect(confirm, &QPushButton::clicked, this, [this, dialog, conversation, recurring, id = review.id,
+                                                   deadline = recurring ? review.expiresAtUtcMs : review.dueAtUtcMs] {
+        if (scheduledWorkflowReview_ != dialog || !mayCreateScheduledWorkflow(recurring) ||
+            !scheduledWorkflowCurrent(conversation) || scheduledWorkflowDialog_->isRecurring() != recurring) return;
         scheduledWorkflowReview_.clear();
-        if (due <= QDateTime::currentMSecsSinceEpoch()) {
-            scheduledWorkflowDialog_->showError(tr("执行时间已过，请修改预约时间。"));
+        if (deadline <= QDateTime::currentMSecsSinceEpoch()) {
+            scheduledWorkflowDialog_->showError(recurring ? tr("许可已到期，请修改截止时间。")
+                                                           : tr("执行时间已过，请修改预约时间。"));
             dialog->reject();
             return;
         }
         dialog->accept();
-        if (mayCreateScheduledWorkflow() && scheduledWorkflowCurrent(conversation))
+        if (mayCreateScheduledWorkflow(recurring) && scheduledWorkflowCurrent(conversation))
             emit scheduledWorkflowConfirmRequested(conversation, id);
     });
     dialog->open();

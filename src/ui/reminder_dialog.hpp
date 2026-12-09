@@ -1,5 +1,5 @@
 #pragma once
-#include <loom_ai/reminder_calendar.hpp>
+#include "reminder_schedule_editor.hpp"
 #include <QDialog>
 
 #include <QHash>
@@ -11,12 +11,6 @@ class QPushButton;
 class QGroupBox;
 
 namespace loom::ai::ui {
-class ReminderScheduleEditor;
-struct CalendarLabel {
-    QString summary, zone; // A listed fixed/one-time entry has no calendar summary.
-    bool operator==(const CalendarLabel& other) const { return summary == other.summary && zone == other.zone; }
-};
-CalendarLabel calendarLabel(const loom_ai::ports::ReminderCalendarRule& rule);
 struct ReminderMessage { QString id, title, prompt; qint64 dueAtUtcMs; };
 
 class ReminderDialog final : public QDialog {

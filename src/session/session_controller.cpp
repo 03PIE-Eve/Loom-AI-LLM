@@ -63,6 +63,7 @@ struct SessionController::Run {
     ModelDispatch::WorkflowTask workflow;
     qint64 scheduledExpiry = 0;
     quint64 scheduledBinding = 0;
+    bool scheduledRecurring = false;
     bool acceptsMaterials = true;
     QVector<ModelMessage> previous;
     pr::CancellationSource stop;
@@ -227,7 +228,8 @@ void SessionController::openDirectory(const QString& directory, bool remember)
         settings.hasApiKey = hasModelCredential(QUrl(settings.endpoint));
         const auto reminderScope = db->reminderScope();
         const auto scheduleScope = db->scheduledWorkflowScope();
-        return [this, directory, remember, settings, conversations, workspace, reminderScope, scheduleScope] {
+        const auto recurringScope = db->recurringWorkflowScope();
+        return [this, directory, remember, settings, conversations, workspace, reminderScope, scheduleScope, recurringScope] {
             opening_ = false;
             if (stopping_) return;
             open_ = true;
@@ -236,7 +238,7 @@ void SessionController::openDirectory(const QString& directory, bool remember)
             conversations_ = conversations;
             filter_.workspace = workspace;
             reminders_.setScope(reminderScope);
-            schedules_.setScope(scheduleScope);
+            schedules_.setScope(scheduleScope, recurringScope);
             load(conversations.isEmpty() ? QString{} : conversations.first().id);
             if (remember && !saveHistoryLocation(historyChoice_, directory))
                 showError(tr("已打开任务历史，但无法保存此目录供下次启动使用。"));
@@ -538,6 +540,10 @@ void SessionController::retry(const QString& taskId)
 void SessionController::admit(std::shared_ptr<Run> run, const QString& path, bool upload, const QString& retryTask)
 {
     const QString before = run->input.conversationId;
+    if (goalAgent_.busyFor(before) || schedules_.busyFor(before)) {
+        if (page_ && retryTask.isEmpty()) page_->rejectSend(before, run->input.requestKey);
+        return;
+    }
     summaries_.closeDialog();
     admitting_.insert(before, run);
     lastError_.clear();
@@ -721,10 +727,10 @@ void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> 
     }
 }
 
-bool SessionController::startScheduledWorkflow(const HistoryScheduledWorkflowAdmission& launch, qint64 expiresAtUtcMs)
+bool SessionController::startScheduledWorkflow(const HistoryScheduledWorkflowAdmission& launch, qint64 expiresAtUtcMs, bool recurring)
 {
     const auto& id = launch.admission.conversationId;
-    if (stopping_ || !schedules_.available() || launch.admission.replayed || launch.input.materials.size() != 1 ||
+    if (stopping_ || !schedules_.available(recurring) || launch.admission.replayed || launch.input.materials.size() != 1 ||
         runs_.contains(id) || admitting_.contains(id) || goalAgent_.busyFor(id)) return false;
     auto run = std::make_shared<Run>();
     run->admission = launch.admission;
@@ -732,7 +738,8 @@ bool SessionController::startScheduledWorkflow(const HistoryScheduledWorkflowAdm
     run->settings = settings_;
     run->presetId = launch.input.presetId;
     run->scheduledExpiry = expiresAtUtcMs;
-    run->scheduledBinding = schedules_.binding();
+    run->scheduledBinding = schedules_.binding(recurring);
+    run->scheduledRecurring = recurring;
     if (!scheduledWorkflowCurrent(*run)) return false;
     run->workflow.taskId = launch.admission.taskId;
     run->workflow.runs.insert(launch.admission.runId);
@@ -756,7 +763,7 @@ HistoryMaterial SessionController::scheduledWorkflowSnapshot(const QString& path
 
 bool SessionController::scheduledWorkflowCurrent(const Run& run) const
 {
-    return open_ && !stopping_ && run.scheduledBinding == schedules_.binding() &&
+    return open_ && !stopping_ && schedules_.bindingCurrent(run.scheduledRecurring, run.scheduledBinding) &&
            run.scheduledExpiry > QDateTime::currentMSecsSinceEpoch() && !run.stop.token().isCancellationRequested() &&
            settings_.provider == run.input.provider && settings_.model == run.input.model &&
            settings_.endpoint == run.input.endpoint && agent_ && !agentLifetime_.isCancellationRequested();
