@@ -64,6 +64,12 @@ ctest --preset msvc-release --no-tests=error
 
 开启本机 vLLM 和 `-DLOOM_AI_TEST_MEDIA_PREVIEW=ON`，将 `LOOM_AI_TEST_FILES` 指向支持媒体预览的包，将 `LOOM_AI_TEST_MEDIA_PRIOR_FILES` 指向 0.3.0 Files 包，运行 `ctest --preset msvc-release -R installed_media_preview --no-tests=error`。用例先通过单装 LLM 完成一次问答，再关联目录、验证旧 Files 的文本读取并原地升级。探针用 Qt 生成双色 PNG 和每页底色不同的 PDF，从工作台实际显示的图像取样，检查翻页及回到上一页。替换同路径 PDF 后验证旧快照不能继续翻页，并重新打开新版。Markdown 的原文和格式预览使用同一份文本。随后发出普通追问，回环代理和历史库分别核对全过程的模型请求与附件数。
 
+## 会话目标工作轮与恢复
+
+开启本机 vLLM 和 `-DLOOM_AI_TEST_GOAL_ROUNDS=ON`，将 `LOOM_AI_TEST_GOAL_PRIOR_AGENT` 指向支持技能的 Agent 0.4.0 包，运行 `ctest --preset msvc-release -R installed_goal_rounds --no-tests=error`。测试先验证旧 Agent 可用于原有安装组合下的直接问答，单装 LLM 的直接问答完成后再启用新版 Agent。使用 `/goal` 启动文本目标，从本机模型返回中读出第一轮实际生成的词，核对后续请求使用相同报告。普通追问只使用普通会话历史。
+
+恢复用例在 WSL 实际完成第二次回复后拦住响应，终止桌面进程。冷启动显示已完成的第一轮报告和第二轮的中断状态。首次打开期间模型请求为零。选择恢复后，第三轮使用已提交的第一轮报告，生成新运行记录并完成目标。测试核对同一目标、会话、修订号及三个不同的运行记录。
+
 ## 正式启动入口验收
 
 在 Loom 平台源码目录中，用独立发行身份构建主入口。发行身份决定应用数据目录。测试使用新的 `dataDirectory`，避免启动时复用已有扩展目录与偏好。

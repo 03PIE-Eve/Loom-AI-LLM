@@ -2,6 +2,7 @@
 #include "installed_skills.hpp"
 #include "installed_reminders.hpp"
 #include "installed_files.hpp"
+#include "installed_goals.hpp"
 
 #include <loom_ai/ports.hpp>
 #include <QApplication>
@@ -716,21 +717,28 @@ void child(const QStringList& original, const QString& phase, const QString& dir
     const auto executable = QFileInfo(QCoreApplication::applicationFilePath()).fileName();
     process.start(runtime.absoluteFilePath(executable), original + QStringList{phase, directory});
     verify(process.waitForStarted(), "failed to launch an isolated test process");
-    if (phase == "workflow-crash") {
+    if (phase == "workflow-crash" || phase == "goal-crash") {
         // The loopback fixture holds the first summary response. At this point
         // the read receipt is durable but the public Run still lacks a result.
-        const auto marker = QDir(directory).absoluteFilePath("summary-entered");
+        const auto marker = QDir(directory).absoluteFilePath(phase == "goal-crash" ? "held-goal-reply" : "summary-entered");
         QElapsedTimer deadline;
         deadline.start();
-        while (!QFileInfo::exists(marker) && deadline.elapsed() < 25000)
-            verify(!process.waitForFinished(25), "workflow host exited before the controlled interruption");
+        const auto limit = phase == "goal-crash" ? 125000 : 25000;
+        while (!QFileInfo::exists(marker) && deadline.elapsed() < limit) {
+            if (phase == "goal-crash" && QFileInfo::exists(QDir(directory).filePath("invalid-goal-upstream-reply"))) {
+                process.kill();
+                process.waitForFinished();
+                throw std::runtime_error("local model did not produce the expected controlled goal reply");
+            }
+            verify(!process.waitForFinished(25), "installed host exited before the controlled interruption");
+        }
         process.kill();
         verify(process.waitForFinished(5000) && QFileInfo::exists(marker) &&
-               process.exitStatus() == QProcess::CrashExit, "did not interrupt active summary in installed host");
+               process.exitStatus() == QProcess::CrashExit, "did not interrupt the held model reply in the installed host");
         return;
     }
     const bool liveModel = phase.startsWith("live") || phase == "workflow-retry" || phase == "run-media-preview";
-    const auto timeout = phase == "run-workspace-review" ? 145000 : (liveModel ? 105000 : 30000);
+    const auto timeout = phase.startsWith("goal-") ? 155000 : phase == "run-workspace-review" ? 145000 : (liveModel ? 105000 : 30000);
     if (!process.waitForFinished(timeout)) {
         process.kill();
         process.waitForFinished();
@@ -775,10 +783,11 @@ int main(int argc, char** argv)
         if (arguments.size() <= 7) {
             const auto live = arguments.size() == 7 ? arguments.takeLast() : QString{};
             const QStringList workflowPhases{"live-workflow","workflow-deny","workflow-crash","workflow-unknown","workflow-retry"};
+            const QStringList goalPhases{"goal-legacy", "goal-complete", "goal-crash", "goal-inspect", "goal-resume"};
             const QStringList reminderPhases{"reminder-init", "reminder-init-other", "reminder-create", "reminder-check-other",
                                             "reminder-deliver", "reminder-reopen", "calendar-old", "calendar-create",
                                             "calendar-reopen", "calendar-deliver", "calendar-final"};
-            verify(live.isEmpty() || workflowPhases.contains(live) || reminderPhases.contains(live) || live == "upgrade" || live == "live-files" ||
+            verify(live.isEmpty() || workflowPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
                 live == QStringLiteral("live") || live == QStringLiteral("live-tool")
@@ -792,6 +801,12 @@ int main(int argc, char** argv)
                 "cannot allocate isolated workspaces");
             stageRuntime(input.runtime, runtimeCopy.path());
             arguments[0] = runtimeCopy.path();
+            if (goalPhases.contains(live)) {
+                const auto shared = qEnvironmentVariable("LOOM_AI_GOAL_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated conversation goal trial");
+                child(arguments, live, shared);
+                return 0;
+            }
             if (live == "live-media-preview") {
                 const auto shared = qEnvironmentVariable("LOOM_AI_MEDIA_TRIAL");
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated media preview trial");
@@ -941,6 +956,26 @@ int main(int argc, char** argv)
                 exerciseInstalledFiles(host, files, root, input.evidence, phase == "reopen-files");
             host.close();
         } else if (phase == QStringLiteral("live-tool")) exerciseLiveTool(input, root);
+        else if (phase.startsWith("goal-")) {
+            const QDir trial(root);
+            InstalledHost host(input.runtime, trial.filePath("workspace"));
+            if (phase == "goal-complete" || phase == "goal-crash" || phase == "goal-legacy") {
+                install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+                if (phase == "goal-legacy") install(host, qEnvironmentVariable("LOOM_AI_TEST_GOAL_PRIOR_AGENT"), agent);
+                host.showChat();
+                waitForDirectOnly(host);
+                seedInstalledGoal(host);
+                if (phase == "goal-legacy") {
+                    host.close();
+                    return 0;
+                }
+                install(host, input.agentPackage, agent);
+            } else host.showChat();
+            waitForDirectOnly(host);
+            exerciseInstalledGoal(host, root, input.evidence, phase);
+            host.close();
+        }
         else if (phase == "live-workflow" || phase == "reopen-workflow" || phase.startsWith("workflow-"))
             exerciseWorkflow(input, root, phase);
         else if (phase == QStringLiteral("live-plan")) exerciseLivePlan(input, root);
