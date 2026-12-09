@@ -142,6 +142,11 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     if (!media.hasValue()) return media;
     const auto goals = mountConnection<GoalRoundPort>(root, session, goalRoundKey, &SessionController::goalAgent);
     if (!goals.hasValue()) return goals;
+    const auto schedules = mountConnection<ScheduledWorkflowPort>(root, session, scheduledWorkflowKey, &SessionController::scheduledWorkflows);
+    if (!schedules.hasValue()) return schedules;
+    const auto scheduleTools = mountConnection<HarnessPort>(root, session, harnessKey, &SessionController::scheduledWorkflows,
+        &loom_ai::ScheduledWorkflowConnection::detachTools);
+    if (!scheduleTools.hasValue()) return scheduleTools;
 
     pr::Runtime connection([session](pr::Context context) {
         auto route = context.consume<AgentPort>({agentKey});

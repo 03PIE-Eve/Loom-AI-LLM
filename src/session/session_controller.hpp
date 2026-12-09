@@ -7,6 +7,7 @@
 #include "workspace_media_connection.hpp"
 #include "workspace_search_connection.hpp"
 #include "reminder_controller.hpp"
+#include "scheduled_workflow_connection.hpp"
 #include "catalog.hpp"
 #include "model_dispatch.hpp"
 #include "preset_connection.hpp"
@@ -27,6 +28,7 @@ public:
     void attachAgent(plugin_runtime::ServiceRef<ports::AgentPort> agent, plugin_runtime::CancellationToken token);
     void detachAgent();
     ReminderController& reminders() { return reminders_; }
+    ScheduledWorkflowConnection& scheduledWorkflows() { return schedules_; }
     WorkspaceReviewConnection& fileReview() { return fileReview_; }
     WorkspaceFilesConnection& files() { return files_; }
     WorkspaceBrowserConnection& fileBrowser() { return fileBrowser_; }
@@ -39,6 +41,7 @@ public:
 
 private:
     friend class GoalConnection;
+    friend class ScheduledWorkflowConnection;
     using View = loom::ai::ui::WorkbenchView;
     using Settings = loom::ai::ui::ModelSettings;
     struct Run;
@@ -61,6 +64,11 @@ private:
     void commitAdmission(std::shared_ptr<Run> run, const QString& path, bool upload, const QString& retryTask);
     void rejectAdmission(const QString& before, const QString& token, const QString& reason);
     void dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> history);
+    bool startScheduledWorkflow(const HistoryScheduledWorkflowAdmission&, qint64 expiresAtUtcMs);
+    HistoryMaterial scheduledWorkflowSnapshot(const QString& path, const QString& endpoint) const;
+    bool hasScheduledWorkflowRun(const QString& conversation, const QString& run) const;
+    void cancelScheduledWorkflowRun(const QString& conversation, const QString& run);
+    bool scheduledWorkflowCurrent(const Run&) const;
     void cancelSelected();
     void cancelReviewFor(const QString& conversation);
     void revokeWorkspaceSearch(const QString& workspace = {}, const QString& conversation = {});
@@ -69,6 +77,7 @@ private:
     void update(const std::shared_ptr<Run>& run, const ports::PublicUpdate& update);
     void persistUpdate(const std::shared_ptr<Run>& run, ports::PublicUpdate event);
     void decide(const QString& action, bool allow);
+    void dispatchDecision(const std::shared_ptr<Run>&, const QString& action, bool allow);
     void finish(const std::shared_ptr<Run>& run);
     void settle(const std::shared_ptr<Run>& run, HistoryOutcome outcome, QString text, ModelUsage usage,
                 std::shared_ptr<ports::WorkspaceReviewReport> report);
@@ -99,6 +108,7 @@ private:
     QHash<QString, std::shared_ptr<Run>> admitting_;
     HistoryLane lane_;
     ReminderController reminders_;
+    ScheduledWorkflowConnection schedules_;
     WorkspaceFilesConnection files_;
     WorkspaceBrowserConnection fileBrowser_;
     WorkspaceSearchConnection fileSearch_;

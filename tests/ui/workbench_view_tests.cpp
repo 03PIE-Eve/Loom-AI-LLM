@@ -6,6 +6,7 @@
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCryptographicHash>
+#include <QDateTimeEdit>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QEventLoop>
@@ -944,6 +945,121 @@ void contributedBrowserSearchResults()
             regex->column == 2 && regex->length == 5, "historical Regex target lost its verified range at the mount boundary");
 }
 
+void scheduledWorkflowReviewFlow()
+{
+    WorkbenchView view;
+    view.resize(980, 660);
+    view.show();
+    auto* open = item<QPushButton>(view, "loomAiScheduledWorkflows");
+    view.setScheduledWorkflowAvailable(true);
+    require(open->isHidden(), "scheduled workflow action escaped an existing conversation");
+
+    const QVector<SessionSummary> sessions{{"origin", "Origin"}, {"other", "Other"}};
+    view.setSessions(sessions, "origin");
+    QString opened, confirmed, cancelled;
+    QVector<ScheduledWorkflowDraft> drafts;
+    QObject calls;
+    QObject::connect(&view, &WorkbenchView::scheduledWorkflowsRequested, &calls,
+                     [&](const QString& conversation) { opened = conversation; });
+    QObject::connect(&view, &WorkbenchView::scheduledWorkflowReviewRequested, &calls,
+        [&](const QString& conversation, const ScheduledWorkflowDraft& draft) {
+            require(conversation == "origin", "scheduled draft escaped its owner");
+            drafts.append(draft);
+        });
+    QObject::connect(&view, &WorkbenchView::scheduledWorkflowConfirmRequested, &calls,
+        [&](const QString& conversation, const QString& id) { confirmed += conversation + "/" + id; });
+    QObject::connect(&view, &WorkbenchView::scheduledWorkflowCancelRequested, &calls,
+        [&](const QString& conversation, const QString& id) { cancelled += conversation + "/" + id; });
+
+    open->click();
+    auto* dialog = item<QDialog>(view, "loomAiScheduledWorkflowDialog");
+    require(dialog->isVisible() && opened == "origin", "schedule dialog did not bind its conversation");
+    view.showScheduledWorkflows("other", {{"foreign", "foreign.md", "foreign-model", "scheduled", 1, true}});
+    auto* rows = item<QListWidget>(*dialog, "loomAiScheduledWorkflowRows");
+    require(rows->count() == 0, "schedule list rendered another conversation");
+    view.showScheduledWorkflows("origin", {{"done", "done.md", "local-model", "completed", 1, false},
+                                          {"scheduled", "selected.md", "local-model", "waiting", 2, true}});
+    auto* cancel = item<QPushButton>(*dialog, "loomAiScheduledWorkflowCancel");
+    require(rows->count() == 2 && !cancel->isEnabled(), "a terminal schedule remained cancellable");
+    rows->setCurrentRow(1);
+    cancel->click();
+    require(cancelled == "origin/scheduled", "cancel did not use the selected appointment identity");
+
+    item<QPushButton>(*dialog, "loomAiScheduledWorkflowChoose")->click();
+    auto* picker = item<QFileDialog>(*dialog, "loomAiScheduledWorkflowPicker");
+    require(QMetaObject::invokeMethod(picker, "fileSelected", Q_ARG(QString, QStringLiteral("C:/fixture/selected.md"))),
+            "could not provide the isolated selected path");
+    picker->reject();
+    auto* prompt = item<QPlainTextEdit>(*dialog, "loomAiScheduledWorkflowPrompt");
+    auto* request = item<QPushButton>(*dialog, "loomAiScheduledWorkflowReviewButton");
+    const auto due = QDateTime::currentDateTime().addSecs(30);
+    const auto expires = due.addSecs(200);
+    item<QDateTimeEdit>(*dialog, "loomAiScheduledWorkflowDue")->setDateTime(due);
+    item<QDateTimeEdit>(*dialog, "loomAiScheduledWorkflowExpires")->setDateTime(expires);
+    prompt->setPlainText("first instruction");
+    request->click();
+    require(drafts.size() == 1 && !request->isEnabled() && confirmed.isEmpty(), "draft published permission before review");
+    prompt->setPlainText("approved instruction");
+    request->click();
+    require(drafts.size() == 2 && drafts.front().requestId != drafts.back().requestId &&
+            drafts.back().path == "C:/fixture/selected.md" && drafts.back().prompt == "approved instruction" &&
+            drafts.back().dueAtUtcMs == due.toMSecsSinceEpoch() && drafts.back().expiresAtUtcMs == expires.toMSecsSinceEpoch(),
+            "new draft lost its exact file, instruction or timing");
+    const auto settings = ModelSettings{};
+    ScheduledWorkflowReview review{"grant", "selected.md", "approved instruction", settings.model, settings.endpoint,
+                                   QString(64, 'a'), "source preview", due.toMSecsSinceEpoch(), expires.toMSecsSinceEpoch(),
+                                   drafts.front().requestId};
+    view.showScheduledWorkflowReview("origin", review);
+    require(!view.findChild<QDialog*>("loomAiScheduledWorkflowReviewDialog"), "stale preparation reopened a review for another draft");
+    review.requestId = drafts.back().requestId;
+    view.showScheduledWorkflowReview("origin", review);
+    auto* approval = item<QDialog>(view, "loomAiScheduledWorkflowReviewDialog");
+    require(approval->isVisible() && confirmed.isEmpty() &&
+            item<QLabel>(*approval, "loomAiScheduledWorkflowReviewMaterial")->text() == "selected.md" &&
+            item<QLabel>(*approval, "loomAiScheduledWorkflowReviewSha256")->text() == review.sha256 &&
+            item<QLabel>(*approval, "loomAiScheduledWorkflowReviewModel")->text() == settings.model &&
+            item<QLabel>(*approval, "loomAiScheduledWorkflowReviewEndpoint")->text() == settings.endpoint &&
+            item<QPlainTextEdit>(*approval, "loomAiScheduledWorkflowReviewPrompt")->toPlainText() == review.prompt &&
+            item<QLabel>(*approval, "loomAiScheduledWorkflowReviewDue")->text().contains(due.toUTC().toString(Qt::ISODateWithMs)) &&
+            item<QLabel>(*approval, "loomAiScheduledWorkflowReviewExpires")->text().contains(expires.toUTC().toString(Qt::ISODateWithMs)),
+            "confirmation did not expose the exact scope");
+    auto* confirm = item<QPushButton>(*approval, "loomAiScheduledWorkflowConfirm");
+    confirm->click();
+    confirm->click();
+    require(confirmed == "origin/grant", "confirmation did not commit exactly one reviewed identity");
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+    request->click();
+    require(drafts.size() == 3, "the next authorized draft could not request a review");
+    review.id = "withdrawn-grant";
+    review.requestId = drafts.back().requestId;
+    view.showScheduledWorkflowReview("origin", review);
+    auto* obsolete = item<QDialog>(view, "loomAiScheduledWorkflowReviewDialog");
+    auto* obsoleteConfirm = item<QPushButton>(*obsolete, "loomAiScheduledWorkflowConfirm");
+    view.setScheduledWorkflowAccess(true, false);
+    require(open->isVisible() && dialog->isVisible() && !obsolete->isVisible() && !request->isEnabled() &&
+            !prompt->isEnabled() && !item<QPushButton>(*dialog, "loomAiScheduledWorkflowChoose")->isEnabled() &&
+            cancel->isEnabled(), "losing creation capability also retired existing appointment management");
+    obsoleteConfirm->click();
+    request->click();
+    require(confirmed == "origin/grant" && drafts.size() == 3, "creation remained possible after losing service capability");
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    view.showScheduledWorkflowReview("origin", review);
+    require(!view.findChild<QDialog*>("loomAiScheduledWorkflowReviewDialog"), "retired review reopened when its response arrived late");
+    cancel->click();
+    require(cancelled == "origin/scheduledorigin/scheduled", "a pending appointment could not be cancelled without creation");
+
+    view.setScheduledWorkflowAccess(true, true);
+    require(request->isEnabled(), "returning service capability did not restore drafting");
+    view.setModelSettings({QStringLiteral("replay"), {}, {}, false});
+    require(open->isVisible() && dialog->isVisible() && !request->isEnabled() && cancel->isEnabled(),
+            "switching to Replay disabled management or kept creation enabled");
+    view.setSessions(sessions, "other");
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    require(!view.findChild<QDialog*>("loomAiScheduledWorkflowDialog"), "switching conversations left the original schedule dialog open");
+}
+
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -969,6 +1085,7 @@ int main(int argc, char* argv[])
     contributedBrowserSearchResults();
     coldSearchPreviewHandoff();
     workspaceSearchArtifactResults();
+    scheduledWorkflowReviewFlow();
     std::cout << "workbench interactions passed\n";
     return EXIT_SUCCESS;
 }

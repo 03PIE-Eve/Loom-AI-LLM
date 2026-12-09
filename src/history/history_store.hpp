@@ -1,6 +1,7 @@
 #pragma once
 #include "../model_usage.hpp"
 #include <loom_ai/conversation_goal.hpp>
+#include <loom_ai/scheduled_workflow.hpp>
 #include <loom_ai/workspace_search_artifact.hpp>
 
 #include <QByteArray>
@@ -98,6 +99,37 @@ struct HistoryReminder {
     qint64 dueAtUtcMs = 0;
 };
 
+struct HistoryScheduledRoute {
+    QString provider, model, endpoint;
+};
+
+enum class HistoryScheduledWorkflowState { Arming, Armed, Due, Admitted, Cancelled, Missed, Expired, RouteChanged };
+
+struct HistoryScheduledWorkflowGrant {
+    ports::ScheduledWorkflowDefinition definition;
+    QString title, prompt;
+    HistoryScheduledRoute route;
+    QString materialName;
+    QByteArray materialBytes;
+    qint64 expiresAtUtcMs = 0;
+};
+
+struct HistoryScheduledWorkflow {
+    ports::ScheduledWorkflowDefinition definition;
+    QString title, prompt;
+    HistoryScheduledRoute route;
+    QString materialName;
+    QByteArray materialSha256;
+    qint64 expiresAtUtcMs = 0;
+    HistoryScheduledWorkflowState state = HistoryScheduledWorkflowState::Arming;
+    QString runId;
+};
+
+struct HistoryScheduledWorkflowAdmission {
+    HistoryAdmission admission;
+    HistorySubmission input;
+};
+
 enum class HistoryGoalStatus { Paused, Ready, Running, Completed, Blocked };
 
 struct HistoryGoal {
@@ -161,6 +193,21 @@ public:
     QString reminderScope() const;
     bool recordReminder(const QString& scope, const HistoryReminder& reminder);
     QVector<HistoryReminder> reminderInbox(const QString& conversationId = {}) const;
+    QString scheduledWorkflowScope() const;
+    HistoryScheduledWorkflow saveScheduledWorkflow(const HistoryScheduledWorkflowGrant&, qint64 nowUtcMs);
+    QVector<HistoryScheduledWorkflow> scheduledWorkflows(const QString& conversationId = {}) const;
+    bool markScheduledWorkflowArmed(const ports::ScheduledWorkflowDefinition&);
+    bool markScheduledWorkflowDue(const ports::ScheduledWorkflowEntry&, qint64 nowUtcMs);
+    bool markScheduledWorkflowMissed(const ports::ScheduledWorkflowDefinition&, qint64 nowUtcMs);
+    bool markScheduledWorkflowRouteChanged(const ports::ScheduledWorkflowDefinition&, const HistoryScheduledRoute&);
+    void expireScheduledWorkflows(qint64 nowUtcMs);
+    bool cancelScheduledWorkflow(const QString& conversationId, const QString& id);
+    // A replay can acknowledge the existing Run; it never authorizes dispatch.
+    std::optional<HistoryScheduledWorkflowAdmission> admitScheduledWorkflow(
+        const ports::ScheduledWorkflowEntry&, const HistoryScheduledRoute&, qint64 nowUtcMs);
+    bool canDispatchScheduledWorkflow(const HistoryAdmission&, const HistoryScheduledRoute&, qint64 nowUtcMs) const;
+    bool recordScheduledWorkflowRead(const HistoryAdmission&, const HistoryScheduledRoute&, const QString& materialId,
+                                     const QByteArray& materialSha256, const QString& approvalText, qint64 nowUtcMs);
     std::optional<HistoryGoal> goal(const QString& conversationId) const;
     HistoryGoal createGoal(const QString& conversationId, const QString& objective, int roundLimit,
                            const QString& workspaceId = {});

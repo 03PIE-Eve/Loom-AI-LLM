@@ -645,6 +645,7 @@ pr::Result<QString> ModelDispatch::prepare(const QString& run, const QString& ac
         return Result::failure(pr::makeError(pr::ErrorCode::WrongThread, "Read preparation requires the owning thread"));
     const auto a = state_->runs.value(run);
     if (!a || a->released || a->stop.isCancellationRequested() || a->call || action.isEmpty() ||
+        (a->workflowTask.permissionCurrent && !a->workflowTask.permissionCurrent()) ||
         a->usedActions.contains(action) || !metadata.bytes.isEmpty() || !a->baseline.materialIds.contains(metadata.id))
         return Result::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "Material action is outside this Run"));
     const auto material = a->materials.constFind(metadata.id);
@@ -687,7 +688,8 @@ bool ModelDispatch::approveMaterial(const QString& run, const QString& action, b
 {
     if (thread() != QThread::currentThread()) return false;
     const auto a = state_->runs.value(run);
-    if (!a || a->released || a->stop.isCancellationRequested()) return false;
+    if (!a || a->released || a->stop.isCancellationRequested() ||
+        (allow && a->workflowTask.permissionCurrent && !a->workflowTask.permissionCurrent())) return false;
     auto read = a->reads.find(action);
     if (read == a->reads.end()) return false;
     if (allow) read->approved = true;
@@ -701,7 +703,8 @@ pr::Result<Material> ModelDispatch::checkout(const QString& run, const QString& 
     if (thread() != QThread::currentThread())
         return Result::failure(pr::makeError(pr::ErrorCode::WrongThread, "Checkout requires the owning thread"));
     const auto a = state_->runs.value(run);
-    if (!a || a->released || a->stop.isCancellationRequested())
+    if (!a || a->released || a->stop.isCancellationRequested() ||
+        (a->workflowTask.permissionCurrent && !a->workflowTask.permissionCurrent()))
         return Result::failure(pr::makeError(pr::ErrorCode::OperationCancelled, "Material scope retired"));
     const auto read = a->reads.find(action);
     if (read == a->reads.end() || read->ticket != ticket || !read->approved)
@@ -931,6 +934,7 @@ public:
             return Result::failure(pr::makeError(pr::ErrorCode::WrongThread, "Workflow requires the owner's thread"));
         const auto a = owner_->state_->runs.value(run);
         if (!a || binding_.isCancellationRequested() || a->released || a->stop.isCancellationRequested() || a->preset != "material-workflow" ||
+            (a->workflowTask.permissionCurrent && !a->workflowTask.permissionCurrent()) ||
             a->workflowTask.taskId.isEmpty() || !a->workflowTask.runs.contains(run) || a->materials.size() != 1 ||
             !a->baseline.materials.isEmpty() || !a->baseline.tools.isEmpty())
             return Result::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "No active single-material workflow"));
@@ -992,7 +996,8 @@ public:
             receipt.resultSha256 != QCryptographicHash::hash(body.toUtf8(), QCryptographicHash::Sha256).toHex())
             return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Receipt does not prove the selected material read"));
         // Receipt lookup enters another plugin. Recheck the admission after that callback.
-        if (binding_.isCancellationRequested() || a->released || a->stop.isCancellationRequested() || a->call || a->completedStep)
+        if (binding_.isCancellationRequested() || a->released || a->stop.isCancellationRequested() || a->call || a->completedStep ||
+            (a->workflowTask.permissionCurrent && !a->workflowTask.permissionCurrent()))
             return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Workflow admission changed"));
         request.messages.prepend({"system", QStringLiteral("Summarize the selected material for the user's request. "
             "Use the attached snapshot as source material. Respond in the user's language.")});

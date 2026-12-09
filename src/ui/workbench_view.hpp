@@ -2,6 +2,7 @@
 
 #include "history_excerpt.hpp"
 #include "goal_editor.hpp"
+#include "scheduled_workflow_dialog.hpp"
 #include <loom_ai/agent_presets.hpp>
 #include "workspace_browser.hpp"
 #include "workspace_review_pane.hpp"
@@ -137,6 +138,12 @@ public:
     void acceptSend(const QString& originSession, const QString& submissionId, const QString& admittedSession = {});
     void rejectSend(const QString& originSession, const QString& submissionId);
     void setRemindersVisible(bool value);
+    void setScheduledWorkflowAvailable(bool available);
+    void setScheduledWorkflowAccess(bool manage, bool create);
+    void showScheduledWorkflows(const QString& conversation, const QVector<ScheduledWorkflowRow>& rows);
+    void showScheduledWorkflowReview(const QString& conversation, const ScheduledWorkflowReview& review);
+    void showScheduledWorkflowError(const QString& conversation, const QString& requestId, const QString& text);
+    void dismissScheduledWorkflows();
     void appendReminderDraft(const QString& session, const QString& text);
     WorkspaceBrowser* fileBrowser() const { return fileBrowser_; }
     void setFileScope(const QString& workspace, const files::WorkspaceRoot& root, bool available);
@@ -186,6 +193,10 @@ Q_SIGNALS:
     void catalogFilterRequested(const QString& literalTitle, bool archived);
     void branchRequested(const QString& runId);
     void remindersRequested();
+    void scheduledWorkflowsRequested(const QString& conversation);
+    void scheduledWorkflowReviewRequested(const QString& conversation, const ScheduledWorkflowDraft& draft);
+    void scheduledWorkflowConfirmRequested(const QString& conversation, const QString& id);
+    void scheduledWorkflowCancelRequested(const QString& conversation, const QString& id);
     void workspaceReviewRequested(const QString& conversation, const QString& run);
     void workspaceSearchArtifactRequested(const QString& conversation, const QString& run);
     void workspaceRootRequested(const QString& workspace, const QString& path);
@@ -222,6 +233,11 @@ private:
     void chooseExcerpt(const Message& answer);
     void openModelSettings();
     void openGoal();
+    void openScheduledWorkflows();
+    void updateScheduledWorkflowAction();
+    void retireScheduledWorkflowReview();
+    bool mayCreateScheduledWorkflow() const;
+    bool scheduledWorkflowCurrent(const QString& conversation) const;
     void updateControls();
     void submit();
     void renderMessages();
@@ -273,6 +289,12 @@ private:
     QPointer<QDialog> goalDialog_;
     GoalPanelState goalState_;
     QPushButton* remindersButton_ = nullptr;
+    QPushButton* scheduledWorkflowButton_ = nullptr;
+    QPointer<ScheduledWorkflowDialog> scheduledWorkflowDialog_;
+    QPointer<QDialog> scheduledWorkflowReview_;
+    bool scheduledWorkflowManage_ = false;
+    bool scheduledWorkflowCreate_ = false;
+    bool scheduledWorkflowOwnerArchived_ = false;
     QPointer<ContextSummaryDialog> summaryDialog_;
     bool summaryCanGenerate_ = false;
     bool summaryStored_ = false;
