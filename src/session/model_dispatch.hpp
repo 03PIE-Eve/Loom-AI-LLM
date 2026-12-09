@@ -1,6 +1,7 @@
 #pragma once
 
 #include "skill_route.hpp"
+#include "workspace_search_admission.hpp"
 #include <loom_ai/conversation_goal.hpp>
 #include <loom_ai/material_source.hpp>
 #include <loom_ai/workflow_material.hpp>
@@ -15,7 +16,7 @@ namespace loom_ai {
 
 class ModelDispatch final : public QObject, public ports::ModelPort, public ports::MaterialSourcePort, public ports::PlanningPort,
                             public ports::DelegatedReviewPort, public ports::SkillModelPort, public ports::SkillRoutingPort,
-                            public ports::GoalModelPort {
+                            public ports::GoalModelPort, public ports::WorkspaceSearchAuthorizationPort {
 public:
     using Runner = std::function<ModelResult(const ModelRequest&, const Cancelled&, const TextDelta&)>;
     explicit ModelDispatch(QObject* parent = nullptr);
@@ -34,6 +35,11 @@ public:
     bool admitGoal(ports::GoalRoundId id, ModelConfig config, QString objective, QStringList previousReports,
                    plugin_runtime::CancellationToken stop);
     bool matchesGoalReply(const ports::GoalRoundId&, const ports::GoalRoundReply&) const;
+    bool admitWorkspaceSearch(QString runId, ModelRequest baseline, ports::WorkspaceSearchScope scope,
+                              plugin_runtime::CancellationToken stop, std::function<bool()> scopeCurrent);
+    bool approveWorkspaceSearch(const QString& runId, const QString& actionId, bool allow);
+    QString workspaceSearchApprovalLabel(const QString& runId, const QString& actionId) const;
+    std::optional<WorkspaceSearchResult> workspaceSearchResult(const QString& runId) const;
     void release(const QString& runId);
     ModelUsage usage(const QString& runId) const;
     bool matchesRoutedAnswer(const QString& runId, const ports::AgentReply&) const;
@@ -44,6 +50,10 @@ public:
     plugin_runtime::Result<ports::Material> checkout(const QString& runId, const QString& actionId,
                                                     const QString& ticket) override;
     void discard(const QString& runId, const QString& actionId, const QString& ticket) override;
+    plugin_runtime::Result<ports::WorkspaceSearchTicket> prepare(const ports::WorkspaceSearchAction&) override;
+    plugin_runtime::Result<ports::WorkspaceSearchScope> checkout(const ports::WorkspaceSearchAction&, const QString& ticket) override;
+    plugin_runtime::Result<void> complete(const ports::WorkspaceSearchReceipt&, const QString& ticket, const ports::WorkspaceMatches&) override;
+    void discard(const ports::WorkspaceSearchAction&, const QString& ticket) override;
     ports::Task generate(ports::ModelStep step, ports::Delta delta,
                          std::shared_ptr<ports::ModelReply> output) override;
     ports::Task plan(const QString& runId, plugin_runtime::CancellationToken cancel, std::shared_ptr<ports::PlanReply>) override;
@@ -66,6 +76,7 @@ private:
                                plugin_runtime::CancellationToken, ports::Delta, std::shared_ptr<ports::AgentReply>);
     ports::Task route(QString id, std::optional<QVector<ports::SkillRouteChoice>> choices, QString preset, QString instructions,
                       plugin_runtime::CancellationToken, ports::Delta, std::shared_ptr<ports::ModelReply>);
+    std::shared_ptr<WorkspaceSearchAdmission> workspaceSearch(const QString& runId) const;
     struct State;
     std::shared_ptr<State> state_;
 };

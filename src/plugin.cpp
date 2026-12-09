@@ -57,6 +57,13 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     auto goalModelChild = root.inject(goalModel);
     if (!goalModelChild.hasValue()) return pr::Result<void>::failure(goalModelChild.error());
 
+    pr::Runtime searchAuthorization([session](pr::Context context) {
+        auto port = context.provide<WorkspaceSearchAuthorizationPort>({workspaceSearchAuthorizationKey}, session->model());
+        return port.hasValue() ? pr::completedTask() : pr::failedTask(port.error());
+    }, {}, {pr::ServiceOutput::of<WorkspaceSearchAuthorizationPort>({workspaceSearchAuthorizationKey})});
+    const auto searchAuthorizationChild = root.inject(searchAuthorization);
+    if (!searchAuthorizationChild.hasValue()) return pr::Result<void>::failure(searchAuthorizationChild.error());
+
     pr::Runtime skill([session](pr::Context context) {
         auto port = context.provide<SkillModelPort>({skillModelKey}, session->model());
         return port.hasValue() ? pr::completedTask() : pr::failedTask(port.error());
