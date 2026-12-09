@@ -7,26 +7,36 @@ using loom::ai::ui::WorkspaceSearchPane;
 WorkspaceSearchConnection::WorkspaceSearchConnection(std::function<void()> changed)
     : changed_(std::move(changed)), scheduler_(std::make_shared<pr::qt::QtScheduler>(this)) {}
 
-bool WorkspaceSearchConnection::available() const { return ref_ && !lifetime_.isCancellationRequested(); }
-
-void WorkspaceSearchConnection::cancel()
-{
-    stop_.requestCancel();
-    stop_ = pr::CancellationSource{};
-}
+bool WorkspaceSearchConnection::available() const { return literal_.available(); }
+bool WorkspaceSearchConnection::queryAvailable() const { return query_.available(); }
 
 void WorkspaceSearchConnection::attach(pr::ServiceRef<ports::WorkspaceSearchPort> ref, pr::CancellationToken lifetime)
 {
     detach();
-    ref_ = std::move(ref);
-    lifetime_ = lifetime;
+    literal_.ref = std::move(ref);
+    literal_.lifetime = lifetime;
+    changed_();
+}
+
+void WorkspaceSearchConnection::attach(pr::ServiceRef<ports::WorkspaceQueryPort> ref, pr::CancellationToken lifetime)
+{
+    detachQuery();
+    query_.ref = std::move(ref);
+    query_.lifetime = lifetime;
     changed_();
 }
 
 void WorkspaceSearchConnection::detach()
 {
-    cancel();
-    ref_.reset();
+    literal_.cancel();
+    literal_.ref.reset();
+    changed_();
+}
+
+void WorkspaceSearchConnection::detachQuery()
+{
+    query_.cancel();
+    query_.ref.reset();
     changed_();
 }
 
@@ -36,27 +46,45 @@ void WorkspaceSearchConnection::bind(loom::ai::ui::WorkspaceBrowser* panel)
         disconnect(panel_, nullptr, this, nullptr);
         disconnect(panel_->searchPane(), nullptr, this, nullptr);
     }
+    const auto cancel = [this] { literal_.cancel(); query_.cancel(); };
     cancel();
     panel_ = panel;
     auto* pane = panel->searchPane();
-    connect(panel, &QObject::destroyed, this, [this] { cancel(); });
-    connect(pane, &WorkspaceSearchPane::invalidated, this, [this] { cancel(); });
-    connect(pane, &WorkspaceSearchPane::requested, this, [this](const QString& request, const QString& directory, const QString& query) {
-        if (!panel_ || !panel_->isVisible()) return;
-        auto pane = QPointer<WorkspaceSearchPane>(panel_->searchPane());
-        const auto root = panel_->root();
-        if (!available() || root.identity.isEmpty()) { pane->deliver(request, {}, tr("查找服务不可用")); return; }
-        const auto token = stop_.token();
-        const auto lifetime = lifetime_;
-        auto output = std::make_shared<ports::WorkspaceMatches>();
-        ++pending_;
-        ref_->invoke([root, directory, query, token, output](ports::WorkspaceSearchPort& port) {
-            return port.search(root, directory, query, token, output);
-        }).thenOn(scheduler_, [this, pane, request, token, lifetime, output](const pr::Result<void>& result) {
-            --pending_;
-            if (pane && !token.isCancellationRequested() && !lifetime.isCancellationRequested())
-                pane->deliver(request, *output, result.hasValue() ? QString{} : QString::fromStdString(result.error().message));
-        });
+    connect(panel, &QObject::destroyed, this, cancel);
+    connect(pane, &WorkspaceSearchPane::invalidated, this, cancel);
+    connect(pane, &WorkspaceSearchPane::requested, this, [this](const QString& id, const QString& directory, const QString& query) {
+        request(literal_, id, directory, query,
+            &ports::WorkspaceSearchPort::search, &WorkspaceSearchPane::deliver);
+    });
+    connect(pane, &WorkspaceSearchPane::queryRequested, this,
+        [this](const QString& id, const QString& directory, const ports::WorkspaceQuerySpec& query) {
+        request(query_, id, directory, query,
+            &ports::WorkspaceQueryPort::query, &WorkspaceSearchPane::deliverQuery);
+    });
+}
+
+template<class Port, class Query, class Output>
+void WorkspaceSearchConnection::request(Binding<Port>& binding, const QString& id, const QString& directory,
+    const Query& query, ports::Task (Port::*invoke)(ports::WorkspaceRoot, QString, Query, pr::CancellationToken, std::shared_ptr<Output>),
+    void (WorkspaceSearchPane::*deliver)(const QString&, const Output&, const QString&))
+{
+    if (!panel_ || !panel_->isVisible()) return;
+    auto pane = QPointer<WorkspaceSearchPane>(panel_->searchPane());
+    const auto root = panel_->root();
+    if (!binding.available() || root.identity.isEmpty()) {
+        (pane.data()->*deliver)(id, {}, tr("查找服务不可用"));
+        return;
+    }
+    const auto token = binding.stop.token();
+    const auto lifetime = binding.lifetime;
+    auto output = std::make_shared<Output>();
+    ++pending_;
+    binding.ref->invoke([root, directory, query, token, output, invoke](Port& port) {
+        return (port.*invoke)(root, directory, query, token, output);
+    }).thenOn(scheduler_, [this, pane, id, token, lifetime, output, deliver](const pr::Result<void>& result) {
+        --pending_;
+        if (pane && !token.isCancellationRequested() && !lifetime.isCancellationRequested())
+            (pane.data()->*deliver)(id, *output, result.hasValue() ? QString{} : QString::fromStdString(result.error().message));
     });
 }
 }

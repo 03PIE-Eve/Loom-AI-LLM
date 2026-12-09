@@ -10,19 +10,31 @@ class WorkspaceSearchConnection final : public QObject {
 public:
     explicit WorkspaceSearchConnection(std::function<void()> changed);
     void attach(plugin_runtime::ServiceRef<ports::WorkspaceSearchPort>, plugin_runtime::CancellationToken);
+    void attach(plugin_runtime::ServiceRef<ports::WorkspaceQueryPort>, plugin_runtime::CancellationToken);
     void detach();
+    void detachQuery();
     void bind(loom::ai::ui::WorkspaceBrowser* panel);
     bool available() const;
-    plugin_runtime::CancellationToken lifetime() const { return lifetime_; }
+    bool queryAvailable() const;
+    plugin_runtime::CancellationToken lifetime() const { return literal_.lifetime; }
     bool busy() const { return pending_ != 0; }
 private:
-    void cancel();
+    template<class Port> struct Binding {
+        std::optional<plugin_runtime::ServiceRef<Port>> ref;
+        plugin_runtime::CancellationToken lifetime;
+        plugin_runtime::CancellationSource stop;
+        bool available() const { return ref && !lifetime.isCancellationRequested(); }
+        void cancel() { stop.requestCancel(); stop = plugin_runtime::CancellationSource{}; }
+    };
+    template<class Port, class Query, class Output> void request(
+        Binding<Port>& binding, const QString& id, const QString& directory, const Query& query,
+        ports::Task (Port::*invoke)(ports::WorkspaceRoot, QString, Query, plugin_runtime::CancellationToken, std::shared_ptr<Output>),
+        void (loom::ai::ui::WorkspaceSearchPane::*deliver)(const QString&, const Output&, const QString&));
     std::function<void()> changed_;
     QPointer<loom::ai::ui::WorkspaceBrowser> panel_;
     std::shared_ptr<plugin_runtime::qt::QtScheduler> scheduler_;
-    std::optional<plugin_runtime::ServiceRef<ports::WorkspaceSearchPort>> ref_;
-    plugin_runtime::CancellationToken lifetime_;
-    plugin_runtime::CancellationSource stop_;
+    Binding<ports::WorkspaceSearchPort> literal_;
+    Binding<ports::WorkspaceQueryPort> query_;
     int pending_ = 0;
 };
 }

@@ -296,7 +296,7 @@ void SessionController::render()
     page_->setFileScope(fileGroup.id, {fileGroup.rootPath, fileGroup.rootIdentity},
                         files_.available() && !files_.changingRoot(fileGroup.id) && !stopping_);
     page_->setWorkspaces(groups, filter_.workspace.value_or(QString{}), !filter_.workspace);
-    page_->fileBrowser()->setSearchAvailable(fileSearch_.available() && !stopping_);
+    page_->fileBrowser()->setSearchAvailable(fileSearch_.available() && !stopping_, fileSearch_.queryAvailable() && !stopping_);
     page_->fileBrowser()->setMediaAvailable(fileMedia_.available() && !stopping_);
     page_->setSessions(sessions, selected_, selectedTitle_);
     page_->setReviewScope(reviewScope);
@@ -903,6 +903,7 @@ ports::Task SessionController::stop()
     fileReview_.detach();
     fileMedia_.detach();
     fileSearch_.detach();
+    fileSearch_.detachQuery();
     files_.detach();
     for (const auto& run : admitting_) run->stop.requestCancel();
     summaries_.closeDialog();

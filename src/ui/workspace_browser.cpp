@@ -89,9 +89,21 @@ WorkspaceBrowser::WorkspaceBrowser(QWidget* parent) : QWidget(parent)
         search_->reset();
     });
     connect(search_, &WorkspaceSearchPane::invalidated, this, [this] {
-        if (!matchDigest_.isEmpty()) clearPreview();
+        if (!matchDigest_.isEmpty() || openedPathHit_) clearPreview();
     });
     connect(search_, &WorkspaceSearchPane::matchOpened, this, &WorkspaceBrowser::openMatch);
+    connect(search_, &WorkspaceSearchPane::regexMatchOpened, this, [this](const files::WorkspaceRegexMatch& result) {
+        const auto& hit = result.match;
+        if (hit.sha256.size() != 64 || hit.line < 1 || hit.relativeFile.isEmpty() || result.column < 0 || result.length < 0 || !available_) {
+            clearPreview(); status_->setText(tr("匹配记录无效，请重新搜索")); return;
+        }
+        openPreview(hit.relativeFile, hit.sha256, hit.line, {}, MatchColumns{result.column, result.length});
+    });
+    connect(search_, &WorkspaceSearchPane::pathOpened, this, [this](const QString& path) {
+        if (!available_ || root_.identity.isEmpty()) return;
+        openPreview(path);
+        openedPathHit_ = true;
+    });
     connect(clear_, &QPushButton::clicked, this, [this] { emit rootRequested({}); });
     connect(choose_, &QPushButton::clicked, this, [this] {
         auto* chooser = new QFileDialog(this, tr("为当前工作区选择文件目录"), root_.path);
@@ -154,9 +166,10 @@ void WorkspaceBrowser::setScope(const QString& workspace, const files::Workspace
     reset();
 }
 
-void WorkspaceBrowser::setSearchAvailable(bool available)
+void WorkspaceBrowser::setSearchAvailable(bool literal, bool query)
 {
-    searchAvailable_ = available;
+    searchAvailable_ = literal;
+    queryAvailable_ = query;
     updateSearchAvailability();
 }
 
@@ -172,7 +185,8 @@ void WorkspaceBrowser::setMediaAvailable(bool available)
 
 void WorkspaceBrowser::updateSearchAvailability()
 {
-    search_->setEnabledForScope(searchAvailable_ && available_ && !workspace_.isEmpty() && !root_.identity.isEmpty());
+    const bool ready = available_ && !workspace_.isEmpty() && !root_.identity.isEmpty();
+    search_->setServicesForScope(ready && searchAvailable_, ready && queryAvailable_);
 }
 
 void WorkspaceBrowser::clearPreview()
@@ -184,19 +198,21 @@ void WorkspaceBrowser::clearPreview()
     formatted_->hide();
     media_->reset();
     previews_->setCurrentWidget(preview_);
-    matchDigest_.clear(); matchLine_ = 0; matchQuery_.clear();
+    matchDigest_.clear(); matchLine_ = 0; matchQuery_.clear(); matchColumns_.reset(); openedPathHit_ = false;
     preview_->clear();
     status_->clear();
     attach_->setEnabled(false);
 }
 
-void WorkspaceBrowser::openPreview(QString path, QByteArray digest, qint64 line, QString query)
+void WorkspaceBrowser::openPreview(QString path, QByteArray digest, qint64 line, QString query,
+                                   std::optional<MatchColumns> columns)
 {
     clearPreview();
     previewPath_ = std::move(path);
     matchDigest_ = std::move(digest);
     matchLine_ = line;
     matchQuery_ = std::move(query);
+    matchColumns_ = columns;
     const auto type = workspaceMediaType(previewPath_);
     if (!matchLine_ && !type.isEmpty()) {
         previews_->setCurrentWidget(media_);
@@ -206,6 +222,33 @@ void WorkspaceBrowser::openPreview(QString path, QByteArray digest, qint64 line,
     previewId_ = requestId();
     status_->setText(tr("正在读取…"));
     emit previewRequested(previewId_, previewPath_, matchDigest_);
+}
+
+bool WorkspaceBrowser::selectMatch(const QString& source)
+{
+    // Providers count LF-delimited source lines. Qt also displays lone CR and U+2029
+    // as paragraph breaks, so derive document positions from normalized source offsets.
+    int begin = 0;
+    for (qint64 line = 1; line < matchLine_; ++line) {
+        const auto lf = source.indexOf('\n', begin);
+        if (lf < 0) return false;
+        begin = lf + 1;
+    }
+    const int next = source.indexOf('\n', begin);
+    const int end = next < 0 ? source.size() : next;
+    auto line = QStringView(source).mid(begin, end - begin);
+    if (line.endsWith('\r')) line.chop(1);
+    const auto columns = matchColumns_ ? *matchColumns_ :
+        MatchColumns{int(line.indexOf(matchQuery_, 0, Qt::CaseInsensitive)), matchQuery_.size()};
+    if (columns.start < 0 || columns.start > line.size() || columns.length > line.size() - columns.start) return false;
+    const auto boundary = [line](int offset) { return offset == 0 || offset == line.size() || !line.at(offset).isLowSurrogate(); };
+    if (!boundary(columns.start) || !boundary(columns.start + columns.length)) return false;
+    QTextCursor cursor(preview_->document());
+    cursor.setPosition(begin + columns.start);
+    cursor.setPosition(begin + columns.start + columns.length, QTextCursor::KeepAnchor);
+    preview_->setTextCursor(cursor);
+    preview_->centerCursor();
+    return true;
 }
 
 void WorkspaceBrowser::showPanel()
@@ -288,25 +331,8 @@ void WorkspaceBrowser::previewResult(const QString& request, const files::Worksp
     auto source = QString::fromUtf8(text.utf8);
     source.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
     preview_->setPlainText(source);
-    if (match) {
-        // The search provider counts LF-delimited source lines. Qt also displays a lone CR or U+2029
-        // as a paragraph break; use source offsets instead of QTextDocument's block numbers.
-        int begin = 0;
-        for (qint64 line = 1; line < matchLine_ && begin >= 0; ++line) {
-            const auto lf = source.indexOf('\n', begin);
-            begin = lf < 0 ? -1 : lf + 1;
-        }
-        const int next = begin < 0 ? -1 : source.indexOf('\n', begin);
-        const int end = next < 0 ? source.size() : next;
-        const int offset = begin < 0 ? -1 : QStringView(source).mid(begin, end - begin).indexOf(matchQuery_, 0, Qt::CaseInsensitive);
-        if (offset < 0) {
-            clearPreview(); status_->setText(tr("未能定位匹配行，请重新搜索")); return;
-        }
-        QTextCursor cursor(preview_->document());
-        cursor.setPosition(begin + offset);
-        cursor.setPosition(begin + offset + matchQuery_.size(), QTextCursor::KeepAnchor);
-        preview_->setTextCursor(cursor);
-        preview_->centerCursor();
+    if (match && !selectMatch(source)) {
+        clearPreview(); status_->setText(tr("未能定位匹配行，请重新搜索")); return;
     }
     digest_ = text.sha256;
     const auto suffix = QFileInfo(previewPath_).suffix().toLower();

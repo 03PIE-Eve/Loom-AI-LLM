@@ -80,6 +80,30 @@ public:
     }
 };
 
+class PatternSearch final : public WorkspaceQueryPort {
+public:
+    struct Request {
+        WorkspaceRoot root;
+        QString folder;
+        WorkspaceQuerySpec spec;
+        pr::CancellationToken stop;
+        std::shared_ptr<WorkspaceQueryResult> output;
+        pr::Promise<void> done;
+    };
+    QVector<Request> jobs;
+    Task query(WorkspaceRoot root, QString folder, WorkspaceQuerySpec spec, pr::CancellationToken stop,
+               std::shared_ptr<WorkspaceQueryResult> output) override
+    {
+        jobs.append({root, folder, spec, stop, output, {}});
+        return jobs.last().done.task();
+    }
+    void finish(int index, WorkspaceQueryResult result)
+    {
+        *jobs[index].output = std::move(result);
+        jobs[index].done.resolve();
+    }
+};
+
 void test()
 {
     QTemporaryDir directory;
@@ -97,11 +121,14 @@ void test()
     const auto registry = kernel.services();
     auto browser = std::make_shared<Browser>();
     auto finder = std::make_shared<Search>();
+    auto patterns = std::make_shared<PatternSearch>();
     auto basic = registry.stage<WorkspaceFilesPort>({workspaceFilesKey}, browser).value();
     auto optional = registry.stage<WorkspaceSearchPort>({workspaceSearchKey}, finder).value();
-    check(basic.publish().hasValue() && optional.publish().hasValue(), "publish services");
+    auto advanced = registry.stage<WorkspaceQueryPort>({workspaceQueryKey}, patterns).value();
+    check(basic.publish().hasValue() && optional.publish().hasValue() && advanced.publish().hasValue(), "publish services");
     const auto browseRef = registry.find<WorkspaceFilesPort>({workspaceFilesKey}).value();
     const auto searchRef = registry.find<WorkspaceSearchPort>({workspaceSearchKey}).value();
+    const auto queryRef = registry.find<WorkspaceQueryPort>({workspaceQueryKey}).value();
     std::atomic_int modelCalls{0};
     auto model = std::make_shared<ModelDispatch>([&](const ModelRequest&, const Cancelled&, const TextDelta&) {
         ++modelCalls; return ModelResult{ModelStatus::Completed, {}, "unexpected", {}};
@@ -114,6 +141,8 @@ void test()
     auto* view = static_cast<loom::ai::ui::WorkbenchView*>(page.get());
     auto* show = control<QPushButton>(view, "loomAiBrowseFiles");
     auto* query = control<QLineEdit>(view, "loomAiFileSearchQuery");
+    auto* mode = control<QComboBox>(view, "loomAiFileSearchMode");
+    auto* inclusion = control<QLineEdit>(view, "loomAiFileSearchInclude");
     auto* find = control<QPushButton>(view, "loomAiRunFileSearch");
     auto* scope = control<QComboBox>(view, "loomAiFileSearchScope");
     auto* list = control<QListWidget>(view, "loomAiFileSearchHits");
@@ -133,7 +162,8 @@ void test()
     auto* folder = directoryItem();
     check(!query->isVisible(), "old provider offered search");
     session.fileSearch().attach(searchRef, {});
-    check(query->isVisible() && directoryItem() == folder && browser->lists == 1, "search registration reset the browse tree");
+    check(query->isVisible() && !mode->isVisible() && !inclusion->isVisible() &&
+          directoryItem() == folder && browser->lists == 1, "literal provider changed the old browse UI");
     tree->setCurrentItem(folder);
     const auto search = [&](QString literal) -> int {
         const int index = finder->jobs.size();
@@ -213,14 +243,91 @@ void test()
     wait([&] { return view->fileBrowser()->root().path == "C:/new"; }, "new root not saved");
     check(!list->count() && modelCalls == 0 && composerMaterial->isHidden(), "search crossed root or reached model");
 
+    wait([&] { return directoryItem(); }, "new root tree missing");
+    tree->setCurrentItem(directoryItem());
+    const auto pendingLiteral = search("still literal");
+    session.fileSearch().attach(queryRef, {});
+    check(mode->isVisible() && mode->currentData() == "literal" && !finder->jobs[pendingLiteral].stop.isCancellationRequested(),
+          "query registration interrupted a literal request");
+    finder->finish(pendingLiteral, browser->digest());
+    wait([&] { return list->count() == 1; }, "literal result lost after adding query service");
+    const auto startPattern = [&](QString pattern) {
+        const int index = patterns->jobs.size();
+        query->setText(pattern);
+        find->click();
+        wait([&] { return patterns->jobs.size() == index + 1; }, "pattern search not admitted");
+        return index;
+    };
+    mode->setCurrentIndex(mode->findData("glob"));
+    scope->setCurrentIndex(1);
+    const auto glob = startPattern("**/*.{md,txt}");
+    const auto& pathRequest = patterns->jobs[glob];
+    check(pathRequest.spec.kind == WorkspaceQueryKind::Glob && pathRequest.spec.pattern == "**/*.{md,txt}" &&
+          pathRequest.folder == "notes" && pathRequest.spec.include.isEmpty() && !inclusion->isVisible(), "wrong Glob scope or syntax");
+    const auto readsBeforeGlob = browser->reads;
+    patterns->finish(glob, {{{"notes/text.md", 123}}, {}, 1, true});
+    wait([&] { return list->count() == 1 && open->isEnabled(); }, "Glob results missing");
+    check(list->item(0)->text() == "notes/text.md" && stats->text().contains(QStringLiteral("略过 1")) &&
+          stats->text().contains(QStringLiteral("部分结果可能未显示")) && browser->reads == readsBeforeGlob,
+          "Glob results opened the file implicitly or lost the result coverage");
+    open->click();
+    wait([&] { return attach->isEnabled(); }, "Glob hit did not open a normal verified-root preview");
+    check(browser->expected.isEmpty(), "Glob hit imposed a nonexistent content digest");
+
+    mode->setCurrentIndex(mode->findData("regex"));
+    check(inclusion->isVisible() && !attach->isEnabled(), "switch to Regex retained a selected Glob preview");
+    browser->bytes = QByteArray::fromHex("efbbbf") + QStringLiteral("first\u2029visual paragraph\r\n🧵审核项\r\nlast").toUtf8();
+    inclusion->setText("*.md");
+    const auto regex = startPattern(QStringLiteral("审核."));
+    check(patterns->jobs[regex].spec.kind == WorkspaceQueryKind::Regex && patterns->jobs[regex].spec.include == "*.md" &&
+          patterns->jobs[regex].root.path == "C:/new" && patterns->jobs[regex].folder == "notes", "wrong Regex request");
+    patterns->finish(regex, {{}, {{{"notes/text.md", 2, "display only", browser->digest()}, 2, 3}}, 0, false});
+    wait([&] { return open->isVisible(); }, "Regex result missing");
+    open->click();
+    wait([&] { return attach->isEnabled(); }, "Regex preview did not open");
+    check(browser->expected == browser->digest() && preview->textCursor().selectedText() == QStringLiteral("审核项"),
+          "Regex did not use the verified UTF-16 range");
+    browser->bytes.append(" mutated");
+    open->click();
+    wait([&] { return status->text().contains(QStringLiteral("重新搜索")); }, "stale Regex hit not reported");
+    check(!attach->isEnabled() && preview->toPlainText().isEmpty(), "stale Regex bytes available to attach");
+
+    const auto anchored = startPattern("^");
+    patterns->finish(anchored, {{}, {{{"notes/text.md", 2, "display only", browser->digest()}, 0, 0}}, 0, false});
+    wait([&] { return open->isVisible(); }, "zero-width result missing");
+    open->click();
+    wait([&] { return attach->isEnabled(); }, "zero-width Regex opened as a literal");
+    check(!preview->textCursor().hasSelection() &&
+          preview->textCursor().position() == QStringLiteral("first\u2029visual paragraph\n").size(), "zero-width cursor at wrong position");
+
+    const auto escaped = startPattern("^.");
+    patterns->finish(escaped, {{}, {{{"notes/../text.md", 2, {}, browser->digest()}, 0, 1}}, 0, false});
+    wait([&] { return stats->text().contains(QStringLiteral("范围外")); }, "a noncanonical hit escaped the selected directory");
+
+    const auto retired = startPattern(" ");
+    check(patterns->jobs[retired].spec.pattern == " ", "whitespace-only Regex was trimmed");
+    session.fileSearch().detachQuery();
+    check(patterns->jobs[retired].stop.isCancellationRequested() && !mode->isVisible() && query->isVisible(),
+          "query retirement interrupted legacy access or retained Regex");
+    patterns->finish(retired, {{}, {{{"notes/text.md", 1, {}, browser->digest()}, 0, 1}}, 0, false});
+    QApplication::processEvents();
+    check(!list->count(), "late Regex result appeared under literal mode");
+
     const auto final = search("stop");
+    session.fileSearch().attach(queryRef, {});
+    mode->setCurrentIndex(mode->findData("regex"));
+    const auto finalRegex = startPattern("last$");
     auto closed = session.stop();
-    check(finder->jobs[final].stop.isCancellationRequested() && !closed.isReady(), "shutdown did not wait for search");
+    check(finder->jobs[final].stop.isCancellationRequested() && patterns->jobs[finalRegex].stop.isCancellationRequested() &&
+          !closed.isReady(), "shutdown did not wait for searches");
     finder->finish(final, browser->digest());
+    QApplication::processEvents();
+    check(!closed.isReady(), "shutdown did not wait for the pending Regex provider");
+    patterns->finish(finalRegex, {});
     wait([&] { return closed.isReady(); }, "shutdown pending");
     check(closed.tryResult()->hasValue(), "shutdown failed");
     HistoryStore db(directory.path());
-    check(db.conversations().isEmpty(), "browsing wrote conversation history");
+    check(db.conversations().isEmpty() && modelCalls == 0 && composerMaterial->isHidden(), "manual queries reached the model or history");
 }
 }
 int main(int argc, char** argv)

@@ -19,14 +19,15 @@ pr::Task<void> status(const pr::Result<void>& result)
 
 template<class Port, class Connection>
 pr::Result<void> mountConnection(const pr::Context& root, const std::shared_ptr<SessionController>& session,
-                                const char* key, Connection& (SessionController::*member)())
+                                const char* key, Connection& (SessionController::*member)(),
+                                void (Connection::*detach)() = &Connection::detach)
 {
-    pr::Runtime child([session, key, member](pr::Context context) {
+    pr::Runtime child([session, key, member, detach](pr::Context context) {
         auto route = context.consume<Port>({key});
         if (!route.hasValue()) return pr::failedTask(route.error());
-        auto effect = context.effect([session, member, ref = route.value()](pr::EffectSetupContext setup) {
-            auto cleanup = setup.addCleanup([session, member] {
-                ((*session).*member)().detach();
+        auto effect = context.effect([session, member, detach, ref = route.value()](pr::EffectSetupContext setup) {
+            auto cleanup = setup.addCleanup([session, member, detach] {
+                (((*session).*member)().*detach)();
                 return pr::completedTask();
             });
             if (!cleanup.hasValue()) return pr::failedTask(cleanup.error());
@@ -115,6 +116,9 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     if (!files.hasValue()) return files;
     const auto search = mountConnection<WorkspaceSearchPort>(root, session, workspaceSearchKey, &SessionController::fileSearch);
     if (!search.hasValue()) return search;
+    const auto query = mountConnection<WorkspaceQueryPort>(root, session, workspaceQueryKey, &SessionController::fileSearch,
+        &loom_ai::WorkspaceSearchConnection::detachQuery);
+    if (!query.hasValue()) return query;
     const auto reviewFiles = mountConnection<WorkspaceReviewPort>(root, session, workspaceReviewKey, &SessionController::fileReview);
     if (!reviewFiles.hasValue()) return reviewFiles;
     const auto media = mountConnection<WorkspaceMediaPort>(root, session, workspaceMediaKey, &SessionController::fileMedia);

@@ -4,6 +4,7 @@
 #include <loom_ai/workspace_files.hpp>
 #include <QHash>
 #include <QWidget>
+#include <optional>
 
 class QLabel;
 class QStackedWidget;
@@ -32,7 +33,7 @@ public:
     void setScope(const QString& workspace, const files::WorkspaceRoot& root, bool available);
     void showPanel();
     WorkspaceSearchPane* searchPane() const { return search_; }
-    void setSearchAvailable(bool available);
+    void setSearchAvailable(bool literal, bool query);
     WorkspaceMediaPane* mediaPane() const { return media_; }
     void setMediaAvailable(bool available);
     void directoryResult(const QString& request, const files::WorkspaceListing&, const QString& error);
@@ -55,12 +56,16 @@ protected:
 private:
     void reset();
     void clearPreview();
-    void openPreview(QString path, QByteArray digest = {}, qint64 line = 0, QString query = {});
+    struct MatchColumns { int start, length; };
+    void openPreview(QString path, QByteArray digest = {}, qint64 line = 0, QString query = {},
+                     std::optional<MatchColumns> columns = {});
+    bool selectMatch(const QString& source);
     void updateSearchAvailability();
     void populate(QTreeWidgetItem* item);
     QString workspace_, previewId_, previewPath_, markdownSource_;
     files::WorkspaceRoot root_;
-    bool available_ = false, searchAvailable_ = false, mediaAvailable_ = false;
+    bool available_ = false, searchAvailable_ = false, queryAvailable_ = false, mediaAvailable_ = false;
+    bool openedPathHit_ = false;
     QStackedWidget* previews_;
     WorkspaceMediaPane* media_;
     LocalMarkdownBrowser* markdown_;
@@ -68,6 +73,7 @@ private:
     QString matchQuery_;
     QByteArray matchDigest_;
     qint64 matchLine_ = 0;
+    std::optional<MatchColumns> matchColumns_;
     quint64 viewGeneration_ = 0;
     QByteArray digest_;
     QHash<QString, QTreeWidgetItem*> pending_;
