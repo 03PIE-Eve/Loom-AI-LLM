@@ -15,6 +15,8 @@ option(LOOM_AI_TEST_SKILLS "Verify installed Wuwe skills, command activation and
 option(LOOM_AI_TEST_SKILL_ROUTING "Verify live model skill selection, activation and direct responses" OFF)
 option(LOOM_AI_TEST_FILE_SEARCH "Verify file search and preview after upgrading the installed Files plugin" OFF)
 option(LOOM_AI_TEST_WORKSPACE_REVIEW "Verify opt-in local turn changes against an installed Files provider" OFF)
+option(LOOM_AI_TEST_MEDIA_PREVIEW "Verify local image, PDF and Markdown preview without model uploads" OFF)
+set(LOOM_AI_TEST_MEDIA_PRIOR_FILES "" CACHE FILEPATH "Earlier Files package without binary media preview")
 set(LOOM_AI_TEST_REVIEW_PRIOR_FILES "" CACHE FILEPATH "Earlier Files package with search but without turn review")
 option(LOOM_AI_TEST_REMINDERS "Verify durable scoped conversation reminders without model calls" OFF)
 option(LOOM_AI_TEST_CALENDAR "Verify installed calendar rules, delivery and previous Harness compatibility" OFF)
@@ -30,7 +32,7 @@ foreach(module_lib IN ITEMS qt native requests abi)
         PATHS "${LOOM_AI_TEST_MODULE_BUILD}/src/module" NO_DEFAULT_PATH REQUIRED)
 endforeach()
 
-add_executable(loom_ai_installed_test installed_ai.cpp installed_host.cpp installed_chat.cpp installed_files.cpp installed_skills.cpp installed_reminders.cpp installed_calendar.cpp installed_workspace_review.cpp)
+add_executable(loom_ai_installed_test installed_ai.cpp installed_host.cpp installed_chat.cpp installed_files.cpp installed_skills.cpp installed_reminders.cpp installed_calendar.cpp installed_workspace_review.cpp installed_media.cpp)
 target_compile_features(loom_ai_installed_test PRIVATE cxx_std_17)
 target_compile_options(loom_ai_installed_test PRIVATE /utf-8 /permissive-)
 target_link_libraries(loom_ai_installed_test PRIVATE
@@ -116,6 +118,15 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/workspace_review_wire.py" "${LOOM_AI_TEST_FILES}" "${LOOM_AI_TEST_REVIEW_PRIOR_FILES}"
                 $<TARGET_FILE:loom_ai_installed_test> ${installed_inputs})
             set_tests_properties(ai.installed_workspace_review PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 200)
+        endif()
+        if(LOOM_AI_TEST_MEDIA_PREVIEW)
+            if(NOT EXISTS "${LOOM_AI_TEST_FILES}" OR NOT EXISTS "${LOOM_AI_TEST_MEDIA_PRIOR_FILES}")
+                message(FATAL_ERROR "Media preview needs LOOM_AI_TEST_FILES and LOOM_AI_TEST_MEDIA_PRIOR_FILES")
+            endif()
+            add_test(NAME ai.installed_media_preview COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/media_preview_wire.py" "${LOOM_AI_TEST_FILES}" "${LOOM_AI_TEST_MEDIA_PRIOR_FILES}"
+                $<TARGET_FILE:loom_ai_installed_test> ${installed_inputs})
+            set_tests_properties(ai.installed_media_preview PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 180)
         endif()
         set_tests_properties(ai.installed_llm_vllm ai.installed_llm_vllm_catalog ai.installed_four_packages_vllm_tool
             ai.installed_four_packages_vllm_plan ai.installed_llm_vllm_summary ai.installed_workflow_vllm

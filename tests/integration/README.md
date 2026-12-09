@@ -60,6 +60,10 @@ ctest --preset msvc-release --no-tests=error
 
 开启本机 vLLM 和 `-DLOOM_AI_TEST_SKILL_ROUTING=ON` 后运行 `ctest --preset msvc-release -R installed_skill_routing --no-tests=error`。用例在可信目录准备两个不同版本的同名技能，每份指令含独立的合成校验词。先验证单装 LLM 的普通问答，再安装 Agent 并显式选「自动选择技能」。回环代理核对公布的目录与函数枚举，从 WSL 流式回答中读取实际选择的版本，再比对下一次请求中的精确技能指令和本轮问题。第二个问题要求模型直接作答。另向同一入口返回合成的违规工具批次，检查回合终止与后续请求数。重开后从界面及历史库核验成功激活的精确身份。
 
+## 工作区图片、PDF 与 Markdown 预览
+
+开启本机 vLLM 和 `-DLOOM_AI_TEST_MEDIA_PREVIEW=ON`，将 `LOOM_AI_TEST_FILES` 指向支持媒体预览的包，将 `LOOM_AI_TEST_MEDIA_PRIOR_FILES` 指向 0.3.0 Files 包，运行 `ctest --preset msvc-release -R installed_media_preview --no-tests=error`。用例先通过单装 LLM 完成一次问答，再关联目录、验证旧 Files 的文本读取并原地升级。探针用 Qt 生成双色 PNG 和每页底色不同的 PDF，从工作台实际显示的图像取样，检查翻页及回到上一页。替换同路径 PDF 后验证旧快照不能继续翻页，并重新打开新版。Markdown 的原文和格式预览使用同一份文本。随后发出普通追问，回环代理和历史库分别核对全过程的模型请求与附件数。
+
 ## 正式启动入口验收
 
 在 Loom 平台源码目录中，用独立发行身份构建主入口。发行身份决定应用数据目录。测试使用新的 `dataDirectory`，避免启动时复用已有扩展目录与偏好。

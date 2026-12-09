@@ -729,7 +729,7 @@ void child(const QStringList& original, const QString& phase, const QString& dir
                process.exitStatus() == QProcess::CrashExit, "did not interrupt active summary in installed host");
         return;
     }
-    const bool liveModel = phase.startsWith("live") || phase == "workflow-retry";
+    const bool liveModel = phase.startsWith("live") || phase == "workflow-retry" || phase == "run-media-preview";
     const auto timeout = phase == "run-workspace-review" ? 145000 : (liveModel ? 105000 : 30000);
     if (!process.waitForFinished(timeout)) {
         process.kill();
@@ -780,7 +780,7 @@ int main(int argc, char** argv)
                                             "calendar-reopen", "calendar-deliver", "calendar-final"};
             verify(live.isEmpty() || workflowPhases.contains(live) || reminderPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
-                live == "live-skills" || live == "live-skill-routing" ||
+                live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
                 live == QStringLiteral("live") || live == QStringLiteral("live-tool")
                 || live == QStringLiteral("live-plan") || live == QStringLiteral("live-summary") || live == QStringLiteral("live-catalog"),
                 "unknown optional integration mode");
@@ -792,6 +792,14 @@ int main(int argc, char** argv)
                 "cannot allocate isolated workspaces");
             stageRuntime(input.runtime, runtimeCopy.path());
             arguments[0] = runtimeCopy.path();
+            if (live == "live-media-preview") {
+                const auto shared = qEnvironmentVariable("LOOM_AI_MEDIA_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated media preview trial");
+                child(arguments, live, shared);
+                child(arguments, "run-media-preview", shared);
+                child(arguments, "reopen-media-preview", shared);
+                return 0;
+            }
             if (live == "live-workspace-review") {
                 const auto shared = qEnvironmentVariable("LOOM_AI_WORKSPACE_REVIEW_TRIAL");
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated workspace review trial");
@@ -911,7 +919,7 @@ int main(int argc, char** argv)
             host.close();
         }
         else if (phase == "live-files" || phase == "reopen-files" || phase == "live-file-search" ||
-                 phase == "reopen-file-search" || phase.endsWith("-workspace-review")) {
+                 phase == "reopen-file-search" || phase.endsWith("-workspace-review") || phase.endsWith("-media-preview")) {
             const QDir trial(root);
             InstalledHost host(input.runtime, trial.absoluteFilePath("workspace"));
             if (phase.startsWith("live-")) {
@@ -921,7 +929,9 @@ int main(int argc, char** argv)
             host.showChat();
             waitForDirectOnly(host);
             const auto files = qEnvironmentVariable("LOOM_AI_TEST_FILES_PACKAGE");
-            if (phase.endsWith("workspace-review"))
+            if (phase.endsWith("media-preview"))
+                exerciseInstalledMedia(host, root, input.evidence, phase);
+            else if (phase.endsWith("workspace-review"))
                 exerciseInstalledWorkspaceReview(host, root, input.evidence, phase);
             else if (phase.endsWith("file-search"))
                 exerciseInstalledFileSearch(host, files, qEnvironmentVariable("LOOM_AI_TEST_PRIOR_FILES"),

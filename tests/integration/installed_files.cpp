@@ -15,6 +15,7 @@
 #include <QPushButton>
 #include <QTextBrowser>
 #include <QTreeWidget>
+#include <QVersionNumber>
 #include <algorithm>
 #include <iostream>
 
@@ -105,6 +106,14 @@ void selectInstalledWorkspace(InstalledHost& host, const QString& name)
     QMetaObject::invokeMethod(combo,"activated",Q_ARG(int,index));
 }
 
+void openInstalledFilePanel(InstalledHost& host) { openPanel(host); }
+
+void selectInstalledFile(InstalledHost& host, const QString& name)
+{
+    until([&] { return entry(host, name) != nullptr; }, "file missing from selected workspace tree");
+    widget<QTreeWidget>(host, "loomAiFileTree")->setCurrentItem(entry(host, name));
+}
+
 void exerciseInstalledFiles(InstalledHost& host, const QString& filesPackage, const QString& trial,
                             const QString& evidence, bool reopen)
 {
@@ -182,6 +191,31 @@ void stageInstalledReviewUpgrade(InstalledHost& host, const QString& oldFiles, c
     host.capture(QDir(evidence).filePath("review-legacy-files.png"));
     const auto hash = host.install(files, module);
     verify(hash != oldHash && host.installed(module).pending, "upgrading Files did not stage a new module");
+}
+
+void stageInstalledMediaUpgrade(InstalledHost& host, const QString& directory, const QString& workspace, const QString& evidence)
+{
+    createWorkspace(host, workspace);
+    verify(!widget<QPushButton>(host, "loomAiBrowseFiles")->isVisible(), "standalone LLM exposed a new Files panel");
+    send(host, "What is nine squared? Answer with digits only.", "81");
+    const auto module = QStringLiteral("org.loom.ai.tool.files");
+    const auto oldHash = host.install(qEnvironmentVariable("LOOM_AI_TEST_MEDIA_PRIOR_FILES"), module);
+    const auto oldVersion = QVersionNumber::fromString(host.installed(module).version);
+    std::cout << module.toStdString() << " legacy " << oldVersion.toString().toStdString() << " "
+              << oldHash.toStdString() << std::endl;
+    openPanel(host);
+    chooseRoot(host, directory);
+    preview(host, "notes.md", "MEDIA_PRIVATE_MARKDOWN");
+    selectInstalledFile(host, "swatches.png");
+    auto* status = widget<QLabel>(host, "loomAiFileStatus");
+    until([&] { return status->text().contains(QStringLiteral("Files 插件")); }, "older Files package did not report unavailable media");
+    verify(!widget<QPushButton>(host, "loomAiAttachWorkspaceFile")->isEnabled() &&
+           !widget<QPushButton>(host, "loomAiMediaRefresh")->isEnabled(), "binary media controls active with older Files");
+    host.capture(QDir(evidence).filePath("media-legacy-files.png"));
+    const auto hash = host.install(qEnvironmentVariable("LOOM_AI_TEST_FILES_PACKAGE"), module);
+    const auto staged = host.installed(module);
+    verify(hash != oldHash && staged.pending && QVersionNumber::fromString(staged.version) > oldVersion,
+           "Files media upgrade did not stage a newer package");
 }
 
 void exerciseInstalledFileSearch(InstalledHost& host, const QString& currentFiles, const QString& earlierFiles,

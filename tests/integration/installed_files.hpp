@@ -7,6 +7,10 @@ void selectInstalledWorkspace(InstalledHost& host, const QString& name);
 void stageInstalledReviewUpgrade(InstalledHost& host, const QString& oldFiles, const QString& files,
                                 const QString& directory, const QString& workspace, const QString& evidence);
 void exerciseInstalledWorkspaceReview(InstalledHost& host, const QString& trial, const QString& evidence, const QString& phase);
+void stageInstalledMediaUpgrade(InstalledHost& host, const QString& directory, const QString& workspace, const QString& evidence);
+void openInstalledFilePanel(InstalledHost& host);
+void selectInstalledFile(InstalledHost& host, const QString& name);
+void exerciseInstalledMedia(InstalledHost& host, const QString& trial, const QString& evidence, const QString& phase);
 
 void exerciseInstalledFiles(InstalledHost& host, const QString& filesPackage, const QString& trial,
                             const QString& evidence, bool reopen);
