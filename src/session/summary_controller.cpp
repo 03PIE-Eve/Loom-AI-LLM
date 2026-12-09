@@ -33,7 +33,7 @@ void SummaryController::setHistory(QString conversation, const QVector<HistoryTu
     conversation_ = std::move(conversation);
     turns_.clear();
     for (const auto& t : history)
-        if (t.status == "completed") turns_.append({t.runId, t.prompt, t.text});
+        if (t.status == "completed" && t.mode != "goal") turns_.append({t.runId, t.prompt, t.text});
     stored_ = std::move(stored);
     storedPrefix_ = coveredCount();
     refresh();

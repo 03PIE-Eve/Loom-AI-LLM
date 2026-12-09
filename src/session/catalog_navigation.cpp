@@ -66,6 +66,7 @@ void SessionController::bindCatalog(View* page)
     connect(page, &View::branchRequested, this, [this](const QString& run) { catalog({CatalogAction::Branch, run}); });
     connect(page, &View::catalogFilterRequested, this, [this](const QString& title, bool archived) {
         if (filter_.archived != archived) {
+            goalAgent_.revoke(selected_);
             ++searchGeneration_;
             searchHits_.clear();
             jump_.reset();
@@ -81,6 +82,7 @@ void SessionController::bindCatalog(View* page)
 void SessionController::selectWorkspace(std::optional<QString> workspace)
 {
     if (stopping_ || !open_ || workspace == filter_.workspace) return;
+    goalAgent_.revoke(selected_);
     ++searchGeneration_;
     searchHits_.clear();
     jump_.reset();
@@ -95,8 +97,10 @@ void SessionController::selectWorkspace(std::optional<QString> workspace)
 void SessionController::catalog(const CatalogCommand& command)
 {
     if (!open_ || stopping_) return;
+    if (command.action == CatalogAction::Archive && command.enabled) goalAgent_.revoke(command.id);
     if (command.action == CatalogAction::RemoveWorkspace) fileReview_.invalidate(command.id);
     if (command.action == CatalogAction::MoveSession) {
+        goalAgent_.revoke(command.id);
         cancelReviewFor(command.id);
     }
     lane_.post([this, command, origin = selected_, scope = filter_.workspace, archived = filter_.archived](HistoryLane::Storage& db) {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "history_excerpt.hpp"
+#include "goal_editor.hpp"
 #include <loom_ai/agent_presets.hpp>
 #include "workspace_browser.hpp"
 #include "workspace_review_pane.hpp"
@@ -114,6 +115,7 @@ public:
     void setStreamingDraft(const QString& draft);
     void setRunState(bool running, bool stopping = false);
     void setModelSettings(const ModelSettings& settings);
+    void setGoalState(GoalPanelState state);
     void setAgentAvailable(bool available, const QString& reason = {});
     void setPresets(const QVector<PresetChoice>& choices, const QString& selectedId);
     void setApproval(const Approval& approval);
@@ -157,6 +159,8 @@ Q_SIGNALS:
     void historySearchRequested(const QString& requestId, const QString& query);
     void historyHitRequested(const QString& sessionId, const QString& runId, bool answer);
     void openHistoryRequested();
+    void goalRequested(const QString& conversation, const QString& goalId, quint64 revision, GoalAction action,
+                       const QString& objective, int roundLimit, const ModelSettings& settings);
     void sendRequested(const QString& text, const QString& materialPath,
                        bool allowMaterialUpload, bool agentMode, const QString& submissionId, const QString& presetId);
     void presetRequested(const QString& conversationId, const QString& presetId);
@@ -200,6 +204,7 @@ private:
     void chooseMaterial();
     void chooseExcerpt(const Message& answer);
     void openModelSettings();
+    void openGoal();
     void updateControls();
     void submit();
     void renderMessages();
@@ -230,6 +235,9 @@ private:
     QLabel* title_ = nullptr;
     QScrollArea* scroll_ = nullptr;
     QPushButton* summaryButton_ = nullptr;
+    QPushButton* goalButton_ = nullptr;
+    QPointer<QDialog> goalDialog_;
+    GoalPanelState goalState_;
     QPushButton* remindersButton_ = nullptr;
     QPointer<ContextSummaryDialog> summaryDialog_;
     bool summaryCanGenerate_ = false;

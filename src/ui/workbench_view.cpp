@@ -182,6 +182,11 @@ void WorkbenchView::buildPage()
     remindersButton_->hide();
     header->addWidget(remindersButton_);
     connect(remindersButton_, &QPushButton::clicked, this, &WorkbenchView::remindersRequested);
+    goalButton_ = new QPushButton(tr("目标"), main);
+    goalButton_->setObjectName("loomAiGoal");
+    goalButton_->hide();
+    header->addWidget(goalButton_);
+    connect(goalButton_, &QPushButton::clicked, this, &WorkbenchView::openGoal);
     summaryButton_ = new QPushButton(tr("会话摘要"), main);
     summaryButton_->setObjectName("loomAiContextSummary");
     summaryButton_->hide();
@@ -372,6 +377,7 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
             choices = {{"new", tr("/new　新建会话")}, {"sessions", tr("/sessions　搜索已有会话")},
                        {"file", tr("/attach　选取本地文档…")}, {"model", tr("/model　模型设置…")}};
             if (summaryCanGenerate_ || summaryStored_) choices.append({"compact", tr("/compact　会话摘要…")});
+            if (goalState_.canOpen) choices.append({"goal", tr("/goal　会话目标…")});
             for (int index = 0; agentAvailable_ && !running_ && index < preset_->count(); ++index) {
                 const auto token = preset_->itemData(index).toString();
                 const auto command = loom_ai::ports::skillCommandName(token);
@@ -400,6 +406,7 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
                 updateControls();
             }
         } else if (action == "compact") summaryButton_->click();
+        else if (action == "goal") openGoal();
         else if (action == "new") newSession_->click();
         else if (action == "sessions") {
             sidebarToggle_->setChecked(true);
@@ -514,6 +521,7 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
     }
     sessions_->setCurrentItem(selected);
     if (changed) {
+        if (goalDialog_) goalDialog_->close();
         reviewTurn_->setChecked(false);
         reviewPane_->hide();
         retireContextSummary();
@@ -846,6 +854,11 @@ void WorkbenchView::submit()
 {
     if (historyLoading_ || !send_->isEnabled()) return;
     const auto draft = drafts_.value(activeId_);
+    if (draft.text.trimmed() == QStringLiteral("/goal")) {
+        if (goalState_.visible) openGoal();
+        else showStatus(tr("启用支持目标执行的 Agent 后可以创建会话目标"));
+        return;
+    }
     const auto token = QUuid::createUuid().toString(QUuid::WithoutBraces);
     const bool enhanced = agentAvailable_ && mode_->currentData().toBool();
     const bool onlyMessages = enhanced && preset_->count() && !preset_->currentData(Qt::UserRole + 2).toBool();

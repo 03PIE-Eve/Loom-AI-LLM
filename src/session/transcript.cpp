@@ -87,7 +87,7 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
             const auto status = turn.status == "cancelled" ? QObject::tr("已停止") :
                                 turn.status == "interrupted" ? QObject::tr("运行已中断") : QObject::tr("运行失败");
             const auto reason = turn.text.isEmpty() || turn.text == status ? status : status + "\n" + turn.text;
-            ui::Message end{ui::Message::Kind::System, reason, {}, {}, turn.runId, turn.taskId};
+            ui::Message end{ui::Message::Kind::System, reason, {}, {}, turn.runId, turn.mode == "goal" ? QString{} : turn.taskId};
             end.workspaceReview = workspaceReview;
             result.append(std::move(end));
         }
