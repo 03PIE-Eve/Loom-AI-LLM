@@ -9,6 +9,7 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFileInfo>
 #include <QFrame>
 #include <QJsonDocument>
 #include <QLabel>
@@ -94,21 +95,20 @@ void expectCompleted(InstalledHost& host)
                control<QPushButton>(host, "loomAiOpenWorkspaceSearchResults")->isEnabled();
     }, "same-Run workspace read did not deliver the scoped final answer and result card", 65000);
 }
-} // namespace
-
-void exerciseAgentWorkspaceRead(InstalledHost& host, const QString& root, const QString& evidence, bool reopen)
+void reopenWorkspaceRead(InstalledHost& host)
 {
-    const QDir trial(root);
-    const QDir screenshots(evidence);
-    if (reopen) {
-        selectInstalledWorkspace(host, workspace);
-        auto* sessions = control<QListWidget>(host, "loomAiSessions");
-        until([&] { return sessions->count() == 1; }, "cold workspace reopen did not restore one read conversation");
-        sessions->setCurrentRow(0);
-        expectCompleted(host);
-        return;
-    }
+    selectInstalledWorkspace(host, workspace);
+    auto* sessions = control<QListWidget>(host, "loomAiSessions");
+    until([&] { return sessions->count() == 1; }, "cold workspace reopen did not restore one read conversation");
+    sessions->setCurrentRow(0);
+    expectCompleted(host);
+}
 
+void runWorkspaceRead(InstalledHost& host, const QDir& trial, const QDir& screenshots, bool artifact = false)
+{
+    const auto capture = [&](const QString& label) {
+        host.capture(screenshots.filePath((artifact ? "agent-artifact-" : "agent-read-") + label + ".png"));
+    };
     until([&] { return host.published<WorkspaceReadToolPort>(workspaceReadToolKey); },
           "Harness did not publish the installed workspace read service");
     createInstalledWorkspace(host, QStringLiteral("Separate root"));
@@ -139,21 +139,26 @@ void exerciseAgentWorkspaceRead(InstalledHost& host, const QString& root, const 
     verify(initial.value("status") == "awaiting" && initial.value("harnessApproved") == false &&
            initial.value("ownerCheckout") == false && receipt(trial, workspaceReadToolName).isEmpty(),
            "search or file read ran before the first decision");
-    host.capture(screenshots.filePath("agent-read-search-approval.png"));
+    capture("search-approval");
     markApproval(trial, "search-allowed");
     control<QPushButton>(host, "loomAiAllow")->click();
 
-    until([&] { return displays(*approval, {file, QStringLiteral("起始行：3"), model, endpoint}); },
-          "local model did not request separate approval for the discovered file", 65000);
+    const auto chosenPath = trial.filePath("read-path.txt");
+    until([&] {
+        if (artifact && !QFileInfo::exists(chosenPath)) return false;
+        const auto path = artifact ? readText(chosenPath) : file;
+        return displays(*approval, {path, QStringLiteral("起始行：3"), model, endpoint});
+    }, "local model did not request separate approval for the discovered file", 65000);
     observeQuiet();
     const auto searched = receipt(trial, workspaceSearchToolName);
     const auto proposed = receipt(trial, workspaceReadToolName);
     verify(searched.value("status") == "completed" && searched.value("ownerCheckout") == true &&
            proposed.value("status") == "awaiting" && proposed.value("ownerCheckout") == false &&
            proposed.value("harnessApproved") == false && proposed.value("run") == searched.value("run") &&
-           proposed.value("action") != searched.value("action") && proposed.value("wireCallId") != searched.value("wireCallId"),
+           proposed.value("action") != searched.value("action") &&
+           (artifact || proposed.value("wireCallId") != searched.value("wireCallId")),
            "read checkout, approval or receipt was not independent of the search receipt");
-    host.capture(screenshots.filePath("agent-read-file-approval.png"));
+    capture("file-approval");
     markApproval(trial, "read-allowed");
     control<QPushButton>(host, "loomAiAllow")->click();
 
@@ -166,5 +171,84 @@ void exerciseAgentWorkspaceRead(InstalledHost& host, const QString& root, const 
            read.value("harnessApproved") == true && read.value("fileSha256").toString().size() == 64 &&
            read.value("resultSha256").toString().size() == 64,
            "completed read did not leave an independently verifiable receipt");
-    host.capture(screenshots.filePath("agent-read-answer.png"));
+    capture("answer");
+}
+
+void openArtifactResult(InstalledHost& host, QStringList paths, const QString& target, bool compact)
+{
+    control<QPushButton>(host, "loomAiOpenWorkspaceSearchResults")->click();
+    QDialog* dialog = nullptr;
+    QListWidget* hits = nullptr;
+    until([&] {
+        const auto dialogs = host.chat()->findChildren<QDialog*>("loomAiWorkspaceSearchResults");
+        for (auto* current : dialogs) {
+            if (!current->isVisible()) continue;
+            dialog = current;
+            hits = dialog->findChild<QListWidget*>("loomAiWorkspaceSearchResultRows");
+            return hits && hits->isVisible() && hits->count() == paths.size();
+        }
+        return false;
+    }, "result card did not restore the expected number of saved matches");
+    verify(displays(*dialog, {needle, QString::number(paths.size())}) &&
+           displays(*dialog, {QStringLiteral("部分结果")}) == compact,
+           "the result card did not distinguish full and partial matches");
+
+    QStringList actual;
+    for (int row = 0; row < hits->count(); ++row) actual << hits->item(row)->text();
+    for (auto& path : paths) path += QStringLiteral(" · 第 3 行");
+    const auto row = actual.indexOf(target + QStringLiteral(" · 第 3 行"));
+    actual.sort();
+    paths.sort();
+    verify(actual == paths, "result card lost saved paths, returned a new match, or changed line numbers");
+    verify(row >= 0, "the selected saved match was not present");
+    hits->setCurrentRow(row);
+    control<QPushButton>(host, "loomAiOpenWorkspaceSearchMatch")->click();
+}
+
+void expectArtifactPreview(InstalledHost& host, const QDir& trial, const QString& path)
+{
+    const auto expected = readText(trial.filePath("records/" + path));
+    until([&] {
+        auto* preview = control<QPlainTextEdit>(host, "loomAiFilePreview");
+        const auto cursor = preview->textCursor();
+        return preview->isVisible() && preview->toPlainText().trimmed() == expected &&
+               cursor.blockNumber() == 2 && cursor.selectedText() == needle;
+    }, "saved artifact match did not reopen the exact file, line and selection");
+}
+} // namespace
+
+void exerciseAgentWorkspaceRead(InstalledHost& host, const QString& root, const QString& evidence, bool reopen)
+{
+    if (reopen) reopenWorkspaceRead(host);
+    else runWorkspaceRead(host, QDir(root), QDir(evidence));
+}
+
+void exerciseAgentWorkspaceArtifact(InstalledHost& host, const QString& root, const QString& evidence, const QString& phase)
+{
+    const QDir trial(root);
+    const QDir screenshots(evidence);
+    if (phase.startsWith("live-")) runWorkspaceRead(host, trial, screenshots, true);
+    else reopenWorkspaceRead(host);
+
+    const bool legacy = phase.startsWith("legacy-");
+    const auto paths = readText(trial.filePath(legacy ? "projected-matches.txt" : "full-matches.txt")).split('\n');
+    const auto target = readText(trial.filePath(legacy ? "read-path.txt" : "artifact-preview-path.txt"));
+    openArtifactResult(host, paths, target, legacy);
+    expectArtifactPreview(host, trial, target);
+    host.capture(screenshots.filePath(phase + "-preview.png"));
+
+    if (phase.startsWith("restore-")) {
+        const auto stale = readText(trial.filePath("stale-artifact-preview-path.txt"));
+        QSaveFile replacement(trial.filePath("records/" + stale));
+        const QByteArray bytes = "Notebook\nUpdated after the committed search.\nLoomReadNeedle new content.\n";
+        verify(replacement.open(QIODevice::WriteOnly) && replacement.write(bytes) == bytes.size() && replacement.commit(),
+               "could not update the isolated source after artifact recovery");
+        openArtifactResult(host, paths, stale, false);
+        until([&] {
+            auto* preview = control<QPlainTextEdit>(host, "loomAiFilePreview");
+            auto* status = control<QLabel>(host, "loomAiFileStatus");
+            return preview->isVisible() && preview->toPlainText().isEmpty() && status->text().contains(QStringLiteral("重新搜索"));
+        }, "the restored artifact opened replacement bytes instead of rejecting a stale digest");
+        host.capture(screenshots.filePath("restored-agent-workspace-artifact-stale.png"));
+    }
 }

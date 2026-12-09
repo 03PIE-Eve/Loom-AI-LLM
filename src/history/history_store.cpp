@@ -104,6 +104,17 @@ QByteArray digest(const QByteArray& data)
     return QCryptographicHash::hash(data, QCryptographicHash::Sha256).toHex();
 }
 
+QByteArray workspaceSearchOwner(const QString& historyIdentity)
+{
+    return historyIdentity.isEmpty() ? QByteArray{} :
+        digest(QByteArrayLiteral("loom.ai.workspace-search-artifact/v1:") + historyIdentity.toLatin1());
+}
+
+bool hexDigest(const QByteArray& value)
+{
+    return value.size() == 64 && QByteArray::fromHex(value).toHex() == value;
+}
+
 QByteArray fingerprint(const HistorySubmission& input)
 {
     QByteArray data;
@@ -683,7 +694,7 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
         // that exact identity addressable even after several nested branches.
         storeEvent(db, runId, QStringLiteral("branch_origin"), sourceRun);
         Statement events(db, R"sql(INSERT INTO events(run,update_id,kind,text)
-            SELECT ?,update_id,kind,text FROM events WHERE run=? AND kind<>'branch_origin'
+            SELECT ?,update_id,kind,text FROM events WHERE run=? AND kind NOT IN ('branch_origin','workspace_search_artifact')
             AND (update_id IS NULL OR kind NOT IN ('workspace_review_requested','workspace_review')) ORDER BY seq)sql");
         events.bind(1, runId);
         events.bind(2, sourceRun);
@@ -842,13 +853,65 @@ bool finishRun(sqlite3* db, bool goalRound, const QString& runId, const QString&
 
 bool HistoryStore::finish(const QString& runId, const QString& attemptId, HistoryOutcome outcome, const QString& text,
                           const QStringList& references, const ModelUsage& usage, const QString& reviewMetadata,
-                          const QString& searchMetadata)
+                          const QString& searchMetadata, const std::optional<HistoryWorkspaceSearchReference>& artifact)
 {
     auto* db = database_->handle;
     Transaction transaction(db);
     if (!finishRun(db, false, runId, attemptId, outcome, text, references, usage, reviewMetadata, searchMetadata)) return false;
+    const auto owner = artifact ? workspaceSearchOwner(reminderScope()) : QByteArray{};
+    if (artifact && !owner.isEmpty()) {
+        const auto& key = artifact->key;
+        const auto scope = QJsonDocument::fromJson(searchMetadata.toUtf8()).object().value("scope_sha256").toString().toLatin1();
+        require(outcome == HistoryOutcome::Completed && key.runId == runId &&
+                scope == key.scopeSha256 && ports::validWorkspaceSearchArtifactKey(key) && hexDigest(artifact->sha256),
+                "Workspace search artifact requires a matching completed search and history owner");
+        const QJsonObject record{{"version", 1}, {"owner_sha256", QString::fromLatin1(owner)}, {"id", QString::fromLatin1(key.id)},
+                                 {"action_id", key.actionId}, {"scope_sha256", QString::fromLatin1(key.scopeSha256)},
+                                 {"projection_sha256", QString::fromLatin1(key.projectionSha256)},
+                                 {"sha256", QString::fromLatin1(artifact->sha256)}};
+        storeEvent(db, runId, QStringLiteral("workspace_search_artifact"),
+                   QString::fromUtf8(QJsonDocument(record).toJson(QJsonDocument::Compact)));
+    }
     transaction.commit();
     return true;
+}
+
+std::optional<HistoryWorkspaceSearchRecord> HistoryStore::workspaceSearchRecord(
+    const QString& conversationId, const QString& runId) const
+{
+    Statement record(database_->handle, R"sql(SELECT compact.text,artifact.text,w.id,w.root_path,w.root_identity
+        FROM runs r JOIN tasks t ON t.id=r.task JOIN conversations c ON c.id=r.conversation
+        JOIN events compact ON compact.run=r.id AND compact.kind='workspace_search_result' AND compact.update_id IS NULL
+        LEFT JOIN events artifact ON artifact.run=r.id AND artifact.kind='workspace_search_artifact' AND artifact.update_id IS NULL
+        LEFT JOIN workspaces w ON w.id=c.workspace
+        WHERE r.id=? AND r.conversation=? AND r.status='completed' AND t.preset='workspace-search')sql");
+    record.bind(1, runId);
+    record.bind(2, conversationId);
+    if (!record.next()) return {};
+    HistoryWorkspaceSearchRecord result{record.string(0), {}};
+    const auto serialized = record.string(1).toUtf8();
+    if (serialized.isEmpty() || serialized.size() > 4096 || result.metadata.toUtf8().size() > 16384) return result;
+    const auto document = QJsonDocument::fromJson(serialized);
+    if (!document.isObject() || document.toJson(QJsonDocument::Compact) != serialized) return result;
+    const auto artifact = document.object();
+    const auto owner = workspaceSearchOwner(reminderScope());
+    if (artifact.size() != 7 || artifact.value("version").toInt() != 1 || owner.isEmpty() ||
+        artifact.value("owner_sha256").toString().toLatin1() != owner) return result;
+
+    const auto compact = QJsonDocument::fromJson(result.metadata.toUtf8()).object();
+    const ports::WorkspaceSearchScope scope{record.string(2), {record.string(3), record.string(4)},
+                                            compact.value("directory").toString()};
+    ports::WorkspaceSearchArtifactKey key{artifact.value("id").toString().toLatin1(), runId,
+        artifact.value("action_id").toString(), artifact.value("scope_sha256").toString().toLatin1(),
+        artifact.value("projection_sha256").toString().toLatin1()};
+    const auto sha256 = artifact.value("sha256").toString().toLatin1();
+    if (scope.workspaceId.isEmpty() || scope.root.path.isEmpty() || scope.root.identity.isEmpty() ||
+        compact.value("workspace").toString() != scope.workspaceId ||
+        compact.value("scope_sha256").toString().toLatin1() != key.scopeSha256 ||
+        ports::workspaceSearchScopeDigest(scope) != key.scopeSha256 ||
+        !ports::validWorkspaceSearchArtifactKey(key) || !hexDigest(sha256)) return result;
+    result.artifact = HistoryWorkspaceSearchReference{std::move(key), sha256};
+    return result;
 }
 
 namespace {
@@ -1081,7 +1144,8 @@ bool HistoryStore::appendPublicEvent(const QString& runId, const QString& update
     require(!updateId.isEmpty() && !kind.isEmpty(), "Public event requires kind and update identity");
     static const QSet<QString> ownedKinds{"running", "cancelling", "cancelled", "completed",
                                          "failed", "interrupted", "reference", "branch_origin", "model_usage", "plan_progress",
-                                         "workspace_review_requested", "workspace_review", "workspace_search_result"};
+                                         "workspace_review_requested", "workspace_review", "workspace_search_result",
+                                         "workspace_search_artifact"};
     require(!ownedKinds.contains(kind), "Run transitions and report references must be committed by the history owner");
     auto* db = database_->handle;
     Transaction transaction(db);

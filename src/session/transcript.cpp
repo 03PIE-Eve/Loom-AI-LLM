@@ -75,6 +75,8 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
                 workspaceReview = event->text;
             } else if (kind == "workspace_search_result" && completed && turn.presetId == loom_ai::ports::workspaceSearchPreset) {
                 answer.workspaceSearch = event->text;
+            } else if (kind == "workspace_search_artifact" && completed && turn.presetId == loom_ai::ports::workspaceSearchPreset) {
+                answer.hasWorkspaceSearchArtifact = true;
             } else if (kind == "reference") {
                 const auto it = materials.constFind(event->text);
                 if (it != materials.cend()) answer.references.append(it.value());

@@ -2,6 +2,7 @@
 #include "history_store.hpp"
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
 #include <QTemporaryDir>
 #include <sqlite3.h>
 #include <cstdio>
@@ -22,6 +23,63 @@ static HistorySubmission input(const QString& id, const QString& key)
     HistorySubmission question{id, key, "read this", "deepseek", "fixed", "https://example.invalid/chat"};
     question.materials = {{"sample.md", "accepted material", true, question.endpoint}};
     return question;
+}
+
+static void workspaceSearchArtifacts()
+{
+    QTemporaryDir dir, copy;
+    check(dir.isValid() && copy.isValid(), "history artifact fixtures");
+    HistoryAdmission admitted;
+    QString compact;
+    {
+        HistoryStore store(dir.path());
+        const auto workspace = store.createWorkspace("artifact workspace");
+        store.changeWorkspaceRoot(store.workspaces().front(), "C:/artifact-root", "volume:file");
+        const auto conversation = store.createConversation("search history", workspace);
+        auto search = input(conversation, "search-with-artifact");
+        search.materials.clear();
+        search.mode = "agent";
+        search.presetId = ports::workspaceSearchPreset;
+        admitted = store.submit(search);
+        const ports::WorkspaceSearchScope scope{workspace, {"C:/artifact-root", "volume:file"}, "selected"};
+        ports::WorkspaceSearchArtifactKey key{{}, admitted.runId, "step-1-action-1",
+            ports::workspaceSearchScopeDigest(scope), ports::workspaceSearchArtifactDigest("projection")};
+        key.id = ports::workspaceSearchArtifactId("synthetic-ticket", key);
+        const auto checksum = ports::workspaceSearchArtifactDigest("private body");
+        compact = QString::fromUtf8(QJsonDocument(QJsonObject{{"version", 1}, {"workspace", workspace},
+            {"directory", "selected"}, {"query", "needle"}, {"hits", QJsonArray{}}, {"truncated", true},
+            {"scope_sha256", QString::fromLatin1(key.scopeSha256)}}).toJson(QJsonDocument::Compact));
+        rejected([&] { store.appendPublicEvent(admitted.runId, "pretend", "workspace_search_artifact", compact); });
+        auto wrongKey = key;
+        wrongKey.runId = "another-run";
+        rejected([&] { store.finish(admitted.runId, admitted.attemptId, HistoryOutcome::Completed, "done",
+                                    {}, {}, {}, compact, HistoryWorkspaceSearchReference{wrongKey, checksum}); });
+        check(store.finish(admitted.runId, admitted.attemptId, HistoryOutcome::Completed, "done", {}, {}, {},
+                           compact, HistoryWorkspaceSearchReference{key, checksum}), "artifact settlement failed");
+        const auto saved = store.workspaceSearchRecord(conversation, admitted.runId);
+        check(saved && saved->metadata == compact && saved->artifact && saved->artifact->key.id == key.id &&
+              saved->artifact->sha256 == checksum, "committed artifact lost exact identity");
+        const auto branch = store.branchFrom(admitted.runId, "artifact branch");
+        check(!store.workspaceSearchRecord(branch, admitted.runId), "branch looked up the original conversation's Run");
+        const auto branchRun = store.turns(branch).front().runId;
+        const auto branched = store.workspaceSearchRecord(branch, branchRun);
+        check(branched && branched->metadata == compact && !branched->artifact,
+              "history branch inherited the private reference or lost its compact card");
+        store.changeWorkspaceRoot(store.workspaces().front(), "C:/another-root", "volume:replacement");
+        const auto moved = store.workspaceSearchRecord(conversation, admitted.runId);
+        check(moved && !moved->artifact, "different root reused a previous result artifact");
+        store.changeWorkspaceRoot(store.workspaces().front(), "C:/artifact-root", "volume:file");
+    }
+    {
+        HistoryStore reopened(dir.path());
+        const auto record = reopened.workspaceSearchRecord(admitted.conversationId, admitted.runId);
+        check(record && record->artifact, "owned artifact was not recoverable from the original history");
+    }
+    check(QFile::copy(dir.filePath("history.sqlite3"), copy.filePath("history.sqlite3")), "cannot copy original history");
+    HistoryStore copied(copy.path());
+    const auto record = copied.workspaceSearchRecord(admitted.conversationId, admitted.runId);
+    check(record && record->metadata == compact && !record->artifact,
+          "copied history opened the original owner's private artifact");
 }
 
 static void restoreV1Layout(const QString& dir)
@@ -262,6 +320,7 @@ int main(int argc, char** argv)
         presets(dir.path());
         workspaces();
         workspaceRootsUpgrade();
+        workspaceSearchArtifacts();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

@@ -43,6 +43,7 @@ public:
     QString workspaceSearchApprovalLabel(const QString& runId, const QString& actionId) const;
     std::optional<WorkspaceSearchResult> workspaceSearchResult(const QString& runId) const;
     std::optional<WorkspaceQuerySearchResult> workspaceQueryResult(const QString& runId) const;
+    std::optional<ports::WorkspaceSearchArtifactKey> workspaceSearchArtifactKey(const QString& runId) const;
     void release(const QString& runId);
     ModelUsage usage(const QString& runId) const;
     bool matchesRoutedAnswer(const QString& runId, const ports::AgentReply&) const;

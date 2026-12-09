@@ -1,6 +1,7 @@
 #pragma once
 #include "../model_usage.hpp"
 #include <loom_ai/conversation_goal.hpp>
+#include <loom_ai/workspace_search_artifact.hpp>
 
 #include <QByteArray>
 #include <QString>
@@ -22,6 +23,16 @@ struct HistoryConversation {
 
 struct HistoryWorkspace {
     QString id, name, rootPath, rootIdentity;
+};
+
+struct HistoryWorkspaceSearchReference {
+    ports::WorkspaceSearchArtifactKey key;
+    QByteArray sha256;
+};
+
+struct HistoryWorkspaceSearchRecord {
+    QString metadata;
+    std::optional<HistoryWorkspaceSearchReference> artifact;
 };
 
 enum class HistorySearchKind { Prompt, Answer };
@@ -137,7 +148,7 @@ public:
     bool requestCancel(const QString& runId);
     bool finish(const QString& runId, const QString& attemptId, HistoryOutcome outcome, const QString& text,
                 const QStringList& references = {}, const ModelUsage& usage = {}, const QString& reviewMetadata = {},
-                const QString& searchMetadata = {});
+                const QString& searchMetadata = {}, const std::optional<HistoryWorkspaceSearchReference>& artifact = {});
     ConversationStatistics statistics(const QString& conversationId) const;
     bool appendPublicEvent(const QString& runId, const QString& updateId, const QString& kind, const QString& text);
     void setPlanStepChecked(const QString& conversationId, const QString& runId, const QString& stepId, bool checked);
@@ -146,6 +157,7 @@ public:
     void restoreFullHistory(const QString& conversationId);
     QVector<HistoryTurn> turns(const QString& conversationId, HistoryTurnScope scope = HistoryTurnScope::Transcript) const;
     QVector<HistoryEvent> eventsAfter(const QString& conversationId, qint64 cursor) const;
+    std::optional<HistoryWorkspaceSearchRecord> workspaceSearchRecord(const QString& conversationId, const QString& runId) const;
     QString reminderScope() const;
     bool recordReminder(const QString& scope, const HistoryReminder& reminder);
     QVector<HistoryReminder> reminderInbox(const QString& conversationId = {}) const;

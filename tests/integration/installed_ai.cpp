@@ -8,6 +8,8 @@
 #include "installed_read.hpp"
 
 #include <loom_ai/ports.hpp>
+#include <loom_ai/workspace_read_tool.hpp>
+#include <loom_ai/workspace_search_artifact.hpp>
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
@@ -814,7 +816,8 @@ void child(const QStringList& original, const QString& phase, const QString& dir
     }
     const bool liveModel = phase.startsWith("live") || phase == "workflow-retry" || phase == "run-media-preview";
     const auto timeout = phase == "live-agent-workspace-query" ? 415000 :
-        (phase == "live-agent-workspace-search" || phase == "live-agent-workspace-read") ? 235000 : phase.startsWith("goal-") ? 155000 :
+        (phase == "live-agent-workspace-search" || phase == "live-agent-workspace-read" ||
+         phase == "live-agent-workspace-artifact") ? 235000 : phase.startsWith("goal-") ? 155000 :
         phase == "run-workspace-review" ? 145000 : (liveModel ? 105000 : 30000);
     if (!process.waitForFinished(timeout)) {
         process.kill();
@@ -866,7 +869,9 @@ int main(int argc, char** argv)
             const QStringList reminderPhases{"reminder-init", "reminder-init-other", "reminder-create", "reminder-check-other",
                                             "reminder-deliver", "reminder-reopen", "calendar-old", "calendar-create",
                                             "calendar-reopen", "calendar-deliver", "calendar-final"};
-            verify(live.isEmpty() || workflowPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
+            const QStringList artifactPhases{"live-agent-workspace-artifact", "reopen-agent-workspace-artifact",
+                                             "legacy-agent-workspace-artifact", "restore-agent-workspace-artifact"};
+            verify(live.isEmpty() || artifactPhases.contains(live) || workflowPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
                 live == "live-agent-workspace-search" || live == "legacy-agent-workspace-search" ||
@@ -932,6 +937,13 @@ int main(int argc, char** argv)
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated Agent workspace query trial");
                 child(arguments, live, shared);
                 child(arguments, "reopen-agent-workspace-query", shared);
+                return 0;
+            }
+            if (artifactPhases.contains(live)) {
+                const auto shared = qEnvironmentVariable("LOOM_AI_ARTIFACT_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated workspace artifact trial");
+                if (live.startsWith("legacy-") || live.startsWith("restore-")) child(arguments, "stage-" + live, shared);
+                child(arguments, live, shared);
                 return 0;
             }
             if (live == "live-agent-workspace-read") {
@@ -1058,6 +1070,44 @@ int main(int argc, char** argv)
                 exerciseInstalledSkillRouting(host, root, input.evidence, phase.startsWith("reopen-"));
             else
                 exerciseInstalledSkills(host, root, input.evidence, phase == "reopen-skills");
+            host.close();
+        }
+        else if (phase.endsWith("-agent-workspace-artifact")) {
+            const QDir trial(root);
+            InstalledHost host(input.runtime, trial.filePath("workspace"));
+            const auto priorVersion = QStringLiteral("0.7.0");
+            if (phase.startsWith("stage-")) {
+                // The extension manager selects the reviewed archive now and activates its DLL on the next launch.
+                const bool legacy = phase.startsWith("stage-legacy-");
+                const auto current = host.installed(harness);
+                const auto package = legacy ? qEnvironmentVariable("LOOM_AI_TEST_ARTIFACT_PRIOR_HARNESS") : input.harnessPackage;
+                const auto digest = host.install(package, harness);
+                const auto selected = host.installed(harness);
+                verify(selected.packageHash == digest && selected.packageHash != current.packageHash &&
+                       (selected.version == priorVersion) == legacy && (current.version == priorVersion) != legacy,
+                       "Harness replacement did not select the expected reviewed release");
+                std::cout << harness.toStdString() << ' ' << selected.version.toStdString() << ' ' << digest.toStdString() << '\n';
+            } else {
+                const bool legacy = phase.startsWith("legacy-");
+                if (phase.startsWith("live-")) {
+                    install(host, input.llmPackage, llm);
+                    host.configureHistory(prepareHistory(trial, "vllm"));
+                    host.showChat();
+                    waitForDirectOnly(host);
+                    install(host, qEnvironmentVariable("LOOM_AI_TEST_FILES_PACKAGE"), QStringLiteral("org.loom.ai.tool.files"));
+                    install(host, input.harnessPackage, harness);
+                    host.configureEntry("loom.ai.harness", {{"journalDir", trial.filePath("journal")}});
+                    install(host, input.agentPackage, agent);
+                }
+                until([&] {
+                    return host.published<ports::WorkspaceReadToolPort>(ports::workspaceReadToolKey) &&
+                           host.published<ports::WorkspaceSearchArtifactPort>(ports::workspaceSearchArtifactKey) != legacy;
+                }, "installed Harness capabilities did not match its release");
+                verify((host.installed(harness).version == priorVersion) == legacy,
+                       "the reopened workspace did not activate the expected Harness release");
+                host.showChat();
+                exerciseAgentWorkspaceArtifact(host, root, input.evidence, phase);
+            }
             host.close();
         }
         else if (phase.endsWith("-agent-workspace-search") || phase.endsWith("-agent-workspace-query") ||

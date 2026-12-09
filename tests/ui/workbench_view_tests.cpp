@@ -13,6 +13,9 @@
 #include <QFileDialog>
 #include <QFile>
 #include <QInputDialog>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
@@ -757,6 +760,117 @@ void coldSearchPreviewHandoff()
             openedLiteral.second == "proof", "mount lost the pending literal hit or query");
 }
 
+void workspaceSearchArtifactResults()
+{
+    BrowserProvider provider;
+    WorkbenchView view;
+    view.show();
+    const files::WorkspaceRoot root{"C:/workspace", "root"};
+    const files::WorkspaceSearchScope scope{"workspace", root, "chosen"};
+    const QByteArray digest(64, 'a');
+    const files::WorkspaceMatch compactHit{"chosen/project.txt", 2, {}, digest};
+    const files::WorkspaceQuerySpec query{files::WorkspaceQueryKind::Regex, "proof", "*.txt"};
+    files::WorkspaceQueryResult compact;
+    compact.matches.append({compactHit, 1, 5});
+    compact.truncated = true;
+    compact.skippedFiles = 1;
+    Message report{Message::Kind::Assistant, "result"};
+    report.runId = "run";
+    report.workspaceSearch = workspaceQueryMetadata(scope, query, compact);
+    require(!report.workspaceSearch.isEmpty(), "invalid compact result fixture");
+    view.setSessions({{"session", "Project"}}, "session");
+    view.setFileScope(scope.workspaceId, root, true);
+    view.setWorkspaceSearchScope({scope.workspaceId, root, {}});
+    view.attachWorkspaceBrowser(provider, {});
+    view.setTranscript({report}, {});
+
+    const auto showRows = [&] {
+        auto* dialog = item<QDialog>(view, "loomAiWorkspaceSearchResults");
+        require(dialog->isVisible(), "workspace result dialog did not open");
+        return item<QListWidget>(*dialog, "loomAiWorkspaceSearchResultRows");
+    };
+    const auto dismiss = [&] {
+        view.dismissWorkspaceSearchArtifact();
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    };
+    item<QPushButton>(view, "loomAiOpenWorkspaceSearchResults")->click();
+    require(showRows()->count() == 1, "legacy card did not show the compact result");
+    dismiss();
+
+    int requests = 0;
+    QObject::connect(&view, &WorkbenchView::workspaceSearchArtifactRequested, &view,
+        [&](const QString& conversation, const QString& run) {
+            require(conversation == "session" && run == "run", "artifact lookup lost the card owner");
+            ++requests;
+        });
+    report.hasWorkspaceSearchArtifact = true;
+    view.setTranscript({report}, {});
+    item<QPushButton>(view, "loomAiOpenWorkspaceSearchResults")->click();
+    require(requests == 1 && !view.findChild<QDialog*>("loomAiWorkspaceSearchResults"),
+            "artifact card did not delegate to the guarded lookup");
+
+    const auto hit = [&](const QString& path, int line, int column, const QString& excerpt) {
+        return QJsonObject{{"file", path}, {"line", line}, {"sha256", QString::fromLatin1(digest)},
+                           {"column", column}, {"length", 5}, {"excerpt", excerpt}};
+    };
+    const auto original = hit(compactHit.relativeFile, 2, 1, " proof");
+    const auto artifactFor = [&](const QJsonArray& rows) {
+        const auto body = QJsonDocument(QJsonObject{{"kind", "regex"}, {"hits", rows},
+            {"truncated", false}, {"skipped_files", 1}}).toJson(QJsonDocument::Compact);
+        return files::WorkspaceSearchArtifact{body, files::workspaceSearchArtifactDigest(body)};
+    };
+    const auto artifact = artifactFor({hit("chosen/skipped.txt", 2, 0, "proof"), original,
+                                      hit("chosen/else.txt", 7, 2, "  proof in a local excerpt")});
+    view.showWorkspaceSearchArtifact("session", report.workspaceSearch, artifact);
+    auto* full = showRows();
+    require(full->count() == 3, "valid full result did not preserve rows skipped by the model projection");
+    full->setCurrentRow(2);
+    auto* dialog = item<QDialog>(view, "loomAiWorkspaceSearchResults");
+    require(item<QPlainTextEdit>(*dialog, "loomAiWorkspaceSearchResultExcerpt")->toPlainText() == "  proof in a local excerpt",
+            "full result did not display the selected local excerpt");
+    item<QPushButton>(*dialog, "loomAiOpenWorkspaceSearchMatch")->click();
+    require(provider.panel && provider.panel->opened, "full result did not request a Files preview");
+    const auto* opened = std::get_if<files::WorkspaceRegexMatch>(&*provider.panel->opened);
+    require(opened && opened->match.relativeFile == "chosen/else.txt" && opened->match.line == 7 &&
+            opened->match.sha256 == digest && opened->column == 2 && opened->length == 5,
+            "full result preview lost its approved file identity or UTF-16 range");
+    dismiss();
+
+    auto corrupted = artifact;
+    corrupted.sha256[0] = corrupted.sha256[0] == '0' ? '1' : '0';
+    const auto outside = artifactFor({original, hit("neighbor/else.txt", 7, 2, "  proof")});
+    const auto unbound = artifactFor({hit("chosen/one.txt", 2, 0, "proof"), hit("chosen/two.txt", 3, 2, "  proof")});
+    for (const auto& stale : {std::optional<files::WorkspaceSearchArtifact>{}, std::optional{corrupted},
+                             std::optional{outside}, std::optional{unbound}}) {
+        view.showWorkspaceSearchArtifact("session", report.workspaceSearch, stale);
+        require(showRows()->count() == 1 && !view.findChild<QPlainTextEdit*>("loomAiWorkspaceSearchResultExcerpt"),
+                "a missing or invalid artifact exposed rows beyond the compact result");
+        dismiss();
+    }
+
+    view.showWorkspaceSearchArtifact("session", report.workspaceSearch, artifact);
+    require(showRows()->count() == 3, "valid artifact did not reopen");
+    view.setFileScope(scope.workspaceId, {root.path, "changed"}, true);
+    require(!item<QDialog>(view, "loomAiWorkspaceSearchResults")->isVisible(),
+            "changing the workspace root left a full result on screen");
+    dismiss();
+    view.showWorkspaceSearchArtifact("session", report.workspaceSearch, artifact);
+    require(showRows()->count() == 1, "an old workspace root received the full result");
+    dismiss();
+
+    view.setFileScope(scope.workspaceId, root, true);
+    view.showWorkspaceSearchArtifact("session", report.workspaceSearch, artifact);
+    require(showRows()->count() == 3, "valid artifact did not reopen after returning to the original root");
+    view.setHistoryLoading(true);
+    require(!item<QDialog>(view, "loomAiWorkspaceSearchResults")->isVisible(),
+            "reloading history left a full result on screen");
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    view.setHistoryLoading(false);
+    view.setSessions({{"other", "Different conversation"}}, "other");
+    view.showWorkspaceSearchArtifact("session", report.workspaceSearch, artifact);
+    require(!view.findChild<QDialog*>("loomAiWorkspaceSearchResults"), "a different conversation received the result");
+}
+
 void contributedBrowserSearchResults()
 {
     BrowserProvider provider;
@@ -854,6 +968,7 @@ int main(int argc, char* argv[])
     contributedBrowserLifecycle();
     contributedBrowserSearchResults();
     coldSearchPreviewHandoff();
+    workspaceSearchArtifactResults();
     std::cout << "workbench interactions passed\n";
     return EXIT_SUCCESS;
 }

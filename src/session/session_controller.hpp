@@ -50,6 +50,7 @@ private:
     void selectWorkspace(std::optional<QString> workspace);
     void searchHistory(const QString& request, const QString& text);
     void openSearchHit(const QString& conversation, const QString& run, bool answer);
+    void openWorkspaceSearchArtifact(const QString& conversation, const QString& run);
     void retry(const QString& taskId);
     void render();
     void showError(const QString& message);

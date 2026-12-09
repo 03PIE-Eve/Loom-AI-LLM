@@ -216,6 +216,17 @@ std::optional<WorkspaceQuerySearchResult> WorkspaceSearchAdmission::queryResult(
                                        {kind, action_.pattern, action_.include}}, scope_, *matches};
 }
 
+std::optional<WorkspaceSearchArtifactKey> WorkspaceSearchAdmission::artifactKey() const
+{
+    if (!current() || stage_ != Stage::Replied) return {};
+    const auto* literal = std::get_if<WorkspaceMatches>(&matches_);
+    const auto* query = std::get_if<WorkspaceQueryResult>(&matches_);
+    if ((!literal || !literal->truncated) && (!query || !query->truncated)) return {};
+    WorkspaceSearchArtifactKey key{{}, action_.run, action_.local, workspaceSearchScopeDigest(scope_), resultDigest_};
+    key.id = workspaceSearchArtifactId(ticket_, key);
+    return validWorkspaceSearchArtifactKey(key) ? std::optional<WorkspaceSearchArtifactKey>{std::move(key)} : std::nullopt;
+}
+
 pr::Result<WorkspaceSearchTicket> WorkspaceSearchAdmission::prepare(const WorkspaceSearchAction& action, const QJsonArray& modelCalls)
 {
     return prepare(Action::from(action), modelCalls);
