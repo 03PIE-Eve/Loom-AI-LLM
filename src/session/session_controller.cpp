@@ -380,7 +380,6 @@ void SessionController::submit(const QString& text, const QString& path, bool up
         run->searchFilesBinding = files_.lifetime();
         run->searchBinding = fileSearch_.lifetime();
         run->searchAgentBinding = agentLifetime_;
-        if (fileSearch_.queryAvailable()) run->searchPatternBinding = fileSearch_.queryLifetime();
         const auto owner = before.isEmpty() ? run->input.workspaceId : selectedWorkspaceId_;
         if (run->searchScope.workspaceId != owner || !workspaceSearchCurrent(*run))
             return reject(tr("请先选择已关联、可检索的工作区目录及本机模型"));
@@ -625,6 +624,7 @@ void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> 
         };
     }
     if (!run->searchScope.workspaceId.isEmpty()) {
+        if (fileSearch_.queryAvailable()) run->searchPatternBinding = fileSearch_.queryLifetime();
         const std::weak_ptr<Run> weak = run;
         auto current = [this, weak] {
             const auto active = weak.lock();
