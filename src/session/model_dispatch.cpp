@@ -30,7 +30,7 @@ struct Call {
     std::shared_ptr<ModelReply> output;
     std::shared_ptr<PlanReply> plan;
     std::shared_ptr<AgentReply> agentReply;
-    std::function<pr::Result<void>(ModelResult&)> routeResult;
+    std::function<pr::Result<void>(ModelResult&)> finalizeResult;
     QJsonArray submitted;
     QSet<QString> offered;
     QStringList references;
@@ -60,6 +60,8 @@ struct PreparedRead {
 struct Admission {
     ModelRequest baseline;
     QString preset;
+    std::optional<GoalRoundId> goal;
+    std::optional<GoalRoundReply> goalReply;
     ModelDispatch::WorkflowTask workflowTask;
     std::function<bool()> skillAvailable;
     SkillRoutingAdmission routing;
@@ -117,6 +119,29 @@ bool decodePlan(const QString& text, PlanReply& output)
     if (!validPlan(result)) return false;
     output = std::move(result);
     return true;
+}
+
+constexpr int maxGoalText = 8192;
+constexpr int goalHistoryBudget = 16384;
+
+bool sameRound(const GoalRoundId& first, const GoalRoundId& second)
+{
+    return first.runId == second.runId && first.goalId == second.goalId &&
+           first.revision == second.revision && first.number == second.number;
+}
+
+std::optional<GoalRoundReply> decodeGoalRound(const QString& text)
+{
+    if (text.size() > 6 * maxGoalText + 256) return {};
+    const auto object = QJsonDocument::fromJson(text.toUtf8()).object();
+    if (object.size() != 2 || !object.value("report").isString() || !object.value("disposition").isString()) return {};
+    const auto report = object.value("report").toString().trimmed();
+    if (report.isEmpty() || report.size() > maxGoalText || report.contains(QChar::Null)) return {};
+    const auto disposition = object.value("disposition").toString();
+    if (disposition == "continue") return GoalRoundReply{report, GoalDisposition::Continue};
+    if (disposition == "complete") return GoalRoundReply{report, GoalDisposition::Complete};
+    if (disposition == "blocked") return GoalRoundReply{report, GoalDisposition::Blocked};
+    return {};
 }
 
 QString planningRequest(const Admission& a, ModelRequest& request)
@@ -260,11 +285,11 @@ struct ModelDispatch::State {
             } else if (call->plan && !decodePlan(result.text, *call->plan)) {
                 call->done.reject(pr::makeError(pr::ErrorCode::AbiProtocol, "Model returned an invalid plan"));
             } else {
-                if (call->routeResult) {
-                    const auto finalized = call->routeResult(call->result);
+                if (call->finalizeResult) {
+                    const auto finalized = call->finalizeResult(call->result);
                     if (!finalized.hasValue()) { call->done.reject(finalized.error()); continue; }
                     if (call->cancelled() || a->released) {
-                        call->done.reject(pr::makeError(pr::ErrorCode::OperationCancelled, "Skill route retired"));
+                        call->done.reject(pr::makeError(pr::ErrorCode::OperationCancelled, "Model Run retired"));
                         continue;
                     }
                 }
@@ -356,6 +381,76 @@ void ModelDispatch::admit(const QString& id, ModelRequest baseline, QVector<port
         a->materials.insert(material.id, material);
     }
     state_->runs.insert(id, std::move(a));
+}
+
+bool ModelDispatch::admitGoal(GoalRoundId id, ModelConfig config, QString objective, QStringList previousReports,
+                              pr::CancellationToken stop)
+{
+    if (thread() != QThread::currentThread() || state_->closing || state_->runs.contains(id.runId) ||
+        stop.isCancellationRequested() || id.runId.isEmpty() || id.goalId.isEmpty() || !id.revision ||
+        id.number < 1 || id.number > maxGoalRounds || previousReports.size() >= id.number ||
+        objective.trimmed().isEmpty() || objective.size() > maxGoalText || objective.contains(QChar::Null))
+        return false;
+    if (config.provider != ModelProvider::Replay && (config.provider != ModelProvider::Vllm ||
+        config.model.trimmed().isEmpty() || !isLocalModelEndpoint(config.endpoint))) return false;
+
+    int budget = goalHistoryBudget;
+    QJsonArray reports;
+    for (auto it = previousReports.crbegin(); it != previousReports.crend(); ++it) {
+        const auto& report = *it;
+        if (report.trimmed().isEmpty() || report.size() > maxGoalText || report.contains(QChar::Null)) return false;
+        if (report.size() > budget) break;
+        budget -= report.size();
+        reports.prepend(report);
+    }
+    const QJsonObject goal{{"objective", objective}, {"round", id.number}, {"previous_reports", reports}};
+    const auto data = QString::fromUtf8(QJsonDocument(goal).toJson(QJsonDocument::Compact));
+    auto a = std::make_shared<Admission>();
+    a->baseline.approvedEndpoint = config.endpoint;
+    a->baseline.config = std::move(config);
+    a->baseline.output = ModelOutput::GoalRound;
+    a->baseline.messages = {{"system", QStringLiteral(
+        "Execute one work round for the supplied objective, using the previous reports as progress made on the "
+        "same objective. Carry out the work possible in this conversation. Return a concise report in the user's "
+        "language and one disposition. Use continue when another round of text work is needed, complete only "
+        "when the objective has been met, or blocked when you need user input or an unavailable capability. "
+        "Describe only work actually completed. No external tools are available for this round.")}, {"user", data}};
+    a->stop = std::move(stop);
+    a->goal = id;
+    state_->runs.insert(id.runId, std::move(a));
+    return true;
+}
+
+bool ModelDispatch::matchesGoalReply(const GoalRoundId& id, const GoalRoundReply& reply) const
+{
+    const auto a = state_->runs.value(id.runId);
+    return a && a->goal && sameRound(id, *a->goal) && !a->released && !a->stop.isCancellationRequested() &&
+           a->goalReply && a->goalReply->report == reply.report && a->goalReply->disposition == reply.disposition;
+}
+
+ports::Task ModelDispatch::evaluate(GoalRoundId id, pr::CancellationToken stop, std::shared_ptr<GoalRoundReply> output)
+{
+    if (thread() != QThread::currentThread())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "Goal model request requires the owner's thread"));
+    const auto a = state_->runs.value(id.runId);
+    if (!a || !a->goal || !sameRound(*a->goal, id) || a->released || state_->closing || !output)
+        return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Goal model round is not admitted"));
+    if (a->stop.isCancellationRequested() || stop.isCancellationRequested())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Goal round cancelled"));
+    if (a->textCallConsumed)
+        return pr::failedTask(pr::makeError(pr::ErrorCode::ConfigConflict, "Goal model round already consumed"));
+    a->textCallConsumed = true;
+    auto call = std::make_shared<Call>();
+    call->ownerStop = a->stop;
+    call->stepStop = std::move(stop);
+    call->finalizeResult = [a, output = std::move(output)](const ModelResult& result) {
+        const auto report = decodeGoalRound(result.text);
+        if (!report) return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::AbiProtocol, "Invalid goal round report"));
+        a->goalReply = *report;
+        *output = *report;
+        return pr::Result<void>::success();
+    };
+    return state_->start(a, call, a->baseline);
 }
 
 ModelUsage ModelDispatch::usage(const QString& id) const
@@ -482,7 +577,7 @@ ports::Task ModelDispatch::send(ports::ModelStep step, ports::Delta delta, std::
     if (thread() != QThread::currentThread())
         return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "Model call requires the owning thread"));
     auto a = state_->runs.value(step.runId);
-    if (!a || a->released || state_->closing || (!output && !plan) ||
+    if (!a || a->goal || a->released || state_->closing || (!output && !plan) ||
         a->preset == "material-workflow" || usesOnlyCurrentText(a->preset) || (a->preset == "plan") != static_cast<bool>(plan))
         return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Model Run is not admitted"));
     if (a->stop.isCancellationRequested() || step.cancel.isCancellationRequested())
@@ -604,7 +699,7 @@ ports::Task ModelDispatch::route(QString id, std::optional<QVector<SkillRouteCho
         call->offered.insert("skill");
     }
     // Buffer any direct text until the model has finished and the response branch is known.
-    call->routeResult = [a, choosing, stop, delta = std::move(delta)](ModelResult& result) {
+    call->finalizeResult = [a, choosing, stop, delta = std::move(delta)](ModelResult& result) {
         using R = pr::Result<void>;
         if (!a->routing.stillAvailable() || a->released || a->stop.isCancellationRequested() || stop.isCancellationRequested())
             return R::failure(pr::makeError(pr::ErrorCode::OperationCancelled, "Skill routing owner retired"));

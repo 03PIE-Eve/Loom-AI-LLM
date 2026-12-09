@@ -1,6 +1,7 @@
 #pragma once
 
 #include "skill_route.hpp"
+#include <loom_ai/conversation_goal.hpp>
 #include <loom_ai/material_source.hpp>
 #include <loom_ai/workflow_material.hpp>
 #include <loom_ai/action_receipts.hpp>
@@ -13,7 +14,8 @@
 namespace loom_ai {
 
 class ModelDispatch final : public QObject, public ports::ModelPort, public ports::MaterialSourcePort, public ports::PlanningPort,
-                            public ports::DelegatedReviewPort, public ports::SkillModelPort, public ports::SkillRoutingPort {
+                            public ports::DelegatedReviewPort, public ports::SkillModelPort, public ports::SkillRoutingPort,
+                            public ports::GoalModelPort {
 public:
     using Runner = std::function<ModelResult(const ModelRequest&, const Cancelled&, const TextDelta&)>;
     explicit ModelDispatch(QObject* parent = nullptr);
@@ -29,6 +31,9 @@ public:
     void admit(const QString& runId, ModelRequest baseline, QVector<ports::Material> materials,
                QSet<QString> remotelyPermitted, plugin_runtime::CancellationToken stop, QString presetId = {}, WorkflowTask task = {},
                std::function<bool()> skillAvailable = {}, SkillRoutingAdmission routing = {});
+    bool admitGoal(ports::GoalRoundId id, ModelConfig config, QString objective, QStringList previousReports,
+                   plugin_runtime::CancellationToken stop);
+    bool matchesGoalReply(const ports::GoalRoundId&, const ports::GoalRoundReply&) const;
     void release(const QString& runId);
     ModelUsage usage(const QString& runId) const;
     bool matchesRoutedAnswer(const QString& runId, const ports::AgentReply&) const;
@@ -50,6 +55,8 @@ public:
                        ports::Delta, std::shared_ptr<ports::ModelReply>) override;
     ports::Task apply(QString runId, QString presetId, QString instructions, plugin_runtime::CancellationToken,
                       ports::Delta, std::shared_ptr<ports::ModelReply>) override;
+    ports::Task evaluate(ports::GoalRoundId, plugin_runtime::CancellationToken,
+                         std::shared_ptr<ports::GoalRoundReply>) override;
     ports::Task shutdown();
 
 private:

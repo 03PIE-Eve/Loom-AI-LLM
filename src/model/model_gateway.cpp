@@ -25,6 +25,8 @@ ModelResult replay(const ModelRequest& request, const Cancelled& stopped, const 
             return failure(QStringLiteral("离线重放需要已有的计划 JSON 示例。生成新计划请使用本机模型。"));
         return {ModelStatus::Completed, {}, last.content, {}};
     }
+    if (request.output == ModelOutput::GoalRound)
+        return failure(QStringLiteral("会话目标需要支持结构化输出的本机模型。"));
     if (last.role == "user" && !request.materialIds.isEmpty()) {
         for (const auto& tool : request.tools) {
             if (tool.toObject().value("function").toObject().value("name") == "read_material")
@@ -135,6 +137,14 @@ ModelResult runModel(const ModelRequest& input, const Cancelled& stopped, const 
         payload.insert("response_format", QJsonObject{{"type","json_schema"},
             {"json_schema",QJsonObject{{"name","loom_context_summary"}, {"strict",true}, {"schema",schema}}}});
         payload.insert("max_tokens", 1024);
+    } else if (request.output == ModelOutput::GoalRound) {
+        const QJsonObject disposition{{"type", "string"}, {"enum", QJsonArray{"continue", "complete", "blocked"}}};
+        const QJsonObject fields{{"report", QJsonObject{{"type", "string"}}}, {"disposition", disposition}};
+        const QJsonObject schema{{"type", "object"}, {"additionalProperties", false},
+            {"required", QJsonArray{"report", "disposition"}}, {"properties", fields}};
+        payload.insert("response_format", QJsonObject{{"type", "json_schema"},
+            {"json_schema", QJsonObject{{"name", "loom_goal_round"}, {"strict", true}, {"schema", schema}}}});
+        payload.insert("max_tokens", 2048);
     }
     return detail::streamVllm(request.config.endpoint, QJsonDocument(payload).toJson(QJsonDocument::Compact), stopped, delta);
 }
