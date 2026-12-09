@@ -18,8 +18,8 @@ pr::Task<void> status(const pr::Result<void>& result)
 }
 
 template<class Port, class Connection>
-pr::Result<void> mountWorkspacePort(const pr::Context& root, const std::shared_ptr<SessionController>& session,
-                                   const char* key, Connection& (SessionController::*member)())
+pr::Result<void> mountConnection(const pr::Context& root, const std::shared_ptr<SessionController>& session,
+                                const char* key, Connection& (SessionController::*member)())
 {
     pr::Runtime child([session, key, member](pr::Context context) {
         auto route = context.consume<Port>({key});
@@ -49,6 +49,13 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     }, {}, {pr::ServiceOutput::of<ModelPort>({modelKey}), pr::ServiceOutput::of<MaterialSourcePort>({materialSourceKey})});
     auto modelChild = root.inject(model);
     if (!modelChild.hasValue()) return pr::Result<void>::failure(modelChild.error());
+
+    pr::Runtime goalModel([session](pr::Context context) {
+        auto port = context.provide<GoalModelPort>({goalModelKey}, session->model());
+        return port.hasValue() ? pr::completedTask() : pr::failedTask(port.error());
+    }, {}, {pr::ServiceOutput::of<GoalModelPort>({goalModelKey})});
+    auto goalModelChild = root.inject(goalModel);
+    if (!goalModelChild.hasValue()) return pr::Result<void>::failure(goalModelChild.error());
 
     pr::Runtime skill([session](pr::Context context) {
         auto port = context.provide<SkillModelPort>({skillModelKey}, session->model());
@@ -97,14 +104,16 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     auto planChild = root.inject(planning);
     if (!planChild.hasValue()) return pr::Result<void>::failure(planChild.error());
 
-    const auto files = mountWorkspacePort<WorkspaceFilesPort>(root, session, workspaceFilesKey, &SessionController::files);
+    const auto files = mountConnection<WorkspaceFilesPort>(root, session, workspaceFilesKey, &SessionController::files);
     if (!files.hasValue()) return files;
-    const auto search = mountWorkspacePort<WorkspaceSearchPort>(root, session, workspaceSearchKey, &SessionController::fileSearch);
+    const auto search = mountConnection<WorkspaceSearchPort>(root, session, workspaceSearchKey, &SessionController::fileSearch);
     if (!search.hasValue()) return search;
-    const auto reviewFiles = mountWorkspacePort<WorkspaceReviewPort>(root, session, workspaceReviewKey, &SessionController::fileReview);
+    const auto reviewFiles = mountConnection<WorkspaceReviewPort>(root, session, workspaceReviewKey, &SessionController::fileReview);
     if (!reviewFiles.hasValue()) return reviewFiles;
-    const auto media = mountWorkspacePort<WorkspaceMediaPort>(root, session, workspaceMediaKey, &SessionController::fileMedia);
+    const auto media = mountConnection<WorkspaceMediaPort>(root, session, workspaceMediaKey, &SessionController::fileMedia);
     if (!media.hasValue()) return media;
+    const auto goals = mountConnection<GoalRoundPort>(root, session, goalRoundKey, &SessionController::goalAgent);
+    if (!goals.hasValue()) return goals;
 
     pr::Runtime connection([session](pr::Context context) {
         auto route = context.consume<AgentPort>({agentKey});
