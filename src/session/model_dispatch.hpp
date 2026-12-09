@@ -17,7 +17,7 @@ namespace loom_ai {
 class ModelDispatch final : public QObject, public ports::ModelPort, public ports::MaterialSourcePort, public ports::PlanningPort,
                             public ports::DelegatedReviewPort, public ports::SkillModelPort, public ports::SkillRoutingPort,
                             public ports::GoalModelPort, public ports::WorkspaceSearchAuthorizationPort,
-                            public ports::WorkspaceQueryAuthorizationPort {
+                            public ports::WorkspaceQueryAuthorizationPort, public ports::WorkspaceReadAuthorizationPort {
 public:
     using Runner = std::function<ModelResult(const ModelRequest&, const Cancelled&, const TextDelta&)>;
     explicit ModelDispatch(QObject* parent = nullptr);
@@ -38,7 +38,7 @@ public:
     bool matchesGoalReply(const ports::GoalRoundId&, const ports::GoalRoundReply&) const;
     bool admitWorkspaceSearch(QString runId, ModelRequest baseline, ports::WorkspaceSearchScope scope,
                               plugin_runtime::CancellationToken stop, std::function<bool()> scopeCurrent,
-                              std::function<bool()> patternsCurrent = {});
+                              std::function<bool()> patternsCurrent = {}, std::function<bool()> readCurrent = {});
     bool approveWorkspaceSearch(const QString& runId, const QString& actionId, bool allow);
     QString workspaceSearchApprovalLabel(const QString& runId, const QString& actionId) const;
     std::optional<WorkspaceSearchResult> workspaceSearchResult(const QString& runId) const;
@@ -61,6 +61,10 @@ public:
     plugin_runtime::Result<ports::WorkspaceSearchScope> checkout(const ports::WorkspaceQueryAction&, const QString& ticket) override;
     plugin_runtime::Result<void> complete(const ports::WorkspaceQueryReceipt&, const QString& ticket, const ports::WorkspaceQueryResult&) override;
     void discard(const ports::WorkspaceQueryAction&, const QString& ticket) override;
+    plugin_runtime::Result<ports::WorkspaceReadTicket> prepare(const ports::WorkspaceReadAction&) override;
+    plugin_runtime::Result<ports::WorkspaceReadSelection> checkout(const ports::WorkspaceReadAction&, const QString& ticket) override;
+    plugin_runtime::Result<void> complete(const ports::WorkspaceReadReceipt&, const QString& ticket, const ports::WorkspaceText&) override;
+    void discard(const ports::WorkspaceReadAction&, const QString& ticket) override;
     ports::Task generate(ports::ModelStep step, ports::Delta delta,
                          std::shared_ptr<ports::ModelReply> output) override;
     ports::Task plan(const QString& runId, plugin_runtime::CancellationToken cancel, std::shared_ptr<ports::PlanReply>) override;

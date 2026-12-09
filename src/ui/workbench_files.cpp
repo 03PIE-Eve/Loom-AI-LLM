@@ -10,6 +10,13 @@ namespace loom::ai::ui {
 void WorkbenchView::attachWorkspaceBrowser(files::WorkspaceBrowserPort& source, plugin_runtime::CancellationToken lifetime)
 {
     const bool wasOpen = contributedBrowser_ ? !contributedBrowser_->widget().isHidden() : !fileBrowser_->isHidden();
+    const auto scopeRevision = fileScope_.revision;
+    const auto conversation = activeId_;
+    // The real Files panel can mount after a saved result already started a fallback preview.
+    const auto& legacyRoot = fileBrowser_->root();
+    const auto preview = !contributedBrowser_ && wasOpen && fileScope_.available &&
+        fileBrowser_->workspace() == fileScope_.workspaceId && legacyRoot.path == fileScope_.root.path &&
+        legacyRoot.identity == fileScope_.root.identity ? fileBrowser_->searchPreview() : std::nullopt;
     detachWorkspaceBrowser();
     if (lifetime.isCancellationRequested()) return;
     const auto epoch = browserEpoch_;
@@ -46,7 +53,12 @@ void WorkbenchView::attachWorkspaceBrowser(files::WorkspaceBrowserPort& source, 
     contributedBrowser_ = std::move(browser);
     widget->installEventFilter(this);
     contributedBrowser_->setScope(fileScope_);
-    if (wasOpen) showFiles();
+    if (wasOpen) {
+        showFiles();
+        if (preview && contributedBrowser_ && !contributedBrowserLifetime_.isCancellationRequested() &&
+            fileScope_.available && fileScope_.revision == scopeRevision && activeId_ == conversation)
+            contributedBrowser_->open(preview->target, preview->literalQuery);
+    }
     updateControls();
 }
 

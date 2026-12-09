@@ -5,6 +5,7 @@
 #include <atomic>
 #include <cstdio>
 #include <stdexcept>
+#include <type_traits>
 
 namespace {
 using namespace loom_ai;
@@ -234,6 +235,155 @@ void testPattern(WorkspaceQuerySpec query, const QString& rawArguments, Workspac
           "Duplicate JSON keys were accepted for a typed tool");
     check(completed(model.shutdown()), "Pattern model owner did not drain");
 }
+
+enum class ReadCase { Approved, Declined, Retired, WrongFile, SearchOnly };
+
+void testRead(ReadCase scenario, bool glob = false, bool reuseWireId = false)
+{
+    const WorkspaceSearchScope scope{"group", {"C:/PRIVATE_ROOT", "root-id"}, "allowed"};
+    const WorkspaceSearchAction search{"read-run", "step-1-action-1", "wire-search", "literal-a", "match"};
+    const WorkspaceQueryAction paths{search.runId, search.actionId, search.wireCallId, "glob-a", {WorkspaceQueryKind::Glob, "*.txt", {}}};
+    const WorkspaceReadAction read{search.runId, "step-2-action-1", reuseWireId ? search.wireCallId : QStringLiteral("wire-read"),
+        "read-a", "allowed/note.txt"};
+    const auto text = QStringLiteral("earlier line\r\nmatch \u4E2D\U0001F9F5 ") + QStringLiteral("\u4E2D\U0001F9F5").repeated(1300);
+    const WorkspaceText file{text.toUtf8(), sha(text.toUtf8())};
+    const WorkspaceMatches matches{{{read.relativeFile, 2, "match", file.sha256}}, 0, false};
+    const WorkspaceQueryResult discovered{{{read.relativeFile, 1}}, {}, 0, false};
+    const WorkspaceReadSelection expected{scope, read.relativeFile, glob ? QByteArray{} : file.sha256, glob ? 1 : 2};
+    const auto found = glob ? workspaceQueryToolBody(paths.query.kind, discovered) : workspaceSearchToolBody(matches);
+    const auto projected = workspaceReadToolBody(expected, file);
+    check(projected.has_value() && projected->size() <= maxWorkspaceToolResultBytes && projected->contains("\xE4\xB8\xAD") &&
+          projected->contains("\xF0\x9F\xA7\xB5") && projected->contains("\"truncated\":true") &&
+          projected->contains("earlier line") == glob, "UTF-8 read projection did not stay in the approved line range and budget");
+    const ToolDescription readTool{workspaceReadToolName, read.generation,
+        {{"name", workspaceReadToolName}, {"description", "PRIVATE_PROVIDER_SCHEMA"}}};
+    const ToolDescription firstTool = glob ? workspaceQueryToolDescription(paths.query.kind, paths.generation) :
+        ToolDescription{workspaceSearchToolName, search.generation, {{"name", workspaceSearchToolName}}};
+    const auto readFile = scenario == ReadCase::WrongFile ? QStringLiteral("allowed/other.txt") : read.relativeFile;
+    const QJsonArray searchCalls{call(search.wireCallId, firstTool.name, glob ? R"({"pattern":"*.txt"})" : R"({"query":"match"})")};
+    const QJsonArray readCalls{call(read.wireCallId, workspaceReadToolName,
+        QString::fromUtf8(QJsonDocument(QJsonObject{{"file", readFile}}).toJson(QJsonDocument::Compact)))};
+    const auto addExchange = [](QJsonArray& messages, const QJsonArray& calls, const QString& wire, const QByteArray& body) {
+        messages.append(QJsonObject{{"role", "assistant"}, {"content", QString{}}, {"tool_calls", calls}});
+        messages.append(QJsonObject{{"role", "tool"}, {"tool_call_id", wire}, {"content", QString::fromUtf8(body)}});
+    };
+
+    std::atomic_int requests{0};
+    ModelDispatch model([&](const ModelRequest& request, const Cancelled&, const TextDelta&) {
+        const auto step = ++requests;
+        check(request.approvedEndpoint == defaultVllmEndpoint() && request.materials.isEmpty() && request.materialIds.isEmpty(),
+              "Read widened the endpoint or material scope");
+        if (step == 1) {
+            check(request.tools.size() == 1 && request.messages.size() == 2, "Read tool leaked into initial search");
+            return ModelResult{ModelStatus::Completed, {}, {}, searchCalls};
+        }
+        if (step == 2) {
+            check(request.messages.size() == 4 && request.messages.back().content.toUtf8() == found &&
+                  !request.messages.back().content.contains("PRIVATE"), "Read proposal did not use the verified search result");
+            if (scenario == ReadCase::SearchOnly) {
+                check(request.tools.isEmpty(), "Retired optional read provider was still offered");
+                return ModelResult{ModelStatus::Completed, {}, "Search answer", {}};
+            }
+            check(request.tools.size() == 1 && request.tools.at(0).toObject().value("function").toObject() ==
+                  workspaceReadToolDescription(read.generation).function &&
+                  !QJsonDocument(request.tools).toJson().contains("PRIVATE"), "The gateway trusted a modified read descriptor");
+            return ModelResult{ModelStatus::Completed, {}, {}, readCalls};
+        }
+        check(step == 3 && request.tools.isEmpty() && request.messages.size() == 6 &&
+              request.messages.at(3).content.toUtf8() == found && request.messages.last().toolCallId == read.wireCallId &&
+              request.messages.last().content.toUtf8() == *projected, "The final model request changed a verified tool result");
+        return ModelResult{ModelStatus::Completed, {}, "Read answer", {}};
+    }, nullptr);
+    ModelRequest baseline;
+    baseline.config = {ModelProvider::Vllm, "local", defaultVllmEndpoint()};
+    baseline.approvedEndpoint = baseline.config.endpoint;
+    baseline.messages = {{"user", "Find and read the document"}};
+    bool available = true;
+    auto output = std::make_shared<ModelReply>();
+    check(model.admitWorkspaceSearch(search.runId, baseline, scope, {}, [] { return true; },
+                                    [] { return true; }, [&] { return available; }) &&
+          completed(model.generate({search.runId, {}, {firstTool}, {}}, {}, output)),
+          "Search and read run could not start");
+    const auto acceptSearch = [&](const auto& action, const auto& results) {
+        const auto ticket = model.prepare(action);
+        using Action = std::decay_t<decltype(action)>;
+        using Receipt = std::conditional_t<std::is_same_v<Action, WorkspaceQueryAction>, WorkspaceQueryReceipt, WorkspaceSearchReceipt>;
+        check(ticket.hasValue() && model.approveWorkspaceSearch(action.runId, action.actionId, true) &&
+              model.checkout(action, ticket.value().id).hasValue() &&
+              model.complete(Receipt{action, ticket.value().scopeSha256, sha(found)}, ticket.value().id, results).hasValue(),
+              "Read precondition could not settle an authorized search");
+    };
+    if (glob) acceptSearch(paths, discovered);
+    else acceptSearch(search, matches);
+    check(!model.prepare(read).hasValue(), "A search receipt replaced the read model call");
+
+    QJsonArray continuation;
+    addExchange(continuation, searchCalls, search.wireCallId, found);
+    if (scenario == ReadCase::SearchOnly) available = false;
+    const auto second = completed(model.generate({search.runId, continuation, {readTool}, {}}, {}, output));
+    check(requests == 2 && second == (scenario != ReadCase::WrongFile), "Read selection escaped the same-run search results");
+    if (scenario == ReadCase::WrongFile) {
+        check(!model.prepare(read).hasValue(), "An unlisted path created a valid read reservation");
+        return;
+    }
+    if (scenario == ReadCase::SearchOnly) {
+        check(model.workspaceSearchResult(search.runId).has_value(), "Search-only answer lost the existing result card");
+        return;
+    }
+
+    auto wrong = read;
+    wrong.relativeFile = "allowed/other.txt";
+    check(!model.prepare(wrong).hasValue(), "Different file was reserved");
+    wrong = read;
+    wrong.wireCallId = "forged-wire-id";
+    check(!model.prepare(wrong).hasValue(), "A different raw call id was accepted for a read");
+    wrong = read;
+    wrong.actionId = search.actionId;
+    check(!model.prepare(wrong).hasValue(), "The search action id was reused for a read");
+    const auto reservation = model.prepare(read);
+    check(reservation.hasValue(), "Verified read request was not reserved");
+    const auto ticket = reservation.value();
+    const auto label = model.workspaceSearchApprovalLabel(read.runId, read.actionId);
+    check(label.contains(read.relativeFile) && label.contains(defaultVllmEndpoint().toString()) &&
+          !label.contains("PRIVATE") && ticket.selectionSha256 == workspaceReadSelectionDigest(expected) &&
+          !model.prepare(read).hasValue() && !model.checkout(read, ticket.id).hasValue(),
+          "Read approval failed to identify file, endpoint or one-use reservation");
+    check(!model.approveWorkspaceSearch(read.runId, search.actionId, true), "Old search approval unlocked file read");
+    check(model.approveWorkspaceSearch(read.runId, read.actionId, scenario != ReadCase::Declined),
+          "Read decision was not applied");
+    if (scenario == ReadCase::Declined) {
+        check(!model.checkout(read, ticket.id).hasValue() && requests == 2, "Declined file was read");
+        return;
+    }
+
+    const auto checkout = model.checkout(read, ticket.id);
+    check(checkout.hasValue() && checkout.value().expectedSha256 == expected.expectedSha256 &&
+          checkout.value().firstLine == expected.firstLine && !model.checkout(read, ticket.id).hasValue(),
+          "Read checkout did not fix the discovered file and initial line");
+    const WorkspaceReadReceipt receipt{read, ticket.selectionSha256, file.sha256, sha(*projected)};
+    if (!glob) {
+        const WorkspaceText changed{"different UTF-8 bytes", sha("different UTF-8 bytes")};
+        check(!workspaceReadToolBody(checkout.value(), changed).has_value() &&
+              !model.complete({read, ticket.selectionSha256, changed.sha256, receipt.resultSha256}, ticket.id, changed).hasValue(),
+              "Changed snapshot was allowed for a digest-bound text match");
+    }
+    auto forged = receipt;
+    forged.resultSha256 = sha(*projected + 'x');
+    check(!model.complete(forged, ticket.id, file).hasValue() && model.complete(receipt, ticket.id, file).hasValue(),
+          "Read receipt was not bound to exact projected content");
+    auto modified = continuation;
+    addExchange(modified, readCalls, read.wireCallId, *projected + 'x');
+    check(!completed(model.generate({read.runId, modified, {}, {}}, {}, output)) && requests == 2,
+          "Forged workspace read reached the model");
+    addExchange(continuation, readCalls, read.wireCallId, *projected);
+    if (scenario == ReadCase::Retired) available = false;
+    const auto final = completed(model.generate({read.runId, continuation, {}, {}}, {}, output));
+    check(final == (scenario == ReadCase::Approved) && requests == (final ? 3 : 2), "Read retirement or final result validation failed");
+    if (final)
+        check(glob ? model.workspaceQueryResult(read.runId).has_value() : model.workspaceSearchResult(read.runId).has_value(),
+              "Final read answer discarded its original search card");
+}
+
 }
 
 int main(int argc, char** argv)
@@ -246,6 +396,13 @@ int main(int argc, char** argv)
         testPattern({WorkspaceQueryKind::Regex, "word[0-9]+", "**/*.txt"},
                     QStringLiteral(R"({"pattern":"word[0-9]+","include":"**/*.txt"})"),
                     {{}, {{{"allowed/note.txt", 4, "match word12", QByteArray(64, 'a')}, 6, 6}}, 0, false});
+        testRead(ReadCase::Approved);
+        testRead(ReadCase::Approved, true);
+        testRead(ReadCase::Approved, false, true);
+        testRead(ReadCase::Declined);
+        testRead(ReadCase::Retired);
+        testRead(ReadCase::WrongFile);
+        testRead(ReadCase::SearchOnly);
         return 0;
     }
     catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }

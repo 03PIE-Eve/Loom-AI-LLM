@@ -9,6 +9,7 @@ WorkspaceSearchConnection::WorkspaceSearchConnection(std::function<void()> chang
 
 bool WorkspaceSearchConnection::available() const { return literal_.available(); }
 bool WorkspaceSearchConnection::queryAvailable() const { return query_.available(); }
+bool WorkspaceSearchConnection::readAvailable() const { return read_.available(); }
 
 void WorkspaceSearchConnection::attach(pr::ServiceRef<ports::WorkspaceSearchPort> ref, pr::CancellationToken lifetime)
 {
@@ -26,6 +27,13 @@ void WorkspaceSearchConnection::attach(pr::ServiceRef<ports::WorkspaceQueryPort>
     changed_();
 }
 
+void WorkspaceSearchConnection::attach(pr::ServiceRef<ports::WorkspaceReadToolPort> ref, pr::CancellationToken lifetime)
+{
+    read_.ref = std::move(ref);
+    read_.lifetime = lifetime;
+    changed_();
+}
+
 void WorkspaceSearchConnection::detach()
 {
     literal_.cancel();
@@ -37,6 +45,12 @@ void WorkspaceSearchConnection::detachQuery()
 {
     query_.cancel();
     query_.ref.reset();
+    changed_();
+}
+
+void WorkspaceSearchConnection::detachRead()
+{
+    read_.ref.reset();
     changed_();
 }
 

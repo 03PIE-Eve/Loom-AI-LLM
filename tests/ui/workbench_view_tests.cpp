@@ -594,6 +594,7 @@ public:
 
     std::unique_ptr<files::WorkspaceBrowserPanel> create(files::WorkspaceBrowserCallbacks events) override
     {
+        if (beforeCreate) beforeCreate();
         auto mount = std::make_unique<Panel>(*this, std::move(events));
         panel = mount.get();
         return mount;
@@ -601,6 +602,7 @@ public:
 
     Panel* panel = nullptr;
     int destroyed = 0;
+    std::function<void()> beforeCreate;
 };
 
 void contributedBrowserLifecycle()
@@ -700,6 +702,61 @@ void contributedBrowserLifecycle()
             "closing the workbench retained the provider's panel");
 }
 
+void coldSearchPreviewHandoff()
+{
+    const files::WorkspaceRoot root{"C:/workspace", "root-identity"};
+    const files::WorkspaceSearchScope scope{"workspace", root, "chosen"};
+    const QByteArray digest(64, 'b');
+    const files::WorkspaceMatch line{"chosen/proof.txt", 2, {}, digest};
+    const auto openThenMount = [&](const QString& metadata, bool changeRoot = false) {
+        require(!metadata.isEmpty(), "invalid cold-search result fixture");
+        BrowserProvider provider;
+        WorkbenchView view;
+        view.show();
+        view.setHistoryRequired(false);
+        view.setSessions({{"session", "Project"}}, "session");
+        view.setFileScope(scope.workspaceId, root, true);
+        view.setWorkspaceSearchScope({scope.workspaceId, root, {}});
+        Message report{Message::Kind::Assistant, "result"};
+        report.runId = "run";
+        report.workspaceSearch = metadata;
+        view.setTranscript({report}, {});
+        item<QPushButton>(view, "loomAiOpenWorkspaceSearchResults")->click();
+        auto* dialog = item<QDialog>(view, "loomAiWorkspaceSearchResults");
+        item<QPushButton>(*dialog, "loomAiOpenWorkspaceSearchMatch")->click();
+        require(view.fileBrowser()->isVisible(), "opening the saved result did not start a legacy preview");
+
+        if (changeRoot) provider.beforeCreate = [&] {
+            view.setFileScope(scope.workspaceId, {root.path, "changed-root"}, true);
+        };
+        view.attachWorkspaceBrowser(provider, {});
+        require(provider.panel && provider.panel->widget().isVisible() && view.fileBrowser()->isHidden(),
+                "mount did not replace the visible fallback browser");
+        return std::make_pair(provider.panel->opened, provider.panel->query);
+    };
+
+    files::WorkspaceQueryResult paths;
+    paths.paths.append({line.relativeFile, 1234});
+    const auto glob = workspaceQueryMetadata(scope, {files::WorkspaceQueryKind::Glob, "*.txt", {}}, paths);
+    const auto openedPath = openThenMount(glob);
+    const auto* path = openedPath.first ? std::get_if<files::WorkspacePathMatch>(&*openedPath.first) : nullptr;
+    require(path && path->relativeFile == line.relativeFile, "mount lost the pending Glob path preview");
+    require(!openThenMount(glob, true).first, "mount replayed a result after the workspace root changed");
+
+    files::WorkspaceQueryResult matches;
+    matches.matches.append({line, 2, 5});
+    const auto openedRegex = openThenMount(workspaceQueryMetadata(scope, {files::WorkspaceQueryKind::Regex, "pr..f", "*.txt"}, matches));
+    const auto* regex = openedRegex.first ? std::get_if<files::WorkspaceRegexMatch>(&*openedRegex.first) : nullptr;
+    require(regex && regex->match.relativeFile == line.relativeFile && regex->match.line == line.line &&
+            regex->match.sha256 == digest && regex->column == 2 && regex->length == 5,
+            "mount lost the pending Regex digest or UTF-16 range");
+
+    const auto openedLiteral = openThenMount(workspaceSearchMetadata(scope, "proof", {{line}, 0, false}));
+    const auto* literal = openedLiteral.first ? std::get_if<files::WorkspaceMatch>(&*openedLiteral.first) : nullptr;
+    require(literal && literal->relativeFile == line.relativeFile && literal->line == line.line && literal->sha256 == digest &&
+            openedLiteral.second == "proof", "mount lost the pending literal hit or query");
+}
+
 void contributedBrowserSearchResults()
 {
     BrowserProvider provider;
@@ -796,6 +853,7 @@ int main(int argc, char* argv[])
     workspaceAgentPatternResults();
     contributedBrowserLifecycle();
     contributedBrowserSearchResults();
+    coldSearchPreviewHandoff();
     std::cout << "workbench interactions passed\n";
     return EXIT_SUCCESS;
 }

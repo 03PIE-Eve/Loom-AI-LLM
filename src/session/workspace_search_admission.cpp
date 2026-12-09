@@ -16,6 +16,11 @@ template<class T> pr::Result<T> rejected()
     return pr::Result<T>::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "Workspace search is outside the approved action"));
 }
 
+template<class T> pr::Result<T> rejectedRead()
+{
+    return pr::Result<T>::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "Workspace read is outside the approved action"));
+}
+
 QString issuedQuery(const QJsonObject& call)
 {
     const auto function = call.value("function").toObject();
@@ -46,6 +51,19 @@ std::optional<WireSearch> wireSearch(const QJsonObject& call)
     const auto query = workspaceQueryToolArguments(tool, fn.value("arguments").toString());
     if (!query) return {};
     return WireSearch{id, tool, query->pattern, query->include};
+}
+
+struct WireRead {
+    QString id, file;
+};
+
+std::optional<WireRead> wireRead(const QJsonObject& call)
+{
+    const auto function = call.value("function").toObject();
+    const auto id = call.value("id").toString();
+    if (call.value("type") != "function" || function.value("name") != workspaceReadToolName || id.isEmpty()) return {};
+    const auto file = workspaceReadToolArguments(function.value("arguments").toString());
+    return file ? std::optional<WireRead>{WireRead{id, *file}} : std::nullopt;
 }
 
 bool relativePath(const QString& path)
@@ -83,8 +101,9 @@ QString scopePrefix(const WorkspaceSearchScope& scope)
 }
 
 WorkspaceSearchAdmission::WorkspaceSearchAdmission(WorkspaceSearchScope scope, std::function<bool()> current,
-                                                   std::function<bool()> patternsCurrent)
-    : scope_(std::move(scope)), current_(std::move(current)), patternsCurrent_(std::move(patternsCurrent)) {}
+                                                   std::function<bool()> patternsCurrent, std::function<bool()> readCurrent)
+    : scope_(std::move(scope)), current_(std::move(current)), patternsCurrent_(std::move(patternsCurrent)),
+      readCurrent_(std::move(readCurrent)) {}
 
 bool WorkspaceSearchAdmission::Action::operator==(const Action& other) const
 {
@@ -113,14 +132,31 @@ bool WorkspaceSearchAdmission::patternsAvailable() const { return patternsCurren
 
 bool WorkspaceSearchAdmission::current() const
 {
-    return current_ && current_() && (action_.tool.isEmpty() || action_.tool == workspaceSearchToolName || patternsAvailable());
+    return current_ && current_() && (action_.tool.isEmpty() || action_.tool == workspaceSearchToolName || patternsAvailable()) &&
+        (!read_ || readAvailable());
+}
+
+bool WorkspaceSearchAdmission::omitOptionalReadOffer() const
+{
+    return stage_ == Stage::Receipted && (!readAvailable() || !hasDiscoveredFiles());
 }
 
 bool WorkspaceSearchAdmission::beginModelCall(const QVector<ToolDescription>& tools, bool followup)
 {
     if (!current()) return false;
     if (followup) {
-        if (!tools.isEmpty() || stage_ != Stage::Receipted) return false;
+        if (stage_ == Stage::ReadReceipted) {
+            if (!tools.isEmpty()) return false;
+            stage_ = Stage::FinishingRead;
+            return true;
+        }
+        if (stage_ != Stage::Receipted || tools.size() > 1) return false;
+        if (!tools.isEmpty()) {
+            const auto& readTool = tools.front();
+            if (!readAvailable() || !hasDiscoveredFiles() || readTool.name != workspaceReadToolName ||
+                readTool.function.value("name") != workspaceReadToolName || readTool.generation.isEmpty()) return false;
+            readGeneration_ = readTool.generation;
+        }
         stage_ = Stage::FollowingUp;
         return true;
     }
@@ -136,23 +172,32 @@ bool WorkspaceSearchAdmission::beginModelCall(const QVector<ToolDescription>& to
     return true;
 }
 
-void WorkspaceSearchAdmission::finishModelCall()
+void WorkspaceSearchAdmission::finishModelCall(const QJsonArray& calls)
 {
-    if (stage_ == Stage::FollowingUp) stage_ = Stage::Replied;
+    if (stage_ == Stage::FollowingUp) stage_ = calls.isEmpty() ? Stage::Replied : Stage::ReadOffered;
+    if (stage_ == Stage::FinishingRead) stage_ = Stage::Replied;
 }
 
 bool WorkspaceSearchAdmission::validResponse(const QJsonArray& calls) const
 {
     if (calls.isEmpty()) return true;
-    if (calls.size() != 1 || stage_ != Stage::Offered) return false;
+    if (calls.size() != 1) return false;
+    if (stage_ == Stage::FollowingUp) {
+        if (readGeneration_.isEmpty() || !readAvailable()) return false;
+        const auto read = wireRead(calls.first().toObject());
+        return read && selectFile(read->file).has_value();
+    }
+    if (stage_ != Stage::Offered) return false;
     const auto query = wireSearch(calls.first().toObject());
     return query && generations_.contains(query->tool) && (query->tool == workspaceSearchToolName || patternsAvailable());
 }
 
 bool WorkspaceSearchAdmission::verifyContinuation(const QString& tool, const QString& wireId, const QString& body) const
 {
-    return current() && stage_ == Stage::Receipted && tool == action_.tool && wireId == action_.wire &&
-        body.size() <= maxWorkspaceToolResultBytes && sha(body.toUtf8()) == resultDigest_;
+    if (!current() || body.size() > maxWorkspaceToolResultBytes) return false;
+    if (stage_ == Stage::ReadReceipted && read_)
+        return tool == workspaceReadToolName && wireId == read_->action.wireCallId && sha(body.toUtf8()) == read_->resultDigest;
+    return stage_ == Stage::Receipted && tool == action_.tool && wireId == action_.wire && sha(body.toUtf8()) == resultDigest_;
 }
 
 std::optional<WorkspaceSearchResult> WorkspaceSearchAdmission::result() const
@@ -207,7 +252,14 @@ bool WorkspaceSearchAdmission::revocable() const
 
 bool WorkspaceSearchAdmission::approve(const QString& actionId, bool allow)
 {
-    if (!current() || ticket_.isEmpty() || actionId != action_.local) return false;
+    if (!current()) return false;
+    if (read_) {
+        if (actionId != read_->action.actionId) return false;
+        if (allow && stage_ == Stage::ReadPrepared) { stage_ = Stage::ReadApproved; return true; }
+        if (!allow && readRevocable()) { stage_ = Stage::Revoked; return true; }
+        return false;
+    }
+    if (ticket_.isEmpty() || actionId != action_.local) return false;
     if (allow && stage_ == Stage::Prepared) { stage_ = Stage::Approved; return true; }
     if (!allow && revocable()) { stage_ = Stage::Revoked; return true; }
     return false;
@@ -215,7 +267,15 @@ bool WorkspaceSearchAdmission::approve(const QString& actionId, bool allow)
 
 QString WorkspaceSearchAdmission::approvalLabel(const QString& actionId, const QString& model, const QString& endpoint) const
 {
-    if (!current() || stage_ != Stage::Prepared || actionId != action_.local) return {};
+    if (!current()) return {};
+    if (stage_ == Stage::ReadPrepared && read_ && actionId == read_->action.actionId) {
+        const auto& selection = read_->selection;
+        const auto content = selection.expectedSha256.isEmpty() ? QObject::tr("将此路径当前的 UTF-8 文本节录发送给此模型。") :
+            QObject::tr("将与搜索命中时的文件摘要一致的 UTF-8 文本节录发送给此模型。");
+        return QObject::tr("文件：%1\n起始行：%2\n模型：%3\n端点：%4\n%5")
+            .arg(selection.relativeFile, QString::number(selection.firstLine), model, endpoint, content);
+    }
+    if (stage_ != Stage::Prepared || actionId != action_.local) return {};
     const auto directory = scope_.relativeDirectory.isEmpty() ? QObject::tr("工作区根目录") : scope_.relativeDirectory;
     if (action_.tool == workspaceSearchToolName)
         return QObject::tr("目录：%1\n查询：%2\n模型：%3\n端点：%4\n将有界的匹配节录发送给此模型。")
@@ -303,6 +363,81 @@ void WorkspaceSearchAdmission::discard(const WorkspaceQueryAction& action, const
 void WorkspaceSearchAdmission::discard(const Action& action, const QString& ticket)
 {
     if (revocable() && matches(action, ticket)) stage_ = Stage::Revoked;
+}
+
+bool WorkspaceSearchAdmission::readAvailable() const { return readCurrent_ && readCurrent_(); }
+
+bool WorkspaceSearchAdmission::readRevocable() const
+{
+    return stage_ == Stage::ReadPrepared || stage_ == Stage::ReadApproved || stage_ == Stage::ReadCheckedOut;
+}
+
+bool WorkspaceSearchAdmission::hasDiscoveredFiles() const
+{
+    if (const auto literal = std::get_if<WorkspaceMatches>(&matches_)) return !literal->matches.isEmpty();
+    if (const auto query = std::get_if<WorkspaceQueryResult>(&matches_)) return !query->paths.isEmpty() || !query->matches.isEmpty();
+    return false;
+}
+
+std::optional<WorkspaceReadSelection> WorkspaceSearchAdmission::selectFile(const QString& file) const
+{
+    if (!validWorkspaceReadPath(file) || !file.startsWith(scopePrefix(scope_))) return {};
+    WorkspaceReadSelection selection{scope_, file, {}, 1};
+    auto accept = [&](const WorkspaceMatch& hit) {
+        if (hit.relativeFile != file) return true;
+        if (!selection.expectedSha256.isEmpty() && selection.expectedSha256 != hit.sha256) return false;
+        if (selection.expectedSha256.isEmpty() || hit.line < selection.firstLine) selection.firstLine = hit.line;
+        selection.expectedSha256 = hit.sha256;
+        return true;
+    };
+    if (const auto literal = std::get_if<WorkspaceMatches>(&matches_)) {
+        for (const auto& match : literal->matches) if (!accept(match)) return {};
+    } else if (const auto query = std::get_if<WorkspaceQueryResult>(&matches_)) {
+        for (const auto& path : query->paths) if (path.relativeFile == file) return selection;
+        for (const auto& hit : query->matches) if (!accept(hit.match)) return {};
+    }
+    return selection.expectedSha256.isEmpty() ? std::nullopt : std::optional<WorkspaceReadSelection>{selection};
+}
+
+pr::Result<WorkspaceReadTicket> WorkspaceSearchAdmission::prepare(const WorkspaceReadAction& action, const QJsonArray& calls)
+{
+    if (!current() || !readAvailable() || stage_ != Stage::ReadOffered || calls.size() != 1 || action.runId != action_.run ||
+        action.actionId.isEmpty() || action.actionId == action_.local || action.generation != readGeneration_)
+        return rejectedRead<WorkspaceReadTicket>();
+    const auto call = wireRead(calls.first().toObject());
+    auto selection = selectFile(action.relativeFile);
+    if (!call || call->id != action.wireCallId || call->file != action.relativeFile || !selection)
+        return rejectedRead<WorkspaceReadTicket>();
+    WorkspaceReadTicket ticket{QUuid::createUuid().toString(QUuid::WithoutBraces), workspaceReadSelectionDigest(*selection)};
+    read_ = Read{action, std::move(*selection), ticket, {}};
+    stage_ = Stage::ReadPrepared;
+    return pr::Result<WorkspaceReadTicket>::success(std::move(ticket));
+}
+
+pr::Result<WorkspaceReadSelection> WorkspaceSearchAdmission::checkout(const WorkspaceReadAction& action, const QString& ticket)
+{
+    if (!current() || stage_ != Stage::ReadApproved || !read_ || !(read_->action == action) || ticket != read_->ticket.id)
+        return rejectedRead<WorkspaceReadSelection>();
+    stage_ = Stage::ReadCheckedOut;
+    return pr::Result<WorkspaceReadSelection>::success(read_->selection);
+}
+
+pr::Result<void> WorkspaceSearchAdmission::complete(const WorkspaceReadReceipt& receipt, const QString& ticket,
+                                                     const WorkspaceText& snapshot)
+{
+    if (!current() || stage_ != Stage::ReadCheckedOut || !read_ || !(read_->action == receipt.action) ||
+        ticket != read_->ticket.id || receipt.selectionSha256 != read_->ticket.selectionSha256 || receipt.fileSha256 != snapshot.sha256)
+        return rejectedRead<void>();
+    const auto body = workspaceReadToolBody(read_->selection, snapshot);
+    if (!body || sha(*body) != receipt.resultSha256) return rejectedRead<void>();
+    read_->resultDigest = receipt.resultSha256;
+    stage_ = Stage::ReadReceipted;
+    return pr::Result<void>::success();
+}
+
+void WorkspaceSearchAdmission::discard(const WorkspaceReadAction& action, const QString& ticket)
+{
+    if (readRevocable() && read_ && read_->action == action && ticket == read_->ticket.id) stage_ = Stage::Revoked;
 }
 
 } // namespace loom_ai
