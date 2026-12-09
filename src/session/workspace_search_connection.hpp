@@ -17,6 +17,7 @@ public:
     bool available() const;
     bool queryAvailable() const;
     plugin_runtime::CancellationToken lifetime() const { return literal_.lifetime; }
+    plugin_runtime::CancellationToken queryLifetime() const { return query_.lifetime; }
     bool busy() const { return pending_ != 0; }
 private:
     template<class Port> struct Binding {

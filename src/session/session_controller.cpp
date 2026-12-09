@@ -54,6 +54,7 @@ struct SessionController::Run {
     WorkspaceReviewConnection::Job review;
     ports::WorkspaceSearchScope searchScope;
     pr::CancellationToken searchFilesBinding, searchBinding, searchAgentBinding;
+    std::optional<pr::CancellationToken> searchPatternBinding;
     QString searchMetadata;
     CatalogFilter originFilter;
     ModelDispatch::WorkflowTask workflow;
@@ -379,12 +380,13 @@ void SessionController::submit(const QString& text, const QString& path, bool up
         run->searchFilesBinding = files_.lifetime();
         run->searchBinding = fileSearch_.lifetime();
         run->searchAgentBinding = agentLifetime_;
+        if (fileSearch_.queryAvailable()) run->searchPatternBinding = fileSearch_.queryLifetime();
         const auto owner = before.isEmpty() ? run->input.workspaceId : selectedWorkspaceId_;
         if (run->searchScope.workspaceId != owner || !workspaceSearchCurrent(*run))
             return reject(tr("请先选择已关联、可检索的工作区目录及本机模型"));
         const auto& scope = run->searchScope;
         ui::askSendScope(page_, this, ui::SendScope::WorkspaceSearch,
-            tr("目录：%1\n子目录：%2\n模型：%3\n端点：%4\n先发送本轮消息。模型提出查询后，须批准才能检索并向同一模型发送匹配节录。")
+            tr("目录：%1\n子目录：%2\n模型：%3\n端点：%4\n先发送本轮消息。模型提出查询后，须批准才能检索并向同一模型发送匹配结果。")
                 .arg(scope.root.path, scope.relativeDirectory.isEmpty() ? tr("整个目录") : scope.relativeDirectory,
                      run->settings.model, run->settings.endpoint),
             [this, page = page_, run, before, submissionId, epoch = refresh_](std::optional<bool> consent) {
@@ -623,11 +625,18 @@ void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> 
         };
     }
     if (!run->searchScope.workspaceId.isEmpty()) {
-        auto current = [this, weak = std::weak_ptr<Run>(run)] {
+        const std::weak_ptr<Run> weak = run;
+        auto current = [this, weak] {
             const auto active = weak.lock();
             return active && workspaceSearchCurrent(*active);
         };
-        if (!current() || !model_->admitWorkspaceSearch(id, baseline, run->searchScope, run->stop.token(), std::move(current))) {
+        auto patternsCurrent = [this, weak] {
+            const auto active = weak.lock();
+            return active && active->searchPatternBinding &&
+                !active->searchPatternBinding->isCancellationRequested() && fileSearch_.queryAvailable();
+        };
+        if (!current() || !model_->admitWorkspaceSearch(id, baseline, run->searchScope, run->stop.token(),
+                                                       std::move(current), std::move(patternsCurrent))) {
             run->pending = pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Workspace search scope unavailable"));
             return;
         }
@@ -823,6 +832,8 @@ void SessionController::finish(const std::shared_ptr<Run>& run)
     if (outcome == HistoryOutcome::Completed && !run->searchScope.workspaceId.isEmpty()) {
         if (const auto search = model_->workspaceSearchResult(run->admission.runId))
             run->searchMetadata = ui::workspaceSearchMetadata(search->scope, search->action.query, search->matches);
+        else if (const auto query = model_->workspaceQueryResult(run->admission.runId))
+            run->searchMetadata = ui::workspaceQueryMetadata(query->scope, query->action.query, query->matches);
     }
     const auto usage = model_->usage(run->admission.runId);
     model_->release(run->admission.runId);

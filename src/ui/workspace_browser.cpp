@@ -92,18 +92,8 @@ WorkspaceBrowser::WorkspaceBrowser(QWidget* parent) : QWidget(parent)
         if (!matchDigest_.isEmpty() || openedPathHit_) clearPreview();
     });
     connect(search_, &WorkspaceSearchPane::matchOpened, this, &WorkspaceBrowser::openMatch);
-    connect(search_, &WorkspaceSearchPane::regexMatchOpened, this, [this](const files::WorkspaceRegexMatch& result) {
-        const auto& hit = result.match;
-        if (hit.sha256.size() != 64 || hit.line < 1 || hit.relativeFile.isEmpty() || result.column < 0 || result.length < 0 || !available_) {
-            clearPreview(); status_->setText(tr("匹配记录无效，请重新搜索")); return;
-        }
-        openPreview(hit.relativeFile, hit.sha256, hit.line, {}, MatchColumns{result.column, result.length});
-    });
-    connect(search_, &WorkspaceSearchPane::pathOpened, this, [this](const QString& path) {
-        if (!available_ || root_.identity.isEmpty()) return;
-        openPreview(path);
-        openedPathHit_ = true;
-    });
+    connect(search_, &WorkspaceSearchPane::regexMatchOpened, this, &WorkspaceBrowser::openRegexMatch);
+    connect(search_, &WorkspaceSearchPane::pathOpened, this, &WorkspaceBrowser::openPathMatch);
     connect(clear_, &QPushButton::clicked, this, [this] { emit rootRequested({}); });
     connect(choose_, &QPushButton::clicked, this, [this] {
         auto* chooser = new QFileDialog(this, tr("为当前工作区选择文件目录"), root_.path);
@@ -153,6 +143,24 @@ void WorkspaceBrowser::openMatch(const files::WorkspaceMatch& match, const QStri
     }
     showPanel();
     openPreview(match.relativeFile, match.sha256, match.line, query);
+}
+
+void WorkspaceBrowser::openPathMatch(const QString& path)
+{
+    if (!available_ || root_.identity.isEmpty()) return;
+    showPanel();
+    openPreview(path);
+    openedPathHit_ = true;
+}
+
+void WorkspaceBrowser::openRegexMatch(const files::WorkspaceRegexMatch& result)
+{
+    const auto& hit = result.match;
+    if (hit.sha256.size() != 64 || hit.line < 1 || hit.relativeFile.isEmpty() || result.column < 0 || result.length < 0 || !available_) {
+        clearPreview(); status_->setText(tr("匹配记录无效，请重新搜索")); return;
+    }
+    showPanel();
+    openPreview(hit.relativeFile, hit.sha256, hit.line, {}, MatchColumns{result.column, result.length});
 }
 
 void WorkspaceBrowser::setScope(const QString& workspace, const files::WorkspaceRoot& root, bool available)

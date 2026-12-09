@@ -4,6 +4,7 @@
 #include <QAction>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCryptographicHash>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QEventLoop>
@@ -494,6 +495,76 @@ void workspaceAgentSearch()
     require(previews == 1, "verified historical hit did not open using the local preview");
 }
 
+void workspaceAgentPatternResults()
+{
+    WorkbenchView view;
+    view.show();
+    view.setHistoryRequired(false);
+    view.setSessions({{"session", "Project"}}, "session");
+    const files::WorkspaceRoot root{"C:/private/example", "root-identity"};
+    const files::WorkspaceSearchScope scope{"workspace", root, "chosen"};
+    view.setFileScope("workspace", root, true);
+    view.setWorkspaceSearchScope({"workspace", root, {}});
+
+    Message report{Message::Kind::Assistant, "result"};
+    report.runId = "run";
+    auto openHit = [&](const QString& metadata, const QString& matchLabel) {
+        report.workspaceSearch = metadata;
+        view.setTranscript({report}, {});
+        item<QPushButton>(view, "loomAiOpenWorkspaceSearchResults")->click();
+        auto* dialog = item<QDialog>(view, "loomAiWorkspaceSearchResults");
+        auto* rows = item<QListWidget>(*dialog, "loomAiWorkspaceSearchResultRows");
+        require(rows->count() == 1 && rows->item(0)->text() == matchLabel, "pattern hit card rendered the wrong path or line");
+        item<QPushButton>(*dialog, "loomAiOpenWorkspaceSearchMatch")->click();
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    };
+    QString request;
+    QString path;
+    QByteArray expectedDigest;
+    QObject::connect(view.fileBrowser(), &WorkspaceBrowser::previewRequested, &view,
+        [&](const QString& id, const QString& file, const QByteArray& expected) {
+            request = id;
+            path = file;
+            expectedDigest = expected;
+        });
+
+    files::WorkspaceQueryResult paths;
+    paths.paths.append({"chosen/config.txt", 123456});
+    const files::WorkspaceQuerySpec glob{files::WorkspaceQueryKind::Glob, "*.txt", {}};
+    const auto pathMetadata = workspaceQueryMetadata(scope, glob, paths);
+    require(!pathMetadata.isEmpty() && !pathMetadata.contains(root.path), "path hit metadata exposed the absolute root");
+    auto outside = paths;
+    outside.paths[0].relativeFile = "chosen-other/config.txt";
+    require(workspaceQueryMetadata(scope, glob, outside).isEmpty(), "pattern card accepted an out-of-scope path");
+    view.setFileScope("workspace", {root.path, "replacement-root"}, true);
+    openHit(pathMetadata, "chosen/config.txt");
+    require(request.isEmpty(), "pattern card reopened a different root in the file browser");
+    view.setFileScope("workspace", root, true);
+    openHit(pathMetadata, "chosen/config.txt");
+    require(!request.isEmpty() && path == "chosen/config.txt" && expectedDigest.isEmpty(), "path hit did not request a verified preview");
+
+    const auto utf8 = QStringLiteral("header\r\n😀match end\r\n").toUtf8();
+    const auto digest = QCryptographicHash::hash(utf8, QCryptographicHash::Sha256).toHex();
+    const files::WorkspaceQuerySpec regex{files::WorkspaceQueryKind::Regex, "m.tch", "*.txt"};
+    files::WorkspaceQueryResult matches;
+    matches.matches.append({{"chosen/config.txt", 2, "PRIVATE_EXCERPT", digest}, 2, 5});
+    const auto regexMetadata = workspaceQueryMetadata(scope, regex, matches);
+    require(!regexMetadata.isEmpty() && regexMetadata.contains("*.txt") && !regexMetadata.contains("PRIVATE_EXCERPT") &&
+            !regexMetadata.contains(root.path), "regex metadata lost its filter or retained source content");
+    auto invalid = matches;
+    invalid.matches[0].length = -1;
+    require(workspaceQueryMetadata(scope, regex, invalid).isEmpty(), "regex card accepted an invalid range");
+    request.clear();
+    openHit(regexMetadata, QStringLiteral("chosen/config.txt · 第 2 行"));
+    require(!request.isEmpty() && path == "chosen/config.txt" && expectedDigest == digest, "regex hit lost its preview digest");
+    auto* preview = item<QPlainTextEdit>(view, "loomAiFilePreview");
+    view.fileBrowser()->previewResult(request, {utf8, digest}, {});
+    require(preview->textCursor().selectedText() == "match", "reopened regex hit lost its UTF-16 range");
+    openHit(regexMetadata, QStringLiteral("chosen/config.txt · 第 2 行"));
+    view.fileBrowser()->previewResult(request, {"replaced", digest}, {});
+    require(preview->toPlainText().isEmpty(), "reopened regex hit accepted stale content");
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -514,6 +585,7 @@ int main(int argc, char* argv[])
     presetFlow(view);
     historySearchScope(view);
     workspaceAgentSearch();
+    workspaceAgentPatternResults();
     std::cout << "workbench interactions passed\n";
     return EXIT_SUCCESS;
 }

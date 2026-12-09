@@ -42,6 +42,8 @@ public:
     const files::WorkspaceRoot& root() const { return root_; }
     QString selectedDirectory() const;
     void openMatch(const files::WorkspaceMatch& match, const QString& query);
+    void openPathMatch(const QString& path);
+    void openRegexMatch(const files::WorkspaceRegexMatch& result);
 Q_SIGNALS:
     void rootRequested(const QString& path);
     void listRequested(const QString& request, const QString& directory);

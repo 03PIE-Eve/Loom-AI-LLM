@@ -1050,16 +1050,20 @@ TranscriptEntry WorkbenchView::addMessage(const Message& message, int index)
         connect(search, &QPushButton::clicked, this, [this, metadata = message.workspaceSearch, conversation = activeId_] {
             if (conversation != activeId_) return;
             showWorkspaceSearchRecord(this, metadata, [this, conversation](const WorkspaceSearchRecord& record,
-                                                                           const files::WorkspaceMatch& hit) {
+                                                                           const WorkspaceSearchHit& hit) {
                 auto scope = workspaceSearchRoot_;
                 scope.relativeDirectory = record.directory;
                 if (conversation != activeId_ || historyLoading_ || scope.workspaceId != record.workspaceId ||
-                    fileBrowser_->workspace() != scope.workspaceId || loom_ai::ports::workspaceSearchScopeDigest(scope) != record.scopeSha256) {
+                    fileBrowser_->workspace() != scope.workspaceId || fileBrowser_->root().identity != scope.root.identity ||
+                    fileBrowser_->root().path != scope.root.path ||
+                    loom_ai::ports::workspaceSearchScopeDigest(scope) != record.scopeSha256) {
                     showStatus(tr("原工作区目录已变化，请重新检索"));
                     return;
                 }
                 reviewPane_->hide();
-                fileBrowser_->openMatch(hit, record.query);
+                if (const auto* path = std::get_if<files::WorkspacePathMatch>(&hit)) fileBrowser_->openPathMatch(path->relativeFile);
+                else if (const auto* regex = std::get_if<files::WorkspaceRegexMatch>(&hit)) fileBrowser_->openRegexMatch(*regex);
+                else fileBrowser_->openMatch(std::get<files::WorkspaceMatch>(hit), record.query);
             });
         });
         parts->addWidget(search);
