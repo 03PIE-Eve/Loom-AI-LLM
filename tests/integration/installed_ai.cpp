@@ -779,7 +779,8 @@ int main(int argc, char** argv)
                                             "reminder-deliver", "reminder-reopen", "calendar-old", "calendar-create",
                                             "calendar-reopen", "calendar-deliver", "calendar-final"};
             verify(live.isEmpty() || workflowPhases.contains(live) || reminderPhases.contains(live) || live == "upgrade" || live == "live-files" ||
-                live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" || live == "live-skills" ||
+                live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
+                live == "live-skills" || live == "live-skill-routing" ||
                 live == QStringLiteral("live") || live == QStringLiteral("live-tool")
                 || live == QStringLiteral("live-plan") || live == QStringLiteral("live-summary") || live == QStringLiteral("live-catalog"),
                 "unknown optional integration mode");
@@ -799,11 +800,11 @@ int main(int argc, char** argv)
                 child(arguments, "reopen-workspace-review", shared);
                 return 0;
             }
-            if (live == "live-delegation" || live == "live-skills") {
-                const auto shared = qEnvironmentVariable(live == "live-skills" ? "LOOM_AI_SKILL_TRIAL" : "LOOM_AI_DELEGATION_TRIAL");
+            if (live == "live-delegation" || live == "live-skills" || live == "live-skill-routing") {
+                const auto shared = qEnvironmentVariable(live == "live-delegation" ? "LOOM_AI_DELEGATION_TRIAL" : "LOOM_AI_SKILL_TRIAL");
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated model trial");
                 child(arguments, live, shared);
-                child(arguments, live == "live-skills" ? "reopen-skills" : "reopen-delegation", shared);
+                child(arguments, "reopen-" + live.mid(5), shared);
                 return 0;
             }
             if (live == "upgrade") {
@@ -886,19 +887,27 @@ int main(int argc, char** argv)
             }
             host.close();
         }
-        else if (phase == "live-skills" || phase == "reopen-skills") {
+        else if (phase.endsWith("-skills") || phase.endsWith("-skill-routing")) {
             const QDir trial(root);
             InstalledHost host(input.runtime, trial.filePath("workspace"));
-            if (phase == "live-skills") {
+            if (phase.startsWith("live-")) {
                 install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+                if (phase == "live-skill-routing") {
+                    host.showChat();
+                    waitForDirectOnly(host);
+                    checkStandaloneSkillRouting(host, root);
+                }
                 install(host, input.materialPackage, materials);
                 install(host, input.harnessPackage, harness);
                 install(host, input.agentPackage, agent);
-                host.configureHistory(prepareHistory(trial, "vllm"));
                 host.configureEntry("loom.ai.agent", {{"skillsDir", trial.filePath("skills")}});
             }
-            host.showChat();
-            exerciseInstalledSkills(host, root, input.evidence, phase == "reopen-skills");
+            if (phase != "live-skill-routing") host.showChat();
+            if (phase.endsWith("-skill-routing"))
+                exerciseInstalledSkillRouting(host, root, input.evidence, phase.startsWith("reopen-"));
+            else
+                exerciseInstalledSkills(host, root, input.evidence, phase == "reopen-skills");
             host.close();
         }
         else if (phase == "live-files" || phase == "reopen-files" || phase == "live-file-search" ||

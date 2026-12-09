@@ -56,6 +56,10 @@ ctest --preset msvc-release --no-tests=error
 
 在本机 vLLM 安装验收配置上开启 `-DLOOM_AI_TEST_WORKSPACE_REVIEW=ON`，将 `LOOM_AI_TEST_FILES` 指向提供差异审阅的新 Files 包，将 `LOOM_AI_TEST_REVIEW_PRIOR_FILES` 指向仅提供浏览和搜索的 0.2.0 包。运行 `ctest --preset msvc-release -R installed_workspace_review --no-tests=error`。探针先在旧版本关联目录，再原地升级。用户勾选本轮审阅后，本机测试代理收到首条问答才在该目录增、改、删合成文件，核对请求后转发给 WSL 模型。工作台完成回答时，测试逐项检查相对路径、增删行数和只读差异，随后在同一会话发送普通追问。重启后再次打开清单，核对正文释放提示，并从 SQLite 检查入库的回合元数据及问答。上一个版本的测试保留原有开关和包输入。
 
+## 模型选择 Skill
+
+开启本机 vLLM 和 `-DLOOM_AI_TEST_SKILL_ROUTING=ON` 后运行 `ctest --preset msvc-release -R installed_skill_routing --no-tests=error`。用例在可信目录准备两个不同版本的同名技能，每份指令含独立的合成校验词。先验证单装 LLM 的普通问答，再安装 Agent 并显式选「自动选择技能」。回环代理核对公布的目录与函数枚举，从 WSL 流式回答中读取实际选择的版本，再比对下一次请求中的精确技能指令和本轮问题。第二个问题要求模型直接作答。另向同一入口返回合成的违规工具批次，检查回合终止与后续请求数。重开后从界面及历史库核验成功激活的精确身份。
+
 ## 正式启动入口验收
 
 在 Loom 平台源码目录中，用独立发行身份构建主入口。发行身份决定应用数据目录。测试使用新的 `dataDirectory`，避免启动时复用已有扩展目录与偏好。

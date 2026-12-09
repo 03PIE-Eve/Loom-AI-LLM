@@ -20,7 +20,10 @@ class AuditHandler(BaseHTTPRequestHandler):
         if not event:
             self.send_error(400, "Request outside test scope")
             return
-        endpoint = server.endpoint
+        self.forward(event, payload)
+
+    def forward(self, event, payload):
+        endpoint = self.server.endpoint
         client = http.client.HTTPConnection(endpoint.hostname, endpoint.port, timeout=65)
         try:
             client.request("POST", endpoint.path, payload, {"Content-Type": "application/json", "Accept": "text/event-stream"})
@@ -28,19 +31,22 @@ class AuditHandler(BaseHTTPRequestHandler):
             self.send_response(response.status)
             self.send_header("Content-Type", response.getheader("Content-Type", "text/event-stream"))
             self.end_headers()
-            while line := response.readline():
+            for line in self.response_lines(event, response):
                 self.wfile.write(line)
                 self.wfile.flush()
         finally:
             client.close()
 
+    def response_lines(self, event, response):
+        return iter(response.readline, b"")
+
 
 @contextlib.contextmanager
-def audit_model_calls(classify):
+def audit_model_calls(classify, handler=AuditHandler):
     endpoint = urlsplit(os.environ.get("LOOM_AI_VLLM_ENDPOINT") or "http://127.0.0.1:8000/v1/chat/completions")
     if endpoint.scheme != "http" or endpoint.hostname not in ("127.0.0.1", "localhost", "::1") or endpoint.username or endpoint.password:
         raise ValueError("Installed wire audit requires the configured local WSL HTTP vLLM endpoint")
-    with ThreadingHTTPServer(("127.0.0.1", 0), AuditHandler) as server:
+    with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         server.endpoint = endpoint
         server.events = []
         server.classify = classify

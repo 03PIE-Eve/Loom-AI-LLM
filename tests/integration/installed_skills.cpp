@@ -21,6 +21,13 @@ namespace {
 const auto externalLabel = QStringLiteral("测试整理 (1.0.0)");
 const auto builtinLabel = QStringLiteral("结构化摘要 (1.0.0)");
 
+QJsonObject readQuestions(const QDir& trial)
+{
+    QFile fixture(trial.filePath("questions.json"));
+    verify(fixture.open(QIODevice::ReadOnly), "could not open synthetic skill inputs");
+    return QJsonDocument::fromJson(fixture.readAll()).object();
+}
+
 void awaitAnswer(InstalledHost& host, const QString& answer)
 {
     until([&] {
@@ -59,9 +66,7 @@ void captureActivation(InstalledHost& host, const QString& token, const QString&
 void exerciseInstalledSkills(InstalledHost& host, const QString& root, const QString& evidence, bool reopen)
 {
     const QDir trial(root);
-    QFile questionsFile(trial.filePath("questions.json"));
-    verify(questionsFile.open(QIODevice::ReadOnly), "could not open synthetic skill inputs");
-    const auto questions = QJsonDocument::fromJson(questionsFile.readAll()).object();
+    const auto questions = readQuestions(trial);
     auto* presets = control<QComboBox>(host, "loomAiAgentPreset");
     until([&] { return presets->findText(externalLabel) >= 0 && presets->findText(builtinLabel) >= 0; },
           "trusted external and builtin Wuwe skills were not published");
@@ -146,4 +151,63 @@ void exerciseInstalledSkills(InstalledHost& host, const QString& root, const QSt
     verify(control<QLabel>(host, "loomAiSkillScope")->isHidden(), "direct question retained a skill scope");
     control<QPushButton>(host, "loomAiOmitHistory")->click();
     awaitAnswer(host, "27");
+}
+
+void checkStandaloneSkillRouting(InstalledHost& host, const QString& root)
+{
+    verify(control<QComboBox>(host, "loomAiAgentPreset")->findData("skill-routing") < 0,
+           "standalone LLM advertised automatic skill selection");
+    const QDir trial(root);
+    chooseMaterial(host, trial.filePath("previous.md"));
+    control<QCheckBox>(host,"loomAiAllowMaterialUpload")->click();
+    submit(host, readQuestions(trial)["seed"].toString());
+    awaitAnswer(host, "apricot");
+}
+
+void exerciseInstalledSkillRouting(InstalledHost& host, const QString& root, const QString& evidence, bool reopen)
+{
+    const QDir trial(root);
+    const auto questions = readQuestions(trial);
+    auto* presets = control<QComboBox>(host, "loomAiAgentPreset");
+    until([&] { return presets->findData("skill-routing") >= 0; }, "Agent did not advertise automatic skill selection");
+    const auto index = presets->findData("skill:test.postmark@2.0.0#", Qt::UserRole, Qt::MatchStartsWith);
+    verify(index >= 0 && presets->findData("skill:test.postmark@1.0.0#", Qt::UserRole, Qt::MatchStartsWith) >= 0,
+           "both installed versions of the synthetic skill must be available");
+    const auto token = presets->itemData(index).toString();
+    QFile identity(trial.filePath("routing-token.txt"));
+    if (reopen) {
+        verify(identity.open(QIODevice::ReadOnly) && identity.readAll() == token.toUtf8(), "cold activation token changed");
+        awaitAnswer(host, "Brindlewick");
+        awaitAnswer(host, "56");
+        captureActivation(host, token, QDir(evidence).filePath("skill-routing-reopened.png"));
+        QStringList labels;
+        for (const auto* row : host.chat()->findChildren<QToolButton*>("loomAiToolProcess")) labels.append(row->text());
+        verify(labels.count(QStringLiteral("模型已选择技能")) == 1 && labels.count(QStringLiteral("已激活技能")) == 1 &&
+               labels.count(QStringLiteral("模型直接作答")) == 1, "cold timeline did not distinguish routing choices and activation");
+        return;
+    }
+    verify(identity.open(QIODevice::WriteOnly) && identity.write(token.toUtf8()) == token.size() && identity.flush(),
+           "could not record independently advertised exact skill identity");
+    identity.close();
+    chooseMaterial(host, trial.filePath("draft.md"));
+    control<QCheckBox>(host,"loomAiAllowMaterialUpload")->click();
+    control<QComboBox>(host, "loomAiMode")->setCurrentIndex(1);
+    presets->setCurrentIndex(presets->findData("skill-routing"));
+    verify(QMetaObject::invokeMethod(presets, "activated", Q_ARG(int, presets->currentIndex())), "could not activate skill routing");
+    auto* scope = control<QLabel>(host, "loomAiSkillScope");
+    verify(scope->isVisible() && scope->text().contains(QStringLiteral("本轮")) &&
+           scope->text().contains(QStringLiteral("可直接回答")) && scope->toolTip().contains("test.postmark@1.0.0") &&
+           scope->toolTip().contains("test.postmark@2.0.0") && control<QLabel>(host, "loomAiMaterial")->text().contains("draft.md") &&
+           !control<QCheckBox>(host, "loomAiAllowMaterialUpload")->isVisible(), "composer lacks the current routing scope");
+    host.capture(QDir(evidence).filePath("skill-routing-scope.png"));
+    submit(host, questions["activate"].toString(), true);
+    awaitAnswer(host, "Brindlewick");
+    captureActivation(host, token, QDir(evidence).filePath("skill-routing-selected.png"));
+    submit(host, questions["ordinary"].toString(), true);
+    awaitAnswer(host, "56");
+    submit(host, questions["invalid"].toString(), true);
+    until([&] {
+        return control<QPushButton>(host, "loomAiStop")->isHidden() &&
+               !host.chat()->findChildren<QPushButton*>("loomAiRetry").isEmpty();
+    }, "invalid multi-call decision did not fail the active Run");
 }
