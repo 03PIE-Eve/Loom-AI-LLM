@@ -1,5 +1,6 @@
 #pragma once
 #include "../model_usage.hpp"
+#include <loom_ai/conversation_goal.hpp>
 
 #include <QByteArray>
 #include <QString>
@@ -69,6 +70,7 @@ struct HistoryEvent {
 };
 
 enum class HistoryOutcome { Completed, Cancelled, Failed };
+enum class HistoryTurnScope { Transcript, OrdinaryContext };
 
 struct ConversationStatistics {
     qint64 tasks = 0, runs = 0, completedRuns = 0;
@@ -83,6 +85,22 @@ struct HistorySummary {
 struct HistoryReminder {
     QString id, conversationId, title, prompt;
     qint64 dueAtUtcMs = 0;
+};
+
+enum class HistoryGoalStatus { Paused, Ready, Running, Completed, Blocked };
+
+struct HistoryGoal {
+    QString conversationId, id, objective, activeRunId;
+    quint64 revision = 0;
+    int roundLimit = 0, admittedRounds = 0;
+    HistoryGoalStatus status = HistoryGoalStatus::Paused;
+    QString statusDetail;
+};
+
+struct HistoryGoalAdmission {
+    HistoryAdmission admission;
+    ports::GoalRoundId round;
+    QStringList previousReports;
 };
 
 // Synchronous. Create, use and destroy on the controller's serial worker.
@@ -125,11 +143,21 @@ public:
     std::optional<HistorySummary> activeSummary(const QString& conversationId) const;
     void applySummary(const HistorySummary& summary);
     void restoreFullHistory(const QString& conversationId);
-    QVector<HistoryTurn> turns(const QString& conversationId) const;
+    QVector<HistoryTurn> turns(const QString& conversationId, HistoryTurnScope scope = HistoryTurnScope::Transcript) const;
     QVector<HistoryEvent> eventsAfter(const QString& conversationId, qint64 cursor) const;
     QString reminderScope() const;
     bool recordReminder(const QString& scope, const HistoryReminder& reminder);
     QVector<HistoryReminder> reminderInbox(const QString& conversationId = {}) const;
+    std::optional<HistoryGoal> goal(const QString& conversationId) const;
+    HistoryGoal createGoal(const QString& conversationId, const QString& objective, int roundLimit,
+                           const QString& workspaceId = {});
+    HistoryGoal editGoal(const HistoryGoal& expected, const QString& objective, int roundLimit);
+    bool pauseGoal(const HistoryGoal& expected);
+    bool clearGoal(const HistoryGoal& expected);
+    HistoryGoalAdmission submitGoalRound(const HistoryGoal& expected, const QString& provider, const QString& model,
+                                         const QString& endpoint, bool resume = false);
+    bool finishGoalRound(const ports::GoalRoundId& round, const QString& attemptId, HistoryOutcome outcome,
+                         const QString& text, ports::GoalDisposition disposition, const ModelUsage& usage = {});
 
 private:
     struct Database;

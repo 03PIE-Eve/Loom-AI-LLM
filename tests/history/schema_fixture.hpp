@@ -1,6 +1,7 @@
 #pragma once
 
-#define LOOM_TEST_REMOVE_REMINDERS_SQL "DROP TABLE reminder_inbox; DROP TABLE reminder_identity;"
+#define LOOM_TEST_REMOVE_GOALS_SQL "DROP TABLE goal_rounds; DROP TABLE conversation_goals;"
+#define LOOM_TEST_REMOVE_REMINDERS_SQL LOOM_TEST_REMOVE_GOALS_SQL "DROP TABLE reminder_inbox; DROP TABLE reminder_identity;"
 
 // Remove the catalog and subsequent additions before constructing an older database.
 #define LOOM_TEST_REMOVE_WORKSPACES_SQL \

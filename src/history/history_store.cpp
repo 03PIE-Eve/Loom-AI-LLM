@@ -13,6 +13,7 @@
 #include <QUuid>
 #include <sqlite3.h>
 
+#include <limits>
 #include <optional>
 #include <stdexcept>
 
@@ -90,6 +91,13 @@ private:
 };
 
 QString newId() { return QUuid::createUuid().toString(QUuid::WithoutBraces); }
+
+QString conversationTitle(const QString& prompt)
+{
+    auto title = prompt.simplified().left(64);
+    if (!title.isEmpty() && title.at(title.size() - 1).isHighSurrogate()) title.chop(1);
+    return title;
+}
 
 QByteArray digest(const QByteArray& data)
 {
@@ -203,6 +211,20 @@ CREATE INDEX reminder_inbox_conversation ON reminder_inbox(conversation,due_ms);
 PRAGMA user_version=9;
 )sql";
 
+constexpr const char* GoalsMigration = R"sql(
+CREATE TABLE conversation_goals(conversation TEXT PRIMARY KEY NOT NULL REFERENCES conversations(id),
+    id TEXT UNIQUE NOT NULL, revision INTEGER NOT NULL CHECK(revision>0), objective TEXT NOT NULL,
+    round_limit INTEGER NOT NULL CHECK(round_limit BETWEEN 1 AND 256),
+    admitted_rounds INTEGER NOT NULL CHECK(admitted_rounds BETWEEN 0 AND round_limit),
+    status TEXT NOT NULL CHECK(status IN ('paused','ready','running','completed','blocked')),
+    detail TEXT NOT NULL, active_run TEXT UNIQUE REFERENCES runs(id),
+    CHECK((status='running')=(active_run IS NOT NULL)));
+CREATE TABLE goal_rounds(run TEXT PRIMARY KEY NOT NULL REFERENCES runs(id),goal TEXT NOT NULL,
+    revision INTEGER NOT NULL CHECK(revision>0), ordinal INTEGER NOT NULL CHECK(ordinal BETWEEN 1 AND 256),
+    UNIQUE(goal,revision,ordinal));
+PRAGMA user_version=10;
+)sql";
+
 void bindWorkspaceFilter(Statement& statement, int index, const std::optional<QString>& workspace)
 {
     if (workspace) statement.bind(index, *workspace);
@@ -247,6 +269,22 @@ void storeEvent(sqlite3* db, const QString& runId, const QString& kind, const QS
     event.next();
 }
 
+QString createTask(sqlite3* db, const QString& conversation, const HistorySubmission& input)
+{
+    const auto taskId = newId();
+    Statement task(db, "INSERT INTO tasks(id,conversation,prompt,provider,model,endpoint,mode,preset) VALUES(?,?,?,?,?,?,?,?)");
+    task.bind(1, taskId);
+    task.bind(2, conversation);
+    task.bind(3, input.prompt);
+    task.bind(4, input.provider);
+    task.bind(5, input.model);
+    task.bind(6, input.endpoint);
+    task.bind(7, input.mode);
+    task.bind(8, input.presetId);
+    task.next();
+    return taskId;
+}
+
 std::optional<HistoryAdmission> previousAdmission(sqlite3* db, const QString& conversation,
                                                   const QString& key, const QByteArray& fingerprint)
 {
@@ -282,6 +320,16 @@ HistoryAdmission createRun(sqlite3* db, const QString& conversation, const QStri
     return entry;
 }
 
+bool cancelRun(sqlite3* db, const QString& runId)
+{
+    Statement update(db, "UPDATE runs SET status='cancelling' WHERE id=? AND status='running'");
+    update.bind(1, runId);
+    update.next();
+    if (sqlite3_changes(db) == 0) return false;
+    storeEvent(db, runId, QStringLiteral("cancelling"), {});
+    return true;
+}
+
 } // namespace
 
 struct HistoryStore::Database {
@@ -310,7 +358,7 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
     if (version == 0 && application == 0 && scalar(db, "SELECT count(*) FROM sqlite_schema") == 0) {
         execute(db, Schema);
     } else {
-        require(version >= 1 && version <= 9 && application == 1280266061, "Unsupported history database");
+        require(version >= 1 && version <= 10 && application == 1280266061, "Unsupported history database");
     }
     if (version < 2) execute(db, CatalogMigration);
     if (version < 3) execute(db, UsageMigration);
@@ -327,9 +375,12 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
         identity.bind(1, QString::fromLatin1(digest(newId().toUtf8())));
         identity.next();
     }
+    if (version < 10) execute(db, GoalsMigration);
     execute(db, "INSERT INTO events(run,kind,text) SELECT id,'interrupted','' FROM runs"
                 " WHERE status IN ('running','cancelling');"
-                "UPDATE runs SET status='interrupted' WHERE status IN ('running','cancelling');");
+                "UPDATE runs SET status='interrupted' WHERE status IN ('running','cancelling');"
+                "UPDATE conversation_goals SET status='paused',detail='interrupted',active_run=NULL"
+                " WHERE status IN ('ready','running');");
     transaction.commit();
 }
 
@@ -552,6 +603,7 @@ void HistoryStore::setPinned(const QString& id, bool pinned)
 void HistoryStore::setArchived(const QString& id, bool archived)
 {
     auto* db = database_->handle;
+    Transaction transaction(db);
     Statement update(db, R"sql(UPDATE conversations SET archived=?1,pinned=CASE WHEN ?1 THEN 0 ELSE pinned END
         WHERE id=?2 AND (?1=0 OR NOT EXISTS
         (SELECT 1 FROM runs WHERE conversation=?2 AND status IN ('running','cancelling'))))sql");
@@ -559,6 +611,12 @@ void HistoryStore::setArchived(const QString& id, bool archived)
     update.bind(2, id);
     update.next();
     require(sqlite3_changes(db) == 1, "Unknown conversation or a run is still active");
+    if (archived) {
+        Statement pause(db, "UPDATE conversation_goals SET status='paused',detail='paused' WHERE conversation=? AND status='ready'");
+        pause.bind(1, id);
+        pause.next();
+    }
+    transaction.commit();
 }
 
 void HistoryStore::setPreferredPreset(const QString& id, const QString& presetId)
@@ -642,6 +700,7 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
 HistoryAdmission HistoryStore::submit(const HistorySubmission& input)
 {
     require(!input.requestKey.isEmpty() && !input.prompt.trimmed().isEmpty(), "Missing request key or prompt");
+    require(input.mode != "goal", "Goal rounds require a current conversation goal");
     require(input.presetId.isEmpty() || input.mode == "agent", "Only Agent tasks select a preset");
     auto* db = database_->handle;
     Transaction transaction(db);
@@ -654,9 +713,7 @@ HistoryAdmission HistoryStore::submit(const HistorySubmission& input)
             require(previous.string(1) == input.workspaceId, "Request key already used in a different workspace");
             conversation = previous.string(0);
         } else {
-            auto title = input.prompt.simplified().left(64);
-            if (title.at(title.size() - 1).isHighSurrogate()) title.chop(1);
-            conversation = createConversation(title, input.workspaceId);
+            conversation = createConversation(conversationTitle(input.prompt), input.workspaceId);
             Statement link(db, "INSERT INTO first_submissions(request_key,conversation,initial_workspace) VALUES(?,?,?)");
             link.bind(1, input.requestKey);
             link.bind(2, conversation);
@@ -665,17 +722,7 @@ HistoryAdmission HistoryStore::submit(const HistorySubmission& input)
         }
     }
     if (const auto known = previousAdmission(db, conversation, input.requestKey, hash)) return *known;
-    const auto taskId = newId();
-    Statement task(db, "INSERT INTO tasks(id,conversation,prompt,provider,model,endpoint,mode,preset) VALUES(?,?,?,?,?,?,?,?)");
-    task.bind(1, taskId);
-    task.bind(2, conversation);
-    task.bind(3, input.prompt);
-    task.bind(4, input.provider);
-    task.bind(5, input.model);
-    task.bind(6, input.endpoint);
-    task.bind(7, input.mode);
-    task.bind(8, input.presetId);
-    task.next();
+    const auto taskId = createTask(db, conversation, input);
     if (!input.presetId.isEmpty()) setPreferredPreset(conversation, input.presetId);
     for (const auto& material : input.materials) {
         require(!material.allowModelSend || (!material.approvedEndpoint.isEmpty()
@@ -702,7 +749,7 @@ HistoryAdmission HistoryStore::retry(const QString& taskId, const QString& reque
     require(!requestKey.isEmpty(), "Missing retry request key");
     auto* db = database_->handle;
     Transaction transaction(db);
-    Statement task(db, "SELECT conversation FROM tasks WHERE id=?");
+    Statement task(db, "SELECT conversation FROM tasks WHERE id=? AND mode<>'goal'");
     task.bind(1, taskId);
     require(task.next(), "Unknown task");
     const auto conversation = task.string(0);
@@ -717,30 +764,27 @@ bool HistoryStore::requestCancel(const QString& runId)
 {
     auto* db = database_->handle;
     Transaction transaction(db);
-    Statement update(db, "UPDATE runs SET status='cancelling' WHERE id=? AND status='running'");
-    update.bind(1, runId);
-    update.next();
-    if (sqlite3_changes(db) == 0) return false;
-    storeEvent(db, runId, QStringLiteral("cancelling"), {});
+    if (!cancelRun(db, runId)) return false;
     transaction.commit();
     return true;
 }
 
-bool HistoryStore::finish(const QString& runId, const QString& attemptId, HistoryOutcome outcome, const QString& text,
-                          const QStringList& references, const ModelUsage& usage, const QString& reviewMetadata)
+namespace {
+bool finishRun(sqlite3* db, bool goalRound, const QString& runId, const QString& attemptId, HistoryOutcome outcome,
+               const QString& text, const QStringList& references, const ModelUsage& usage, const QString& reviewMetadata)
 {
-    auto* db = database_->handle;
-    Transaction transaction(db);
     const bool cancelled = outcome == HistoryOutcome::Cancelled;
     const auto status = cancelled ? QStringLiteral("cancelled") :
                         outcome == HistoryOutcome::Completed ? QStringLiteral("completed") : QStringLiteral("failed");
     Statement update(db, "UPDATE runs SET status=?,text=? WHERE id=? AND attempt=?"
-                         " AND (status='running' OR (status='cancelling' AND ?))");
+                         " AND (status='running' OR (status='cancelling' AND ?))"
+                         " AND ((SELECT mode FROM tasks WHERE id=runs.task)='goal')=?");
     update.bind(1, status);
     update.bind(2, text);
     update.bind(3, runId);
     update.bind(4, attemptId);
     update.bind(5, qint64(cancelled));
+    update.bind(6, qint64(goalRound));
     update.next();
     if (sqlite3_changes(db) == 0) return false;
     Statement review(db, "SELECT 1 FROM events WHERE run=? AND update_id IS NULL AND kind='workspace_review_requested'");
@@ -784,6 +828,241 @@ bool HistoryStore::finish(const QString& runId, const QString& attemptId, Histor
         recorded.insert(id);
     }
     storeEvent(db, runId, status, text);
+    return true;
+}
+} // namespace
+
+bool HistoryStore::finish(const QString& runId, const QString& attemptId, HistoryOutcome outcome, const QString& text,
+                          const QStringList& references, const ModelUsage& usage, const QString& reviewMetadata)
+{
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    if (!finishRun(db, false, runId, attemptId, outcome, text, references, usage, reviewMetadata)) return false;
+    transaction.commit();
+    return true;
+}
+
+namespace {
+constexpr int goalTextLimit = 8192;
+constexpr int goalReportHistoryLimit = 2 * goalTextLimit;
+
+bool validGoalText(const QString& text)
+{
+    return text.size() <= goalTextLimit && !text.trimmed().isEmpty() && !text.contains(QChar::Null);
+}
+
+HistoryGoalStatus goalStatus(const QString& status)
+{
+    if (status == "ready") return HistoryGoalStatus::Ready;
+    if (status == "running") return HistoryGoalStatus::Running;
+    if (status == "completed") return HistoryGoalStatus::Completed;
+    if (status == "blocked") return HistoryGoalStatus::Blocked;
+    return HistoryGoalStatus::Paused;
+}
+
+bool sameGoal(const std::optional<HistoryGoal>& current, const HistoryGoal& expected)
+{
+    return current && current->id == expected.id && current->revision == expected.revision;
+}
+} // namespace
+
+std::optional<HistoryGoal> HistoryStore::goal(const QString& conversationId) const
+{
+    Statement row(database_->handle, R"sql(SELECT id,objective,active_run,revision,round_limit,admitted_rounds,status,detail
+        FROM conversation_goals WHERE conversation=?)sql");
+    row.bind(1, conversationId);
+    if (!row.next()) return std::nullopt;
+    return HistoryGoal{conversationId, row.string(0), row.string(1), row.string(2), quint64(row.number(3)),
+                       int(row.number(4)), int(row.number(5)), goalStatus(row.string(6)), row.string(7)};
+}
+
+HistoryGoal HistoryStore::createGoal(const QString& conversationId, const QString& objective, int roundLimit,
+                                     const QString& workspaceId)
+{
+    require(validGoalText(objective) && roundLimit >= 1 && roundLimit <= ports::maxGoalRounds, "Invalid goal or round limit");
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto prompt = objective.trimmed();
+    const auto sessionId = conversationId.isEmpty() ? createConversation(conversationTitle(prompt), workspaceId) : conversationId;
+    const auto id = newId();
+    Statement insert(db, R"sql(INSERT INTO conversation_goals(conversation,id,revision,objective,round_limit,admitted_rounds,status,detail)
+        SELECT id,?,1,?,?,0,'paused','pending' FROM conversations WHERE id=? AND archived=0)sql");
+    insert.bind(1, id);
+    insert.bind(2, prompt);
+    insert.bind(3, roundLimit);
+    insert.bind(4, sessionId);
+    insert.next();
+    require(sqlite3_changes(db) == 1, "Select an active conversation before creating a goal");
+    transaction.commit();
+    return {sessionId, id, prompt, {}, 1, roundLimit, 0, HistoryGoalStatus::Paused, QStringLiteral("pending")};
+}
+
+HistoryGoal HistoryStore::editGoal(const HistoryGoal& expected, const QString& objective, int roundLimit)
+{
+    require(validGoalText(objective) && roundLimit >= 1 && roundLimit <= ports::maxGoalRounds, "Invalid goal or round limit");
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto current = goal(expected.conversationId);
+    require(sameGoal(current, expected), "The selected conversation goal changed");
+    require(current->revision < quint64(std::numeric_limits<qint64>::max()), "Goal revision limit reached");
+    const auto prompt = objective.trimmed();
+    Statement update(db, R"sql(UPDATE conversation_goals SET revision=revision+1,objective=?,round_limit=?,admitted_rounds=0,
+        status='paused',detail='pending',active_run=NULL WHERE id=?)sql");
+    update.bind(1, prompt);
+    update.bind(2, roundLimit);
+    update.bind(3, current->id);
+    update.next();
+    if (!current->activeRunId.isEmpty()) cancelRun(db, current->activeRunId);
+    transaction.commit();
+    return {expected.conversationId, expected.id, prompt, {}, expected.revision + 1, roundLimit, 0,
+            HistoryGoalStatus::Paused, QStringLiteral("pending")};
+}
+
+bool HistoryStore::pauseGoal(const HistoryGoal& expected)
+{
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto current = goal(expected.conversationId);
+    if (!sameGoal(current, expected) || current->status == HistoryGoalStatus::Completed) return false;
+    Statement update(db, "UPDATE conversation_goals SET status='paused',detail='paused',active_run=NULL WHERE id=?");
+    update.bind(1, current->id);
+    update.next();
+    if (!current->activeRunId.isEmpty()) cancelRun(db, current->activeRunId);
+    transaction.commit();
+    return true;
+}
+
+bool HistoryStore::clearGoal(const HistoryGoal& expected)
+{
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto current = goal(expected.conversationId);
+    if (!sameGoal(current, expected)) return false;
+    Statement remove(db, "DELETE FROM conversation_goals WHERE id=?");
+    remove.bind(1, current->id);
+    remove.next();
+    if (!current->activeRunId.isEmpty()) cancelRun(db, current->activeRunId);
+    transaction.commit();
+    return true;
+}
+
+HistoryGoalAdmission HistoryStore::submitGoalRound(const HistoryGoal& expected, const QString& provider, const QString& model,
+                                                   const QString& endpoint, bool resume)
+{
+    require(!provider.isEmpty() && !model.isEmpty() && !endpoint.isEmpty(), "Goal rounds require an approved model and endpoint");
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto current = goal(expected.conversationId);
+    require(sameGoal(current, expected) && current->admittedRounds == expected.admittedRounds &&
+            current->objective == expected.objective, "The selected goal advanced or changed");
+    require(current->admittedRounds < current->roundLimit, "The conversation goal reached its round limit");
+    const auto status = current->status;
+    require(resume ? (status == HistoryGoalStatus::Paused || status == HistoryGoalStatus::Blocked)
+                   : status == HistoryGoalStatus::Ready, "The conversation goal is not ready for this round");
+    if (!resume) {
+        Statement prior(db, R"sql(SELECT t.provider,t.model,t.endpoint FROM goal_rounds g
+            JOIN runs r ON r.id=g.run JOIN tasks t ON t.id=r.task
+            WHERE g.goal=? AND g.revision=? AND g.ordinal=?)sql");
+        prior.bind(1, current->id);
+        prior.bind(2, qint64(current->revision));
+        prior.bind(3, current->admittedRounds);
+        require(prior.next() && prior.string(0) == provider && prior.string(1) == model && prior.string(2) == endpoint,
+                "Confirm the new model and endpoint before resuming the goal");
+    }
+
+    Statement priorReports(db, R"sql(SELECT r.text FROM goal_rounds g
+        JOIN runs r ON r.id=g.run JOIN tasks t ON t.id=r.task
+        WHERE g.goal=? AND g.revision=? AND r.status='completed' AND t.provider=? AND t.model=? AND t.endpoint=?
+        ORDER BY g.ordinal DESC)sql");
+    priorReports.bind(1, current->id);
+    priorReports.bind(2, qint64(current->revision));
+    priorReports.bind(3, provider);
+    priorReports.bind(4, model);
+    priorReports.bind(5, endpoint);
+    QStringList reports;
+    int budget = goalReportHistoryLimit;
+    while (priorReports.next()) {
+        const auto report = priorReports.string(0);
+        if (report.size() > budget) break;
+        budget -= report.size();
+        reports.prepend(report);
+    }
+
+    HistorySubmission submission;
+    submission.prompt = current->objective;
+    submission.provider = provider;
+    submission.model = model;
+    submission.endpoint = endpoint;
+    submission.mode = QStringLiteral("goal");
+    const auto taskId = createTask(db, current->conversationId, submission);
+    const auto admission = createRun(db, current->conversationId, taskId, newId(), fingerprint(submission));
+    const ports::GoalRoundId round{admission.runId, current->id, current->revision, current->admittedRounds + 1};
+    Statement link(db, "INSERT INTO goal_rounds(run,goal,revision,ordinal) VALUES(?,?,?,?)");
+    link.bind(1, round.runId);
+    link.bind(2, round.goalId);
+    link.bind(3, qint64(round.revision));
+    link.bind(4, round.number);
+    link.next();
+    Statement start(db, R"sql(UPDATE conversation_goals SET status='running',detail='running',active_run=?,admitted_rounds=?
+        WHERE id=?)sql");
+    start.bind(1, round.runId);
+    start.bind(2, round.number);
+    start.bind(3, round.goalId);
+    start.next();
+    transaction.commit();
+    return {admission, round, std::move(reports)};
+}
+
+bool HistoryStore::finishGoalRound(const ports::GoalRoundId& round, const QString& attemptId, HistoryOutcome outcome,
+                                   const QString& text, ports::GoalDisposition disposition, const ModelUsage& usage)
+{
+    if (round.revision > quint64(std::numeric_limits<qint64>::max())) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    Statement run(db, R"sql(SELECT r.conversation,r.status FROM goal_rounds g JOIN runs r ON r.id=g.run
+        WHERE g.run=? AND g.goal=? AND g.revision=? AND g.ordinal=? AND r.attempt=?
+        AND r.status IN ('running','cancelling'))sql");
+    run.bind(1, round.runId);
+    run.bind(2, round.goalId);
+    run.bind(3, qint64(round.revision));
+    run.bind(4, round.number);
+    run.bind(5, attemptId);
+    if (!run.next()) return false;
+    const auto current = goal(run.string(0));
+    const bool active = current && current->id == round.goalId && current->revision == round.revision &&
+                        current->admittedRounds == round.number && current->activeRunId == round.runId;
+    const bool revoked = !active || run.string(1) == "cancelling";
+    if (revoked) outcome = HistoryOutcome::Cancelled;
+    require(outcome != HistoryOutcome::Completed || (validGoalText(text) && (disposition == ports::GoalDisposition::Continue ||
+            disposition == ports::GoalDisposition::Complete || disposition == ports::GoalDisposition::Blocked)),
+            "Invalid conversation goal report");
+    if (!finishRun(db, true, round.runId, attemptId, outcome, revoked ? QString{} : text, {}, revoked ? ModelUsage{} : usage, {}))
+        return false;
+    if (active) {
+        QString status = QStringLiteral("paused"), detail = QStringLiteral("paused");
+        if (outcome == HistoryOutcome::Failed) {
+            status = QStringLiteral("blocked");
+            detail = QStringLiteral("model_failed");
+        } else if (outcome == HistoryOutcome::Completed) {
+            if (disposition == ports::GoalDisposition::Complete) {
+                status = detail = QStringLiteral("completed");
+            } else if (disposition == ports::GoalDisposition::Blocked) {
+                status = QStringLiteral("blocked");
+                detail = QStringLiteral("model_blocked");
+            } else if (current->admittedRounds >= current->roundLimit) {
+                status = QStringLiteral("blocked");
+                detail = QStringLiteral("round_limit");
+            } else {
+                status = QStringLiteral("ready");
+                detail.clear();
+            }
+        }
+        Statement update(db, "UPDATE conversation_goals SET status=?,detail=?,active_run=NULL WHERE id=?");
+        update.bind(1, status);
+        update.bind(2, detail);
+        update.bind(3, round.goalId);
+        update.next();
+    }
     transaction.commit();
     return true;
 }
@@ -873,7 +1152,7 @@ void HistoryStore::applySummary(const HistorySummary& summary)
     auto* db = database_->handle;
     Transaction transaction(db);
     Statement rows(db, R"sql(SELECT r.id,t.prompt,r.text FROM runs r JOIN tasks t ON t.id=r.task
-        WHERE r.conversation=? AND r.status='completed' ORDER BY r.rowid)sql");
+        WHERE r.conversation=? AND r.status='completed' AND t.mode<>'goal' ORDER BY r.rowid)sql");
     rows.bind(1, summary.conversationId);
     QVector<ContextSummaryTurn> prefix;
     while (rows.next()) {
@@ -903,12 +1182,14 @@ void HistoryStore::restoreFullHistory(const QString& conversationId)
     remove.next();
 }
 
-QVector<HistoryTurn> HistoryStore::turns(const QString& conversationId) const
+QVector<HistoryTurn> HistoryStore::turns(const QString& conversationId, HistoryTurnScope scope) const
 {
     auto* db = database_->handle;
     Statement query(db, R"sql(SELECT t.id,r.id,r.attempt,t.prompt,t.provider,t.model,t.endpoint,
-        r.status,r.text,t.mode,t.preset FROM runs r JOIN tasks t ON r.task=t.id WHERE r.conversation=? ORDER BY r.rowid)sql");
+        r.status,r.text,t.mode,t.preset FROM runs r JOIN tasks t ON r.task=t.id
+        WHERE r.conversation=? AND (? OR t.mode<>'goal') ORDER BY r.rowid)sql");
     query.bind(1, conversationId);
+    query.bind(2, qint64(scope == HistoryTurnScope::Transcript));
     QVector<HistoryTurn> result;
     while (query.next()) {
         HistoryTurn turn{query.string(0), query.string(1), query.string(2), query.string(3), query.string(4),
