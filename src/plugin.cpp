@@ -133,6 +133,9 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     const auto read = mountConnection<WorkspaceReadToolPort>(root, session, workspaceReadToolKey, &SessionController::fileSearch,
         &loom_ai::WorkspaceSearchConnection::detachRead);
     if (!read.hasValue()) return read;
+    const auto searchArtifact = mountConnection<WorkspaceSearchArtifactPort>(root, session, workspaceSearchArtifactKey,
+        &SessionController::fileSearch, &loom_ai::WorkspaceSearchConnection::detachArtifact);
+    if (!searchArtifact.hasValue()) return searchArtifact;
     const auto reviewFiles = mountConnection<WorkspaceReviewPort>(root, session, workspaceReviewKey, &SessionController::fileReview);
     if (!reviewFiles.hasValue()) return reviewFiles;
     const auto media = mountConnection<WorkspaceMediaPort>(root, session, workspaceMediaKey, &SessionController::fileMedia);

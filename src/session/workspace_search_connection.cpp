@@ -10,6 +10,22 @@ WorkspaceSearchConnection::WorkspaceSearchConnection(std::function<void()> chang
 bool WorkspaceSearchConnection::available() const { return literal_.available(); }
 bool WorkspaceSearchConnection::queryAvailable() const { return query_.available(); }
 bool WorkspaceSearchConnection::readAvailable() const { return read_.available(); }
+bool WorkspaceSearchConnection::artifactAvailable() const { return artifact_.available(); }
+
+std::optional<ports::WorkspaceSearchArtifact> WorkspaceSearchConnection::openArtifact(
+    const ports::WorkspaceSearchArtifactKey& key) const
+{
+    if (!artifactAvailable() || !ports::validWorkspaceSearchArtifactKey(key)) return {};
+    const auto ref = *artifact_.ref;
+    const auto lifetime = artifact_.lifetime;
+    std::optional<pr::Result<ports::WorkspaceSearchArtifact>> opened;
+    const auto access = ref.withService([&](ports::WorkspaceSearchArtifactPort& port) { opened.emplace(port.open(key)); });
+    if (lifetime.isCancellationRequested() || !access.hasValue() || !opened || !opened->hasValue()) return {};
+    const auto& result = opened->value();
+    if (result.body.isEmpty() || result.body.size() > ports::maxWorkspaceSearchArtifactBytes ||
+        ports::workspaceSearchArtifactDigest(result.body) != result.sha256) return {};
+    return result;
+}
 
 void WorkspaceSearchConnection::attach(pr::ServiceRef<ports::WorkspaceSearchPort> ref, pr::CancellationToken lifetime)
 {
@@ -34,6 +50,13 @@ void WorkspaceSearchConnection::attach(pr::ServiceRef<ports::WorkspaceReadToolPo
     changed_();
 }
 
+void WorkspaceSearchConnection::attach(pr::ServiceRef<ports::WorkspaceSearchArtifactPort> ref, pr::CancellationToken lifetime)
+{
+    artifact_.ref = std::move(ref);
+    artifact_.lifetime = lifetime;
+    changed_();
+}
+
 void WorkspaceSearchConnection::detach()
 {
     literal_.cancel();
@@ -51,6 +74,12 @@ void WorkspaceSearchConnection::detachQuery()
 void WorkspaceSearchConnection::detachRead()
 {
     read_.ref.reset();
+    changed_();
+}
+
+void WorkspaceSearchConnection::detachArtifact()
+{
+    artifact_.ref.reset();
     changed_();
 }
 

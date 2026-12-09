@@ -57,6 +57,7 @@ struct SessionController::Run {
     pr::CancellationToken searchFilesBinding, searchBinding, searchAgentBinding;
     std::optional<pr::CancellationToken> searchPatternBinding, searchReadBinding;
     QString searchMetadata;
+    std::optional<HistoryWorkspaceSearchReference> searchArtifact;
     CatalogFilter originFilter;
     ModelDispatch::WorkflowTask workflow;
     bool acceptsMaterials = true;
@@ -82,7 +83,10 @@ SessionController::SessionController(QString directory, std::shared_ptr<ModelDis
               return [this] { load(selected_); };
           }, [this](const QString& reason) { showError(reason); load(selected_); });
       }, [this](QString error) { showError(error); }),
-      fileSearch_([this] { render(); }), fileMedia_([this] { render(); }), fileReview_([this] { render(); }),
+      fileSearch_([this] {
+          if (page_ && !fileSearch_.artifactAvailable()) page_->dismissWorkspaceSearchArtifact();
+          render();
+      }), fileMedia_([this] { render(); }), fileReview_([this] { render(); }),
       summaries_(lane_, [this](const QString& id) { if (selected_ == id) { historyReady_ = false; render(); } },
                  [this](const QString& id) { if (selected_ == id) load(id); },
                  [this](const QString& reason) { showError(reason); }),
@@ -143,6 +147,7 @@ std::unique_ptr<QWidget> SessionController::createPage()
             page_->openWorkspaceReview(message.workspaceReview, fileReview_.find(run)); return;
         }
     });
+    connect(page_, &View::workspaceSearchArtifactRequested, this, &SessionController::openWorkspaceSearchArtifact);
     connect(page_, &View::retryRequested, this, &SessionController::retry);
     connect(page_, &View::planStepCheckRequested, this,
             [this](const QString& conversation, const QString& id, const QString& step, bool checked) {
@@ -170,6 +175,28 @@ std::unique_ptr<QWidget> SessionController::createPage()
     connect(page_, &View::approvalRequested, this, &SessionController::decide);
     render();
     return view;
+}
+
+void SessionController::openWorkspaceSearchArtifact(const QString& conversation, const QString& run)
+{
+    if (!page_ || stopping_ || !historyReady_ || conversation.isEmpty() || conversation != selected_) return;
+    const auto page = page_;
+    const auto refresh = refresh_;
+    lane_.post([this, page, conversation, run, refresh](HistoryLane::Storage& db) {
+        const auto record = db ? db->workspaceSearchRecord(conversation, run) : std::nullopt;
+        return [this, page, conversation, refresh, record] {
+            if (!record || !page || page != page_ || stopping_ || !historyReady_ ||
+                refresh != refresh_ || conversation != selected_) return;
+            std::optional<ports::WorkspaceSearchArtifact> artifact;
+            if (record->artifact && !files_.changingRoot(selectedWorkspaceId_)) {
+                artifact = fileSearch_.openArtifact(record->artifact->key);
+                if (artifact && artifact->sha256 != record->artifact->sha256) artifact.reset();
+            }
+            page->showWorkspaceSearchArtifact(conversation, record->metadata, artifact);
+        };
+    }, [this, page, conversation](const QString& reason) {
+        if (page && page == page_ && conversation == selected_) showError(reason);
+    });
 }
 
 void SessionController::openDirectory(const QString& directory, bool remember)
@@ -854,6 +881,12 @@ void SessionController::finish(const std::shared_ptr<Run>& run)
             run->searchMetadata = ui::workspaceSearchMetadata(search->scope, search->action.query, search->matches);
         else if (const auto query = model_->workspaceQueryResult(run->admission.runId))
             run->searchMetadata = ui::workspaceQueryMetadata(query->scope, query->action.query, query->matches);
+        if (!run->searchMetadata.isEmpty()) {
+            if (const auto key = model_->workspaceSearchArtifactKey(run->admission.runId)) {
+                if (const auto artifact = fileSearch_.openArtifact(*key))
+                    run->searchArtifact = HistoryWorkspaceSearchReference{*key, artifact->sha256};
+            }
+        }
     }
     const auto usage = model_->usage(run->admission.runId);
     model_->release(run->admission.runId);
@@ -888,7 +921,9 @@ void SessionController::settle(const std::shared_ptr<Run>& run, HistoryOutcome o
                 db->workspaceRootMatches(scope.workspaceId, scope.root.path, scope.root.identity))
                 searchMetadata = run->searchMetadata;
         }
-        if (!db->finish(run->admission.runId, run->admission.attemptId, outcome, text, references, usage, metadata, searchMetadata))
+        const auto searchArtifact = searchMetadata.isEmpty() ? std::nullopt : run->searchArtifact;
+        if (!db->finish(run->admission.runId, run->admission.attemptId, outcome, text, references, usage, metadata,
+                        searchMetadata, searchArtifact))
             throw std::runtime_error("The public history rejected the run settlement.");
         return [this, run, report] {
             fileReview_.remember(run->admission.runId, report);
@@ -938,6 +973,7 @@ ports::Task SessionController::stop()
     fileSearch_.detach();
     fileSearch_.detachQuery();
     fileSearch_.detachRead();
+    fileSearch_.detachArtifact();
     files_.detach();
     for (const auto& run : admitting_) run->stop.requestCancel();
     summaries_.closeDialog();

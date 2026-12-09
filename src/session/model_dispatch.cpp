@@ -460,6 +460,12 @@ std::optional<WorkspaceQuerySearchResult> ModelDispatch::workspaceQueryResult(co
     return search ? search->queryResult() : std::nullopt;
 }
 
+std::optional<WorkspaceSearchArtifactKey> ModelDispatch::workspaceSearchArtifactKey(const QString& runId) const
+{
+    const auto search = workspaceSearch(runId);
+    return search ? search->artifactKey() : std::nullopt;
+}
+
 pr::Result<WorkspaceSearchTicket> ModelDispatch::prepare(const WorkspaceSearchAction& action)
 {
     const auto search = workspaceSearch(action.runId);

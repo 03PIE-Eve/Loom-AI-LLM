@@ -2,6 +2,7 @@
 
 #include <loom_ai/workspace_query_tool.hpp>
 #include <loom_ai/workspace_read_tool.hpp>
+#include <loom_ai/workspace_search_artifact.hpp>
 #include <QHash>
 #include <optional>
 #include <variant>
@@ -33,6 +34,7 @@ public:
     bool verifyContinuation(const QString& tool, const QString& wireId, const QString& body) const;
     std::optional<WorkspaceSearchResult> result() const;
     std::optional<WorkspaceQuerySearchResult> queryResult() const;
+    std::optional<ports::WorkspaceSearchArtifactKey> artifactKey() const;
 
     plugin_runtime::Result<ports::WorkspaceSearchTicket> prepare(const ports::WorkspaceSearchAction&, const QJsonArray& modelCalls);
     plugin_runtime::Result<ports::WorkspaceSearchScope> checkout(const ports::WorkspaceSearchAction&, const QString& ticket);

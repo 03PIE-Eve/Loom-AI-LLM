@@ -76,6 +76,7 @@ bool sameTranscript(const QVector<Message>& previous, const QVector<Message>& ne
         const auto& b = next.at(i);
         if (a.kind != b.kind || a.text != b.text || a.detail != b.detail || a.runId != b.runId || a.retryTaskId != b.retryTaskId
             || a.workspaceReview != b.workspaceReview || a.workspaceSearch != b.workspaceSearch
+            || a.hasWorkspaceSearchArtifact != b.hasWorkspaceSearchArtifact
             || a.references.size() != b.references.size() || a.planSteps != b.planSteps) return false;
         for (int j = 0; j < a.references.size(); ++j) {
             if (a.references.at(j).label != b.references.at(j).label
@@ -526,6 +527,7 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
     }
     sessions_->setCurrentItem(selected);
     if (changed) {
+        dismissWorkspaceSearchArtifact();
         if (goalDialog_) goalDialog_->close();
         reviewTurn_->setChecked(false);
         reviewPane_->hide();
@@ -584,6 +586,7 @@ void WorkbenchView::setRunState(bool running, bool stopping)
 
 void WorkbenchView::setHistoryRequired(bool required, bool canChoose)
 {
+    if (required) dismissWorkspaceSearchArtifact();
     historyRequired_ = required;
     historyChoiceAllowed_ = canChoose;
     updateControls();
@@ -675,6 +678,7 @@ void WorkbenchView::showStatus(const QString& text)
 void WorkbenchView::setHistoryLoading(bool loading)
 {
     if (historyLoading_ == loading) return;
+    if (loading) dismissWorkspaceSearchArtifact();
     historyLoading_ = loading;
     composerMenu_->refreshIfOpen();
     updateControls();
@@ -831,6 +835,7 @@ void WorkbenchView::setFileScope(const QString& workspace, const files::Workspac
     browseFiles_->setVisible(!workspace.isEmpty() && (available || !root.identity.isEmpty()));
     if (fileScope_.workspaceId == workspace && fileScope_.root.path == root.path &&
         fileScope_.root.identity == root.identity && fileScope_.available == available) return;
+    dismissWorkspaceSearchArtifact();
     fileScope_ = {workspace, root, available, fileScope_.revision + 1};
     contributedDirectory_.clear();
     if (!contributedBrowser_) fileBrowser_->setScope(workspace, root, available);
@@ -851,12 +856,48 @@ void WorkbenchView::setReviewScope(WorkspaceReviewScope scope)
 void WorkbenchView::setWorkspaceSearchScope(loom_ai::ports::WorkspaceSearchScope scope)
 {
     if (loom_ai::ports::workspaceSearchScopeDigest(workspaceSearchRoot_) != loom_ai::ports::workspaceSearchScopeDigest(scope)) {
+        dismissWorkspaceSearchArtifact();
         const QSignalBlocker block(workspaceSearchScope_);
         workspaceSearchScope_->setCurrentIndex(0);
     }
     workspaceSearchRoot_ = std::move(scope);
     updateControls();
 }
+bool WorkbenchView::workspaceSearchRecordCurrent(const QString& conversation, const WorkspaceSearchRecord& record) const
+{
+    auto scope = workspaceSearchRoot_;
+    scope.relativeDirectory = record.directory;
+    return conversation == activeId_ && !historyRequired_ && !historyLoading_ && fileScope_.available &&
+        scope.workspaceId == record.workspaceId && fileScope_.workspaceId == scope.workspaceId &&
+        fileScope_.root.identity == scope.root.identity && fileScope_.root.path == scope.root.path &&
+        loom_ai::ports::workspaceSearchScopeDigest(scope) == record.scopeSha256;
+}
+
+void WorkbenchView::showWorkspaceSearchArtifact(const QString& conversation, const QString& metadata,
+    const std::optional<loom_ai::ports::WorkspaceSearchArtifact>& artifact)
+{
+    if (conversation != activeId_ || historyRequired_ || historyLoading_) return;
+    auto record = decodeWorkspaceSearchRecord(metadata);
+    if (!record) return;
+    if (artifact && workspaceSearchRecordCurrent(conversation, *record)) applyWorkspaceSearchArtifact(*record, *artifact);
+    dismissWorkspaceSearchArtifact();
+    workspaceSearchResults_ = showWorkspaceSearchRecord(this, std::move(*record),
+        [this, conversation](const WorkspaceSearchRecord& result, const WorkspaceSearchHit& hit) {
+            if (!workspaceSearchRecordCurrent(conversation, result)) {
+                showStatus(tr("原工作区目录已变化，请重新检索"));
+                return;
+            }
+            openFileHit(hit, result.query);
+        });
+}
+
+void WorkbenchView::dismissWorkspaceSearchArtifact()
+{
+    auto dialog = workspaceSearchResults_;
+    workspaceSearchResults_.clear();
+    if (dialog) dialog->close();
+}
+
 loom_ai::ports::WorkspaceSearchScope WorkbenchView::submittedSearch(const QString& session, const QString& submission) const
 {
     const auto it = submissions_.constFind(session);
@@ -1055,21 +1096,11 @@ TranscriptEntry WorkbenchView::addMessage(const Message& message, int index)
     if (!message.workspaceSearch.isEmpty()) {
         auto* search = new QPushButton(tr("本轮工作区匹配"), body);
         search->setObjectName("loomAiOpenWorkspaceSearchResults");
-        connect(search, &QPushButton::clicked, this, [this, metadata = message.workspaceSearch, conversation = activeId_] {
-            if (conversation != activeId_) return;
-            showWorkspaceSearchRecord(this, metadata, [this, conversation](const WorkspaceSearchRecord& record,
-                                                                           const WorkspaceSearchHit& hit) {
-                auto scope = workspaceSearchRoot_;
-                scope.relativeDirectory = record.directory;
-                if (conversation != activeId_ || historyLoading_ || scope.workspaceId != record.workspaceId ||
-                    fileScope_.workspaceId != scope.workspaceId || fileScope_.root.identity != scope.root.identity ||
-                    fileScope_.root.path != scope.root.path ||
-                    loom_ai::ports::workspaceSearchScopeDigest(scope) != record.scopeSha256) {
-                    showStatus(tr("原工作区目录已变化，请重新检索"));
-                    return;
-                }
-                openFileHit(hit, record.query);
-            });
+        connect(search, &QPushButton::clicked, this, [this, metadata = message.workspaceSearch, conversation = activeId_,
+                   run = message.runId, hasArtifact = message.hasWorkspaceSearchArtifact] {
+            if (conversation != activeId_ || historyRequired_ || historyLoading_) return;
+            if (hasArtifact) emit workspaceSearchArtifactRequested(conversation, run);
+            else showWorkspaceSearchArtifact(conversation, metadata, std::nullopt);
         });
         parts->addWidget(search);
     }

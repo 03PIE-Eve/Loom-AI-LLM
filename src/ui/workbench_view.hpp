@@ -80,6 +80,7 @@ struct Message {
     QVector<PlanStep> planSteps;
     QString workspaceReview;
     QString workspaceSearch;
+    bool hasWorkspaceSearchArtifact = false;
 };
 
 struct Approval {
@@ -143,6 +144,9 @@ public:
     void detachWorkspaceBrowser();
     void setReviewScope(WorkspaceReviewScope scope);
     void setWorkspaceSearchScope(loom_ai::ports::WorkspaceSearchScope scope);
+    void showWorkspaceSearchArtifact(const QString& conversation, const QString& metadata,
+                                     const std::optional<loom_ai::ports::WorkspaceSearchArtifact>& artifact);
+    void dismissWorkspaceSearchArtifact();
     loom_ai::ports::WorkspaceSearchScope submittedSearch(const QString& session, const QString& submission) const;
     QVector<loom_ai::ports::AgentPreset> submittedSkills(const QString& session, const QString& submission) const;
     WorkspaceReviewScope submittedReview(const QString& originSession, const QString& submissionId) const;
@@ -183,6 +187,7 @@ Q_SIGNALS:
     void branchRequested(const QString& runId);
     void remindersRequested();
     void workspaceReviewRequested(const QString& conversation, const QString& run);
+    void workspaceSearchArtifactRequested(const QString& conversation, const QString& run);
     void workspaceRootRequested(const QString& workspace, const QString& path);
     void workspaceBrowserSelectionInvalidated();
     void retryRequested(const QString& taskId);
@@ -229,6 +234,7 @@ private:
     void showFiles();
     void hideFiles();
     void openFileHit(const WorkspaceSearchHit&, const QString& literalQuery);
+    bool workspaceSearchRecordCurrent(const QString& conversation, const WorkspaceSearchRecord&) const;
     void selectWorkspaceAttachment(const WorkspaceFileDraft&);
     QString selectedFileDirectory(const files::WorkspaceSearchScope&) const;
 
@@ -248,6 +254,7 @@ private:
     WorkspaceReviewScope reviewRoot_;
     loom_ai::ports::WorkspaceSearchScope workspaceSearchRoot_;
     QComboBox* workspaceSearchScope_ = nullptr;
+    QPointer<QDialog> workspaceSearchResults_;
     QPushButton* browseFiles_ = nullptr;
     QPushButton* workspaceActions_ = nullptr;
     QPushButton* historySearch_ = nullptr;
