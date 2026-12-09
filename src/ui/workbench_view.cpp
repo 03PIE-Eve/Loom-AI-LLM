@@ -184,6 +184,11 @@ void WorkbenchView::buildPage()
     remindersButton_->hide();
     header->addWidget(remindersButton_);
     connect(remindersButton_, &QPushButton::clicked, this, &WorkbenchView::remindersRequested);
+    scheduledWorkflowButton_ = new QPushButton(tr("定时摘要"), main);
+    scheduledWorkflowButton_->setObjectName("loomAiScheduledWorkflows");
+    scheduledWorkflowButton_->hide();
+    header->addWidget(scheduledWorkflowButton_);
+    connect(scheduledWorkflowButton_, &QPushButton::clicked, this, &WorkbenchView::openScheduledWorkflows);
     goalButton_ = new QPushButton(tr("目标"), main);
     goalButton_->setObjectName("loomAiGoal");
     goalButton_->hide();
@@ -526,6 +531,9 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
         }
     }
     sessions_->setCurrentItem(selected);
+    if (selected) scheduledWorkflowOwnerArchived_ = selected->data(Qt::UserRole + 3).toBool();
+    else if (changed) scheduledWorkflowOwnerArchived_ = false;
+    if (changed || scheduledWorkflowOwnerArchived_) dismissScheduledWorkflows();
     if (changed) {
         dismissWorkspaceSearchArtifact();
         if (goalDialog_) goalDialog_->close();
@@ -586,7 +594,10 @@ void WorkbenchView::setRunState(bool running, bool stopping)
 
 void WorkbenchView::setHistoryRequired(bool required, bool canChoose)
 {
-    if (required) dismissWorkspaceSearchArtifact();
+    if (required) {
+        dismissWorkspaceSearchArtifact();
+        dismissScheduledWorkflows();
+    }
     historyRequired_ = required;
     historyChoiceAllowed_ = canChoose;
     updateControls();
@@ -599,6 +610,7 @@ void WorkbenchView::setModelSettings(const ModelSettings& settings)
     modelSettings_ = settings;
     if (routeChanged) {
         retireContextSummary();
+        retireScheduledWorkflowReview();
         for (auto& draft : drafts_) {
             if (draft.upload) { draft.upload = false; ++draft.revision; }
         }
@@ -686,6 +698,7 @@ void WorkbenchView::setHistoryLoading(bool loading)
 
 void WorkbenchView::updateControls()
 {
+    updateScheduledWorkflowAction();
     const auto draft = drafts_.value(activeId_);
     const bool attached = draft.hasMaterial();
     const bool enhanced = agentAvailable_ && mode_->currentData().toBool();

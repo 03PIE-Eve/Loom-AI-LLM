@@ -3,6 +3,7 @@
 #include "../skill_scope.hpp"
 #include "transcript.hpp"
 #include "send_scope.hpp"
+#include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
@@ -60,6 +61,8 @@ struct SessionController::Run {
     std::optional<HistoryWorkspaceSearchReference> searchArtifact;
     CatalogFilter originFilter;
     ModelDispatch::WorkflowTask workflow;
+    qint64 scheduledExpiry = 0;
+    quint64 scheduledBinding = 0;
     bool acceptsMaterials = true;
     QVector<ModelMessage> previous;
     pr::CancellationSource stop;
@@ -74,7 +77,8 @@ struct SessionController::Run {
 
 SessionController::SessionController(QString directory, std::shared_ptr<ModelDispatch> model, QString historyChoice)
     : historyChoice_(std::move(historyChoice)),
-      reminders_(lane_), files_([this] { render(); }, [this](HistoryWorkspace expected, ports::WorkspaceRoot root) {
+      reminders_(lane_), schedules_(*this),
+      files_([this] { render(); }, [this](HistoryWorkspace expected, ports::WorkspaceRoot root) {
           if (stopping_ || !open_) return;
           fileReview_.invalidate(expected.id);
           revokeWorkspaceSearch(expected.id);
@@ -127,6 +131,7 @@ std::unique_ptr<QWidget> SessionController::createPage()
     });
     bindCatalog(page_);
     reminders_.bind(page_);
+    schedules_.bind(*view);
     files_.bind(page_->fileBrowser());
     fileSearch_.bind(page_->fileBrowser());
     fileMedia_.bind(page_->fileBrowser());
@@ -221,7 +226,8 @@ void SessionController::openDirectory(const QString& directory, bool remember)
         settings.endpoint = prefs.value("endpoint", defaultVllmEndpoint().toString()).toString();
         settings.hasApiKey = hasModelCredential(QUrl(settings.endpoint));
         const auto reminderScope = db->reminderScope();
-        return [this, directory, remember, settings, conversations, workspace, reminderScope] {
+        const auto scheduleScope = db->scheduledWorkflowScope();
+        return [this, directory, remember, settings, conversations, workspace, reminderScope, scheduleScope] {
             opening_ = false;
             if (stopping_) return;
             open_ = true;
@@ -230,6 +236,7 @@ void SessionController::openDirectory(const QString& directory, bool remember)
             conversations_ = conversations;
             filter_.workspace = workspace;
             reminders_.setScope(reminderScope);
+            schedules_.setScope(scheduleScope);
             load(conversations.isEmpty() ? QString{} : conversations.first().id);
             if (remember && !saveHistoryLocation(historyChoice_, directory))
                 showError(tr("已打开任务历史，但无法保存此目录供下次启动使用。"));
@@ -342,6 +349,7 @@ void SessionController::render()
     page_->fileBrowser()->setSearchAvailable(fileSearch_.available() && !stopping_, fileSearch_.queryAvailable() && !stopping_);
     page_->fileBrowser()->setMediaAvailable(fileMedia_.available() && !stopping_);
     page_->setSessions(sessions, selected_, selectedTitle_);
+    schedules_.render();
     page_->setReviewScope(reviewScope);
     page_->setWorkspaceSearchScope(searchScope);
     page_->setModelSettings(settings_);
@@ -358,7 +366,7 @@ void SessionController::render()
     page_->setPresets(choices, selected_.isEmpty() ? draftPreset_ : selectedPreset_);
     auto run = runs_.value(selected_);
     page_->setTranscript(transcript_, run ? run->draft : QString{});
-    page_->setRunState(goalBusy || bool(run) || admitting_.contains(selected_), run && (run->stop.token().isCancellationRequested() ||
+    page_->setRunState(goalBusy || bool(run) || admitting_.contains(selected_) || schedules_.busyFor(selected_), run && (run->stop.token().isCancellationRequested() ||
         (run->settling && run->review && run->review->stop.token().isCancellationRequested())));
     page_->setApproval(run ? run->approval : ui::Approval{});
     QString status = lastError_;
@@ -385,7 +393,7 @@ void SessionController::submit(const QString& text, const QString& path, bool up
         if (!why.isEmpty()) showError(why);
     };
     if (submissionId.isEmpty() || stopping_ || !open_ || !historyReady_ || text.trimmed().isEmpty() ||
-        runs_.contains(before) || admitting_.contains(before) || goalAgent_.busyFor(before)) return reject();
+        runs_.contains(before) || admitting_.contains(before) || goalAgent_.busyFor(before) || schedules_.busyFor(before)) return reject();
     if (agentMode && (!agent_ || agentLifetime_.isCancellationRequested())) {
         return reject(tr("Agent 当前不可用。请选择直接问答或重新启用插件。"));
     }
@@ -713,6 +721,61 @@ void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> 
     }
 }
 
+bool SessionController::startScheduledWorkflow(const HistoryScheduledWorkflowAdmission& launch, qint64 expiresAtUtcMs)
+{
+    const auto& id = launch.admission.conversationId;
+    if (stopping_ || !schedules_.available() || launch.admission.replayed || launch.input.materials.size() != 1 ||
+        runs_.contains(id) || admitting_.contains(id) || goalAgent_.busyFor(id)) return false;
+    auto run = std::make_shared<Run>();
+    run->admission = launch.admission;
+    run->input = launch.input;
+    run->settings = settings_;
+    run->presetId = launch.input.presetId;
+    run->scheduledExpiry = expiresAtUtcMs;
+    run->scheduledBinding = schedules_.binding();
+    if (!scheduledWorkflowCurrent(*run)) return false;
+    run->workflow.taskId = launch.admission.taskId;
+    run->workflow.runs.insert(launch.admission.runId);
+    run->workflow.permissionCurrent = [this, weak = std::weak_ptr<Run>(run)] {
+        const auto active = weak.lock();
+        return active && scheduledWorkflowCurrent(*active);
+    };
+    HistoryTurn turn;
+    turn.runId = launch.admission.runId;
+    turn.materials = launch.input.materials;
+    runs_.insert(id, run);
+    if (selected_ == id) load(id);
+    dispatch(run, {turn});
+    return true;
+}
+
+HistoryMaterial SessionController::scheduledWorkflowSnapshot(const QString& path, const QString& endpoint) const
+{
+    return snapshot(path, true, endpoint);
+}
+
+bool SessionController::scheduledWorkflowCurrent(const Run& run) const
+{
+    return open_ && !stopping_ && run.scheduledBinding == schedules_.binding() &&
+           run.scheduledExpiry > QDateTime::currentMSecsSinceEpoch() && !run.stop.token().isCancellationRequested() &&
+           settings_.provider == run.input.provider && settings_.model == run.input.model &&
+           settings_.endpoint == run.input.endpoint && agent_ && !agentLifetime_.isCancellationRequested();
+}
+
+bool SessionController::hasScheduledWorkflowRun(const QString& conversation, const QString& id) const
+{
+    const auto run = runs_.value(conversation);
+    return run && run->scheduledExpiry && run->admission.runId == id && !run->settling;
+}
+
+void SessionController::cancelScheduledWorkflowRun(const QString& conversation, const QString& id)
+{
+    if (hasScheduledWorkflowRun(conversation, id)) {
+        runs_.value(conversation)->stop.requestCancel();
+        render();
+    }
+}
+
 void SessionController::update(const std::shared_ptr<Run>& run, const ports::PublicUpdate& event)
 {
     if (event.kind.startsWith("workspace_review") || event.kind.startsWith("workspace_search") ||
@@ -752,9 +815,20 @@ void SessionController::persistUpdate(const std::shared_ptr<Run>& run, ports::Pu
 {
     lane_.post([this, run, event = std::move(event)](HistoryLane::Storage& db) {
         const bool inserted = db->appendPublicEvent(run->admission.runId, event.id, event.kind, event.text);
-        return [this, run, event, inserted] {
+        const bool scheduledApproval = run->scheduledExpiry && event.kind == "approval_requested";
+        bool allowed = false;
+        if (inserted && scheduledApproval && event.id == "workflow-read" && run->input.materials.size() == 1 &&
+            !run->stop.token().isCancellationRequested()) {
+            const auto& material = run->input.materials.front();
+            allowed = db->recordScheduledWorkflowRead(run->admission, {run->input.provider, run->input.model, run->input.endpoint},
+                material.materialId, material.sha256, event.text, QDateTime::currentMSecsSinceEpoch());
+        }
+        return [this, run, event, inserted, scheduledApproval, allowed] {
             if (!inserted || runs_.value(run->admission.conversationId) != run) return;
-            if (event.kind == "approval_requested" && !run->settling && !run->stop.token().isCancellationRequested())
+            if (scheduledApproval) {
+                if (allowed && scheduledWorkflowCurrent(*run)) dispatchDecision(run, event.id, true);
+                else run->stop.requestCancel();
+            } else if (event.kind == "approval_requested" && !run->settling && !run->stop.token().isCancellationRequested())
                 run->approval = {event.id, tr("允许本次操作？"), event.text};
             if (selected_ == run->admission.conversationId) load(selected_);
         };
@@ -772,30 +846,34 @@ void SessionController::decide(const QString& action, bool allow)
         const auto id = run->admission.runId;
         const auto kind = allow ? QStringLiteral("decision_allowed") : QStringLiteral("decision_denied");
         const bool inserted = db->appendPublicEvent(id, "llm.decision/" + action, kind, scope);
-        return [this, run, action, allow, id, inserted] {
-            if (!inserted || run->settling || run->stop.token().isCancellationRequested() ||
-                !agent_ || agentLifetime_.isCancellationRequested()) return;
-            const auto approve = [this, run, id, action](bool decision) {
-                return run->presetId == ports::workspaceSearchPreset ? model_->approveWorkspaceSearch(id, action, decision) :
-                                                                    model_->approveMaterial(id, action, decision);
-            };
-            if (!approve(allow) && allow) {
-                run->stop.requestCancel();
-                showError(tr("该操作许可已失效"));
-                return;
-            }
-            bool accepted = false;
-            const auto result = agent_->withService([&](ports::AgentPort& port) {
-                accepted = port.answer(id, action, allow);
-            });
-            if (!result.hasValue() || !accepted) {
-                approve(false);
-                run->stop.requestCancel();
-                showError(tr("此审批已失效"));
-            }
-            if (selected_ == run->admission.conversationId) load(selected_);
+        return [this, run, action, allow, inserted] {
+            if (inserted) dispatchDecision(run, action, allow);
         };
     }, [this, run](const QString& reason) { run->stop.requestCancel(); showError(reason); });
+}
+
+void SessionController::dispatchDecision(const std::shared_ptr<Run>& run, const QString& action, bool allow)
+{
+    if (run->settling || run->stop.token().isCancellationRequested() || !agent_ ||
+        agentLifetime_.isCancellationRequested()) return;
+    const auto id = run->admission.runId;
+    const auto approve = [this, run, id, action](bool decision) {
+        return run->presetId == ports::workspaceSearchPreset ? model_->approveWorkspaceSearch(id, action, decision) :
+                                                            model_->approveMaterial(id, action, decision);
+    };
+    if (!approve(allow) && allow) {
+        run->stop.requestCancel();
+        showError(tr("该操作许可已失效"));
+        return;
+    }
+    bool accepted = false;
+    const auto result = agent_->withService([&](ports::AgentPort& port) { accepted = port.answer(id, action, allow); });
+    if (!result.hasValue() || !accepted) {
+        approve(false);
+        run->stop.requestCancel();
+        showError(tr("此审批已失效"));
+    }
+    if (selected_ == run->admission.conversationId) load(selected_);
 }
 
 void SessionController::cancelReviewFor(const QString& conversation)
@@ -944,11 +1022,12 @@ void SessionController::poll()
     if (agent_ && agentLifetime_.isCancellationRequested()) detachAgent();
     goalAgent_.poll();
     for (const auto& run : runs_.values()) {
+        if (run->scheduledExpiry && !scheduledWorkflowCurrent(*run)) run->stop.requestCancel();
         if (!run->searchScope.workspaceId.isEmpty() && !workspaceSearchCurrent(*run)) run->stop.requestCancel();
         if (run->review && run->stop.token().isCancellationRequested()) run->review->stop.requestCancel();
         if (!run->settling && run->pending && run->pending->isReady()) finish(run);
     }
-    if (stopping_ && !closingLane_ && runs_.isEmpty() && admitting_.isEmpty() && !files_.busy() && !fileSearch_.busy() && !fileMedia_.busy() && !reminders_.busy() && !summaries_.busy() && !goalAgent_.busy()) {
+    if (stopping_ && !closingLane_ && runs_.isEmpty() && admitting_.isEmpty() && !files_.busy() && !fileSearch_.busy() && !fileMedia_.busy() && !reminders_.busy() && !summaries_.busy() && !goalAgent_.busy() && !schedules_.busy()) {
         closingLane_ = true;
         model_->shutdown().thenOn(scheduler_, [this](const pr::Result<void>& modelResult) {
             if (!modelResult.hasValue()) { stopped_.reject(modelResult.error()); return; }
@@ -966,6 +1045,7 @@ ports::Task SessionController::stop()
     stopping_ = true;
     goalAgent_.detach();
     reminders_.stop();
+    schedules_.stop();
     if (page_) page_->setFileScope({}, {}, false);
     fileBrowser_.detach();
     fileReview_.detach();

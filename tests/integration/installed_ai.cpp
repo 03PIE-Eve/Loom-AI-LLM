@@ -13,6 +13,8 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCryptographicHash>
+#include <QDateTimeEdit>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QDirIterator>
@@ -522,6 +524,154 @@ void exerciseDelegatedReview(const Inputs& input, const QString& root, bool reop
     host.close();
 }
 
+void exerciseScheduledWorkflow(const Inputs& input, const QString& root, const QString& phase)
+{
+    const QDir trial(root);
+    InstalledHost host(input.runtime, trial.absoluteFilePath("workspace"));
+    verify(!host.chat(), "scheduled host opened the AI view before the test requested it");
+    if (phase == "scheduled-init") {
+        const auto history = prepareHistory(trial, "vllm");
+        install(host, input.materialPackage, materials);
+        install(host, input.harnessPackage, harness);
+        install(host, input.agentPackage, agent);
+        install(host, input.llmPackage, llm);
+        host.configureEntry("loom.ai.harness", {{"journalDir", trial.absoluteFilePath("journal")}});
+        host.configureEntry("loom.ai.agent", {{"workflowDir", trial.absoluteFilePath("workflows")}});
+        host.configureHistory(history);
+        host.showChat();
+        until([&] { return control<QPushButton>(host, "loomAiSend")->isEnabled() ||
+                           control<QPushButton>(host, "loomAiOpenHistory")->isHidden(); }, "scheduled history did not open");
+    } else if (phase == "scheduled-create") {
+        host.showChat();
+        auto* sessions = control<QListWidget>(host, "loomAiSessions");
+        auto* open = control<QPushButton>(host, "loomAiScheduledWorkflows");
+        until([&] { return sessions->count() == 1 && open->isVisible() && open->isEnabled(); },
+              "scheduled workspace did not expose the appointment action");
+        verify(sessions->item(0)->data(Qt::UserRole).toString() == QStringLiteral("scheduled-proof-conversation"),
+               "appointment opened in a different conversation");
+        open->click();
+        auto* dialog = control<QDialog>(host, "loomAiScheduledWorkflowDialog");
+        verify(dialog->isVisible(), "appointment dialog did not open");
+        auto* rows = control<QListWidget>(host, "loomAiScheduledWorkflowRows");
+        auto* choose = control<QPushButton>(host, "loomAiScheduledWorkflowChoose");
+        const auto waitForCreation = [&] {
+            try {
+                until([&] { return choose->isVisible() && choose->isEnabled(); },
+                      "installed providers did not enable scheduled workflow creation");
+            } catch (...) {
+                std::cerr << "Scheduled creation readiness: agent=" << host.published<ports::AgentPort>(ports::agentKey)
+                          << " harness=" << host.published<ports::HarnessPort>(ports::harnessKey)
+                          << " materials=" << host.published<ports::MaterialToolPort>(ports::materialsKey)
+                          << " preset=" << (control<QComboBox>(host, "loomAiAgentPreset")->findData("material-workflow") >= 0)
+                          << " model=" << control<QPushButton>(host, "loomAiModel")->text().toStdString() << '\n';
+                throw;
+            }
+        };
+        waitForCreation();
+        const auto due = QDateTime::fromSecsSinceEpoch(QDateTime::currentSecsSinceEpoch() + 13);
+        const auto expires = due.addSecs(120);
+        const auto approve = [&](const QString& name, const QByteArray& bytes, const QString& prompt, bool capture) {
+            const auto path = writeFixtureFile(trial, name, bytes);
+            waitForCreation();
+            choose->click();
+            QFileDialog* picker = nullptr;
+            until([&] {
+                picker = dialog->findChild<QFileDialog*>("loomAiScheduledWorkflowPicker");
+                return picker && picker->isVisible();
+            }, "enabled appointment picker did not open its Qt file dialog");
+            verify(QMetaObject::invokeMethod(picker, "fileSelected", Qt::DirectConnection, Q_ARG(QString, path)),
+                   "could not select synthetic material");
+            picker->reject();
+            control<QPlainTextEdit>(host, "loomAiScheduledWorkflowPrompt")->setPlainText(prompt);
+            control<QDateTimeEdit>(host, "loomAiScheduledWorkflowDue")->setDateTime(due);
+            control<QDateTimeEdit>(host, "loomAiScheduledWorkflowExpires")->setDateTime(expires);
+            auto* review = control<QPushButton>(host, "loomAiScheduledWorkflowReviewButton");
+            verify(review->isEnabled(), "appointment review was not available");
+            review->click();
+            until([&] {
+                auto* approval = host.chat()->findChild<QDialog*>("loomAiScheduledWorkflowReviewDialog");
+                return approval && approval->isVisible();
+            }, "appointment did not open explicit approval");
+            auto* approval = control<QDialog>(host, "loomAiScheduledWorkflowReviewDialog");
+            const auto expectedDigest = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+            const auto model = qEnvironmentVariable("LOOM_AI_VLLM_MODEL", "qwen35-4b");
+            verify(control<QLabel>(host, "loomAiScheduledWorkflowReviewMaterial")->text() == name &&
+                   control<QLabel>(host, "loomAiScheduledWorkflowReviewSha256")->text() == expectedDigest &&
+                   control<QLabel>(host, "loomAiScheduledWorkflowReviewModel")->text() == model &&
+                   control<QLabel>(host, "loomAiScheduledWorkflowReviewEndpoint")->text() == qEnvironmentVariable("LOOM_AI_VLLM_ENDPOINT") &&
+                   control<QPlainTextEdit>(host, "loomAiScheduledWorkflowReviewPrompt")->toPlainText() == prompt &&
+                   control<QPlainTextEdit>(host, "loomAiScheduledWorkflowReviewPreview")->toPlainText() == QString::fromUtf8(bytes),
+                   "appointment confirmation lost the precise bytes, route, or prompt");
+            verify(control<QLabel>(host, "loomAiScheduledWorkflowReviewDue")->text().contains(
+                       due.toUTC().toString(Qt::ISODateWithMs)) &&
+                   control<QLabel>(host, "loomAiScheduledWorkflowReviewExpires")->text().contains(
+                       expires.toUTC().toString(Qt::ISODateWithMs)), "approval showed the wrong execution or expiry time");
+            if (capture) verify(approval->grab().save(QDir(input.evidence).filePath("scheduled-workflow-approval.png")),
+                               "could not capture the explicit appointment approval");
+            control<QPushButton>(host, "loomAiScheduledWorkflowConfirm")->click();
+            until([&] {
+                const auto records = rows->findItems(name, Qt::MatchStartsWith);
+                return records.size() == 1 && records.front()->text().contains(QStringLiteral("已预约"));
+            }, "authorized workflow was not armed");
+        };
+        const auto approvedName = QStringLiteral("scheduled-proof.md");
+        const auto cancelledName = QStringLiteral("scheduled-revoked.md");
+        approve(approvedName, QStringLiteral("Sample label: 榆树.\nVerification code: 91468253071.\n").toUtf8(),
+                QStringLiteral("Respond with only the verification code from the scheduled document."), true);
+        approve(cancelledName, "Private revoked code: 76310429852.\n", "Do not execute this revoked scheduled summary.", false);
+        const auto revoked = rows->findItems(cancelledName, Qt::MatchStartsWith);
+        verify(revoked.size() == 1, "cannot locate the second authorized appointment");
+        const auto revokedId = revoked.front()->data(Qt::UserRole).toString();
+        rows->setCurrentItem(revoked.front());
+        auto* cancel = control<QPushButton>(host, "loomAiScheduledWorkflowCancel");
+        verify(cancel->isEnabled(), "upcoming workflow is not cancellable");
+        cancel->click();
+        until([&] {
+            const auto records = rows->findItems(cancelledName, Qt::MatchStartsWith);
+            return records.size() == 1 && records.front()->text().contains(QStringLiteral("已取消"));
+        }, "revoked appointment did not show a terminal state");
+        until([&] {
+            QFile timing(trial.filePath("journal/workflow-schedules/schedules.json"));
+            if (!timing.open(QIODevice::ReadOnly)) return false;
+            const auto entries = QJsonDocument::fromJson(timing.readAll()).object().value("entries").toArray();
+            return std::any_of(entries.cbegin(), entries.cend(), [&](const auto& value) {
+                const auto entry = value.toObject();
+                return entry.value("id").toString() == revokedId && entry.value("cancelled").toBool();
+            });
+        }, "revoked appointment was not durably cancelled in Harness");
+        verify(QDateTime::currentMSecsSinceEpoch() < due.toMSecsSinceEpoch(), "host did not close before the selected occurrence");
+        verify(dialog->grab().save(QDir(input.evidence).filePath("scheduled-workflow-armed-and-revoked.png")),
+               "could not capture the armed and revoked appointments");
+    } else {
+        const bool delivery = phase == "scheduled-deliver";
+        verify(delivery || phase == "scheduled-reopen", "unknown scheduled workflow phase");
+        if (delivery) {
+            until([&] { return QFileInfo::exists(trial.filePath("headless-model-replied")); },
+                  "due workflow never completed a model request while its view was closed", 80000);
+            verify(!host.chat(), "AI view opened before the headless model request completed");
+        }
+        host.showChat();
+        until([&] {
+            return answersWith(host, "91468253071") == 1 &&
+                control<QPushButton>(host, "loomAiStop")->isHidden() &&
+                toolEvents(host, QStringLiteral("资料读取完成")) == 1 &&
+                toolEvents(host, QStringLiteral("工作流 · 摘要完成")) == 1;
+        }, "scheduled work did not render its completed answer and workflow steps");
+        verify(toolEvents(host, QStringLiteral("资料读取申请")) == 1 &&
+               toolEvents(host, QStringLiteral("用户允许本次读取")) == 1, "scheduled material was approved more than once");
+        auto* report = reportForAnswer(host, "91468253071");
+        verify(report != nullptr, "scheduled answer left no report");
+        control<QScrollArea>(host, "loomAiTranscriptScroll")->ensureWidgetVisible(report, 0, 10);
+        host.capture(QDir(input.evidence).filePath(delivery ? "scheduled-workflow-delivered.png" : "scheduled-workflow-reopened.png"));
+        if (!delivery) {
+            QElapsedTimer passive;
+            passive.start();
+            until([&] { return passive.elapsed() >= 2100; }, "cold scheduled view did not remain open for a polling interval");
+        }
+    }
+    host.close();
+}
+
 void exerciseWorkflow(const Inputs& input, const QString& root, const QString& phase)
 {
     const QDir trial(root);
@@ -814,7 +964,8 @@ void child(const QStringList& original, const QString& phase, const QString& dir
                process.exitStatus() == QProcess::CrashExit, "did not interrupt the held model reply in the installed host");
         return;
     }
-    const bool liveModel = phase.startsWith("live") || phase == "workflow-retry" || phase == "run-media-preview";
+    const bool liveModel = phase.startsWith("live") || phase == "workflow-retry" || phase == "scheduled-deliver" ||
+                           phase == "run-media-preview";
     const auto timeout = phase == "live-agent-workspace-query" ? 415000 :
         (phase == "live-agent-workspace-search" || phase == "live-agent-workspace-read" ||
          phase == "live-agent-workspace-artifact") ? 235000 : phase.startsWith("goal-") ? 155000 :
@@ -865,13 +1016,14 @@ int main(int argc, char** argv)
         if (arguments.size() <= 7) {
             const auto live = arguments.size() == 7 ? arguments.takeLast() : QString{};
             const QStringList workflowPhases{"live-workflow","workflow-deny","workflow-crash","workflow-unknown","workflow-retry"};
+            const QStringList scheduledPhases{"scheduled-init", "scheduled-create", "scheduled-deliver", "scheduled-reopen"};
             const QStringList goalPhases{"goal-legacy", "goal-complete", "goal-crash", "goal-inspect", "goal-resume"};
             const QStringList reminderPhases{"reminder-init", "reminder-init-other", "reminder-create", "reminder-check-other",
                                             "reminder-deliver", "reminder-reopen", "calendar-old", "calendar-create",
                                             "calendar-reopen", "calendar-deliver", "calendar-final"};
             const QStringList artifactPhases{"live-agent-workspace-artifact", "reopen-agent-workspace-artifact",
                                              "legacy-agent-workspace-artifact", "restore-agent-workspace-artifact"};
-            verify(live.isEmpty() || artifactPhases.contains(live) || workflowPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
+            verify(live.isEmpty() || artifactPhases.contains(live) || workflowPhases.contains(live) || scheduledPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
                 live == "live-agent-workspace-search" || live == "legacy-agent-workspace-search" ||
@@ -980,8 +1132,10 @@ int main(int argc, char** argv)
                 child(arguments, "upgrade-reopen", trial.path());
                 return 0;
             }
-            if (live.startsWith("workflow-") || reminderPhases.contains(live)) {
-                const auto shared = qEnvironmentVariable(reminderPhases.contains(live) ? "LOOM_AI_REMINDER_TRIAL" : "LOOM_AI_WORKFLOW_TRIAL");
+            if (live.startsWith("workflow-") || reminderPhases.contains(live) || scheduledPhases.contains(live)) {
+                const auto environment = scheduledPhases.contains(live) ? "LOOM_AI_SCHEDULED_TRIAL" :
+                    reminderPhases.contains(live) ? "LOOM_AI_REMINDER_TRIAL" : "LOOM_AI_WORKFLOW_TRIAL";
+                const auto shared = qEnvironmentVariable(environment);
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated installation trial");
                 child(arguments, live, shared);
                 return 0;
@@ -1188,6 +1342,7 @@ int main(int argc, char** argv)
             exerciseInstalledGoal(host, root, input.evidence, phase);
             host.close();
         }
+        else if (phase.startsWith("scheduled-")) exerciseScheduledWorkflow(input, root, phase);
         else if (phase == "live-workflow" || phase == "reopen-workflow" || phase.startsWith("workflow-"))
             exerciseWorkflow(input, root, phase);
         else if (phase == QStringLiteral("live-plan")) exerciseLivePlan(input, root);

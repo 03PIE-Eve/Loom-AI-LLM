@@ -10,9 +10,12 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSet>
+#include <QTextCodec>
+#include <QUrl>
 #include <QUuid>
 #include <sqlite3.h>
 
+#include <algorithm>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -222,6 +225,23 @@ CREATE INDEX reminder_inbox_conversation ON reminder_inbox(conversation,due_ms);
 PRAGMA user_version=9;
 )sql";
 
+// This optional domain is additive. The v10 reader can still open ordinary history.
+constexpr const char* ScheduledWorkflowSchema = R"sql(
+CREATE TABLE IF NOT EXISTS scheduled_workflow_grants_v1(
+    id TEXT PRIMARY KEY NOT NULL, origin_scope TEXT NOT NULL,
+    conversation TEXT NOT NULL REFERENCES conversations(id),
+    title TEXT NOT NULL, prompt TEXT NOT NULL,
+    provider TEXT NOT NULL CHECK(provider='vllm'), model TEXT NOT NULL, endpoint TEXT NOT NULL,
+    material_id TEXT NOT NULL, material_name TEXT NOT NULL, material_bytes BLOB NOT NULL,
+    material_sha256 BLOB NOT NULL CHECK(length(material_sha256)=64),
+    approved_ms INTEGER NOT NULL CHECK(approved_ms>0), due_ms INTEGER NOT NULL CHECK(due_ms>approved_ms),
+    expires_ms INTEGER NOT NULL CHECK(expires_ms>due_ms),
+    state TEXT NOT NULL CHECK(state IN ('arming','armed','due','admitted','cancelled','missed','expired','route_changed')),
+    run TEXT UNIQUE REFERENCES runs(id),
+    CHECK(state<>'admitted' OR run IS NOT NULL));
+CREATE INDEX IF NOT EXISTS scheduled_workflow_owner_v1 ON scheduled_workflow_grants_v1(origin_scope,conversation,due_ms);
+)sql";
+
 constexpr const char* GoalsMigration = R"sql(
 CREATE TABLE conversation_goals(conversation TEXT PRIMARY KEY NOT NULL REFERENCES conversations(id),
     id TEXT UNIQUE NOT NULL, revision INTEGER NOT NULL CHECK(revision>0), objective TEXT NOT NULL,
@@ -331,6 +351,30 @@ HistoryAdmission createRun(sqlite3* db, const QString& conversation, const QStri
     return entry;
 }
 
+HistoryAdmission submitInConversation(sqlite3* db, const HistorySubmission& input, const QString& conversation,
+                                      const QByteArray& hash)
+{
+    if (const auto known = previousAdmission(db, conversation, input.requestKey, hash)) return *known;
+    const auto taskId = createTask(db, conversation, input);
+    for (const auto& material : input.materials) {
+        require(!material.allowModelSend || (!material.approvedEndpoint.isEmpty()
+                && material.approvedEndpoint == input.endpoint), "Material authorization refers to a different endpoint");
+        Statement snapshot(db, "INSERT INTO materials(task,id,name,content,sha256,allow_send,approved_endpoint)"
+                               " VALUES(?,?,?,?,?,?,?)");
+        snapshot.bind(1, taskId);
+        snapshot.bind(2, material.materialId.isEmpty() ? newId() : material.materialId);
+        snapshot.bind(3, material.name);
+        snapshot.bind(4, material.content);
+        snapshot.bind(5, digest(material.content));
+        snapshot.bind(6, qint64(material.allowModelSend));
+        snapshot.bind(7, material.approvedEndpoint);
+        snapshot.next();
+    }
+    const auto admitted = createRun(db, conversation, taskId, input.requestKey, hash);
+    if (input.reviewFiles) storeEvent(db, admitted.runId, QStringLiteral("workspace_review_requested"), {});
+    return admitted;
+}
+
 bool cancelRun(sqlite3* db, const QString& runId)
 {
     Statement update(db, "UPDATE runs SET status='cancelling' WHERE id=? AND status='running'");
@@ -387,6 +431,7 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
         identity.next();
     }
     if (version < 10) execute(db, GoalsMigration);
+    execute(db, ScheduledWorkflowSchema);
     execute(db, "INSERT INTO events(run,kind,text) SELECT id,'interrupted','' FROM runs"
                 " WHERE status IN ('running','cancelling');"
                 "UPDATE runs SET status='interrupted' WHERE status IN ('running','cancelling');"
@@ -443,6 +488,386 @@ QVector<HistoryReminder> HistoryStore::reminderInbox(const QString& conversation
     while (inbox.next())
         result.append({inbox.string(0), inbox.string(1), inbox.string(2), inbox.string(3), inbox.number(4)});
     return result;
+}
+
+namespace {
+using ScheduledDefinition = ports::ScheduledWorkflowDefinition;
+using ScheduledEntry = ports::ScheduledWorkflowEntry;
+
+constexpr qint64 lastScheduleUtcMs = 253402300799999LL;
+constexpr int scheduledMaterialLimit = 4 * 1024 * 1024;
+constexpr char scheduledProjection[] =
+    "SELECT id,origin_scope,conversation,due_ms,title,prompt,provider,model,endpoint,"
+    "material_name,material_sha256,expires_ms,state,run FROM scheduled_workflow_grants_v1 ";
+
+bool scheduledText(const QString& text, int limit)
+{
+    return !text.trimmed().isEmpty() && text.size() <= limit &&
+        QString::fromUtf8(text.toUtf8()) == text &&
+        std::none_of(text.cbegin(), text.cend(), [](QChar ch) {
+            return ch.category() == QChar::Other_Control && ch != '\n' && ch != '\r' && ch != '\t';
+        });
+}
+
+bool scheduledRouteValid(const HistoryScheduledRoute& route)
+{
+    if (route.provider != "vllm" || route.model != route.model.trimmed() || !scheduledText(route.model, 512) ||
+        route.model.contains('\r') || route.model.contains('\n') || route.model.contains('\t') ||
+        route.endpoint.size() > 2048) return false;
+    const QUrl url(route.endpoint, QUrl::StrictMode);
+    if (!url.isValid() || url.toString() != route.endpoint || (url.scheme() != "http" && url.scheme() != "https") ||
+        url.path().size() < 2 || !url.userInfo().isEmpty() || url.hasQuery() || url.hasFragment() ||
+        url.port(80) <= 0 || url.port(80) > 65535) return false;
+    const auto host = url.host();
+    if (host == "localhost" || host == "::1") return true;
+    const auto parts = host.split('.');
+    if (parts.size() != 4 || parts.front() != "127") return false;
+    return std::all_of(parts.cbegin(), parts.cend(), [](const QString& part) {
+        bool parsed = false;
+        const auto value = part.toUInt(&parsed);
+        return parsed && value <= 255 && QString::number(value) == part;
+    });
+}
+
+bool sameScheduledRoute(const HistoryScheduledRoute& a, const HistoryScheduledRoute& b)
+{
+    return a.provider == b.provider && a.model == b.model && a.endpoint == b.endpoint;
+}
+
+bool scheduledDefinitionValid(const ScheduledDefinition& definition, const QString& scope)
+{
+    return !scope.isEmpty() && definition.scope == scope && scheduledText(definition.conversationId, 256) &&
+        !definition.id.isEmpty() && definition.id.size() <= 128 &&
+        std::all_of(definition.id.cbegin(), definition.id.cend(), [](QChar ch) {
+            return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') ||
+                   (ch >= 'A' && ch <= 'Z') || ch == '-' || ch == '_';
+        }) &&
+        definition.dueAtUtcMs > 0 && definition.dueAtUtcMs <= lastScheduleUtcMs;
+}
+
+bool sameScheduledDefinition(const ScheduledDefinition& a, const ScheduledDefinition& b)
+{
+    return a.id == b.id && a.scope == b.scope && a.conversationId == b.conversationId && a.dueAtUtcMs == b.dueAtUtcMs;
+}
+
+bool scheduledPending(const ScheduledEntry& entry, const QString& scope, qint64 nowUtcMs)
+{
+    return scheduledDefinitionValid(entry.definition, scope) && !entry.cancelled &&
+        !entry.lastAcknowledgedAtUtcMs && entry.pendingAtUtcMs == entry.definition.dueAtUtcMs &&
+        nowUtcMs >= entry.pendingAtUtcMs && nowUtcMs <= lastScheduleUtcMs;
+}
+
+bool scheduledMaterialValid(const QByteArray& bytes)
+{
+    if (bytes.isEmpty() || bytes.size() > scheduledMaterialLimit) return false;
+    QTextCodec::ConverterState state;
+    const auto text = QTextCodec::codecForName("UTF-8")->toUnicode(bytes.constData(), bytes.size(), &state);
+    return !state.invalidChars && !state.remainingChars && !text.contains(QChar::Null);
+}
+
+void bindScheduledDefinition(Statement& query, const ScheduledDefinition& definition, int start = 1)
+{
+    query.bind(start, definition.id);
+    query.bind(start + 1, definition.scope);
+    query.bind(start + 2, definition.conversationId);
+    query.bind(start + 3, definition.dueAtUtcMs);
+}
+
+HistoryScheduledWorkflow scheduledProjectionRow(const Statement& row)
+{
+    static const QHash<QString, HistoryScheduledWorkflowState> states{
+        {"arming", HistoryScheduledWorkflowState::Arming}, {"armed", HistoryScheduledWorkflowState::Armed},
+        {"due", HistoryScheduledWorkflowState::Due}, {"admitted", HistoryScheduledWorkflowState::Admitted},
+        {"cancelled", HistoryScheduledWorkflowState::Cancelled}, {"missed", HistoryScheduledWorkflowState::Missed},
+        {"expired", HistoryScheduledWorkflowState::Expired}, {"route_changed", HistoryScheduledWorkflowState::RouteChanged}
+    };
+    const auto state = states.constFind(row.string(12));
+    require(state != states.cend(), "Invalid scheduled workflow state");
+    return {{row.string(0), row.string(1), row.string(2), row.number(3)}, row.string(4), row.string(5),
+            {row.string(6), row.string(7), row.string(8)}, row.string(9), row.bytes(10), row.number(11),
+            state.value(), row.string(13)};
+}
+
+std::optional<HistoryScheduledWorkflow> scheduledWorkflow(sqlite3* db, const QString& scope, const QString& id)
+{
+    const auto sql = QByteArray(scheduledProjection) + "WHERE origin_scope=? AND id=?";
+    Statement query(db, sql.constData());
+    query.bind(1, scope);
+    query.bind(2, id);
+    return query.next() ? std::optional<HistoryScheduledWorkflow>(scheduledProjectionRow(query)) : std::nullopt;
+}
+} // namespace
+
+QString HistoryStore::scheduledWorkflowScope() const
+{
+    const auto scope = reminderScope();
+    return scope.isEmpty() ? QString{} :
+        QString::fromLatin1(digest(QByteArrayLiteral("loom.ai.scheduled-workflow/v1:") + scope.toLatin1()));
+}
+
+HistoryScheduledWorkflow HistoryStore::saveScheduledWorkflow(const HistoryScheduledWorkflowGrant& grant, qint64 nowUtcMs)
+{
+    const auto& definition = grant.definition;
+    const auto materialHash = digest(grant.materialBytes);
+    require(scheduledDefinitionValid(definition, scheduledWorkflowScope()) && scheduledText(grant.title, 160) &&
+            scheduledText(grant.prompt, 4096) && scheduledRouteValid(grant.route) &&
+            scheduledText(grant.materialName, 256) && !grant.materialName.contains('/') &&
+            !grant.materialName.contains('\\') && !grant.materialName.contains(':') &&
+            scheduledMaterialValid(grant.materialBytes) && nowUtcMs > 0 &&
+            grant.expiresAtUtcMs > definition.dueAtUtcMs && grant.expiresAtUtcMs <= lastScheduleUtcMs,
+            "Invalid scheduled workflow grant");
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    if (const auto existing = scheduledWorkflow(db, definition.scope, definition.id)) {
+        require(sameScheduledDefinition(existing->definition, definition) && existing->title == grant.title &&
+                existing->prompt == grant.prompt && sameScheduledRoute(existing->route, grant.route) &&
+                existing->materialName == grant.materialName && existing->materialSha256 == materialHash &&
+                existing->expiresAtUtcMs == grant.expiresAtUtcMs, "Scheduled workflow ID already has a different grant");
+        transaction.commit();
+        return *existing;
+    }
+    const auto target = conversation(definition.conversationId);
+    require(target && !target->archived && nowUtcMs < definition.dueAtUtcMs,
+            "Schedule a future workflow in an active conversation");
+    Statement add(db, R"sql(INSERT INTO scheduled_workflow_grants_v1(
+        id,origin_scope,conversation,due_ms,title,prompt,provider,model,endpoint,material_id,material_name,material_bytes,
+        material_sha256,approved_ms,expires_ms,state) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'arming'))sql");
+    bindScheduledDefinition(add, definition);
+    add.bind(5, grant.title);
+    add.bind(6, grant.prompt);
+    add.bind(7, grant.route.provider);
+    add.bind(8, grant.route.model);
+    add.bind(9, grant.route.endpoint);
+    add.bind(10, newId());
+    add.bind(11, grant.materialName);
+    add.bind(12, grant.materialBytes);
+    add.bind(13, materialHash);
+    add.bind(14, nowUtcMs);
+    add.bind(15, grant.expiresAtUtcMs);
+    add.next();
+    transaction.commit();
+    return {definition, grant.title, grant.prompt, grant.route, grant.materialName, materialHash, grant.expiresAtUtcMs};
+}
+
+QVector<HistoryScheduledWorkflow> HistoryStore::scheduledWorkflows(const QString& conversationId) const
+{
+    const auto scope = scheduledWorkflowScope();
+    if (scope.isEmpty()) return {};
+    const auto sql = QByteArray(scheduledProjection) +
+        "WHERE origin_scope=? AND (?='' OR conversation=?) ORDER BY due_ms,id";
+    Statement query(database_->handle, sql.constData());
+    query.bind(1, scope);
+    query.bind(2, conversationId);
+    query.bind(3, conversationId);
+    QVector<HistoryScheduledWorkflow> result;
+    while (query.next()) result.append(scheduledProjectionRow(query));
+    return result;
+}
+
+bool HistoryStore::markScheduledWorkflowArmed(const ScheduledDefinition& definition)
+{
+    if (!scheduledDefinitionValid(definition, scheduledWorkflowScope())) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    Statement update(db, R"sql(UPDATE scheduled_workflow_grants_v1
+        SET state=CASE WHEN state='arming' THEN 'armed' ELSE state END
+        WHERE id=? AND origin_scope=? AND conversation=? AND due_ms=? AND state IN ('arming','armed','due','admitted'))sql");
+    bindScheduledDefinition(update, definition);
+    update.next();
+    const bool marked = sqlite3_changes(db) == 1;
+    transaction.commit();
+    return marked;
+}
+
+bool HistoryStore::markScheduledWorkflowDue(const ScheduledEntry& entry, qint64 nowUtcMs)
+{
+    if (!scheduledPending(entry, scheduledWorkflowScope(), nowUtcMs)) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    Statement update(db, R"sql(UPDATE scheduled_workflow_grants_v1
+        SET state=CASE WHEN state='admitted' THEN state ELSE 'due' END
+        WHERE id=? AND origin_scope=? AND conversation=? AND due_ms=?
+        AND (state='admitted' OR (state IN ('arming','armed','due') AND expires_ms>?)))sql");
+    bindScheduledDefinition(update, entry.definition);
+    update.bind(5, nowUtcMs);
+    update.next();
+    const bool marked = sqlite3_changes(db) == 1;
+    transaction.commit();
+    return marked;
+}
+
+bool HistoryStore::markScheduledWorkflowMissed(const ScheduledDefinition& definition, qint64 nowUtcMs)
+{
+    if (!scheduledDefinitionValid(definition, scheduledWorkflowScope()) ||
+        nowUtcMs < definition.dueAtUtcMs || nowUtcMs > lastScheduleUtcMs) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    Statement update(db, R"sql(UPDATE scheduled_workflow_grants_v1 SET state='missed',material_bytes=X''
+        WHERE id=? AND origin_scope=? AND conversation=? AND due_ms=? AND state IN ('arming','armed','due','missed'))sql");
+    bindScheduledDefinition(update, definition);
+    update.next();
+    const bool marked = sqlite3_changes(db) == 1;
+    transaction.commit();
+    return marked;
+}
+
+bool HistoryStore::markScheduledWorkflowRouteChanged(const ScheduledDefinition& definition, const HistoryScheduledRoute& route)
+{
+    if (!scheduledDefinitionValid(definition, scheduledWorkflowScope())) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    Statement update(db, R"sql(UPDATE scheduled_workflow_grants_v1 SET state='route_changed',material_bytes=X''
+        WHERE id=? AND origin_scope=? AND conversation=? AND due_ms=? AND state IN ('due','route_changed')
+        AND (provider<>? OR model<>? OR endpoint<>?))sql");
+    bindScheduledDefinition(update, definition);
+    update.bind(5, route.provider);
+    update.bind(6, route.model);
+    update.bind(7, route.endpoint);
+    update.next();
+    const bool marked = sqlite3_changes(db) == 1;
+    transaction.commit();
+    return marked;
+}
+
+void HistoryStore::expireScheduledWorkflows(qint64 nowUtcMs)
+{
+    const auto scope = scheduledWorkflowScope();
+    if (scope.isEmpty() || nowUtcMs <= 0 || nowUtcMs > lastScheduleUtcMs) return;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    Statement update(db, R"sql(UPDATE scheduled_workflow_grants_v1 SET state='expired',material_bytes=X''
+        WHERE origin_scope=? AND expires_ms<=? AND state IN ('arming','armed','due'))sql");
+    update.bind(1, scope);
+    update.bind(2, nowUtcMs);
+    update.next();
+    transaction.commit();
+}
+
+bool HistoryStore::cancelScheduledWorkflow(const QString& conversationId, const QString& id)
+{
+    const auto scope = scheduledWorkflowScope();
+    if (scope.isEmpty() || conversationId.isEmpty() || id.isEmpty()) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    Statement lookup(db, R"sql(SELECT COALESCE(s.run,''),s.state FROM scheduled_workflow_grants_v1 s
+        LEFT JOIN runs r ON r.id=s.run WHERE s.id=? AND s.origin_scope=? AND s.conversation=?
+        AND (s.state IN ('arming','armed','due','cancelled')
+             OR (s.state='admitted' AND r.status IN ('running','cancelling'))))sql");
+    lookup.bind(1, id);
+    lookup.bind(2, scope);
+    lookup.bind(3, conversationId);
+    if (!lookup.next()) return false;
+    if (lookup.string(1) != "cancelled") {
+        const auto run = lookup.string(0);
+        Statement update(db, "UPDATE scheduled_workflow_grants_v1 SET state='cancelled',material_bytes=X'' WHERE id=?");
+        update.bind(1, id);
+        update.next();
+        if (!run.isEmpty()) cancelRun(db, run);
+    }
+    transaction.commit();
+    return true;
+}
+
+std::optional<HistoryScheduledWorkflowAdmission> HistoryStore::admitScheduledWorkflow(
+    const ScheduledEntry& entry, const HistoryScheduledRoute& route, qint64 nowUtcMs)
+{
+    const auto& definition = entry.definition;
+    if (!scheduledPending(entry, scheduledWorkflowScope(), nowUtcMs)) return {};
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto grant = scheduledWorkflow(db, definition.scope, definition.id);
+    if (!grant || !sameScheduledDefinition(grant->definition, definition)) return {};
+    if (grant->state == HistoryScheduledWorkflowState::Admitted) {
+        Statement run(db, "SELECT task,attempt FROM runs WHERE id=? AND conversation=?");
+        run.bind(1, grant->runId);
+        run.bind(2, definition.conversationId);
+        require(run.next(), "Missing scheduled workflow Run");
+        HistoryAdmission existing{run.string(0), grant->runId, run.string(1), true, definition.conversationId};
+        transaction.commit();
+        return HistoryScheduledWorkflowAdmission{std::move(existing), {}};
+    }
+    if (grant->state != HistoryScheduledWorkflowState::Due || !sameScheduledRoute(route, grant->route) ||
+        nowUtcMs >= grant->expiresAtUtcMs) return {};
+    Statement eligible(db, R"sql(SELECT 1 FROM conversations c WHERE c.id=? AND c.archived=0
+        AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.conversation=c.id AND r.status IN ('running','cancelling')))sql");
+    eligible.bind(1, definition.conversationId);
+    if (!eligible.next()) return {};
+    Statement snapshot(db, "SELECT material_id,material_bytes FROM scheduled_workflow_grants_v1 WHERE id=?");
+    snapshot.bind(1, definition.id);
+    require(snapshot.next(), "Missing scheduled material");
+    auto materialBytes = snapshot.bytes(1);
+    require(!snapshot.string(0).isEmpty() && scheduledMaterialValid(materialBytes) && digest(materialBytes) == grant->materialSha256,
+            "Scheduled material snapshot does not match its approval");
+
+    const auto request = QStringLiteral("schedule/%1/%2").arg(definition.id).arg(definition.dueAtUtcMs);
+    HistorySubmission input{definition.conversationId, request, grant->prompt, route.provider, route.model, route.endpoint,
+        {{grant->materialName, std::move(materialBytes), true, route.endpoint, snapshot.string(0), grant->materialSha256}},
+        "agent", "material-workflow"};
+    auto admitted = submitInConversation(db, input, definition.conversationId, fingerprint(input));
+    require(!admitted.replayed, "Scheduled admission already exists without a committed occurrence");
+    Statement claim(db, R"sql(UPDATE scheduled_workflow_grants_v1 SET state='admitted',run=?,material_bytes=X''
+        WHERE id=? AND origin_scope=? AND conversation=? AND due_ms=? AND run IS NULL AND state='due' AND expires_ms>?)sql");
+    claim.bind(1, admitted.runId);
+    bindScheduledDefinition(claim, definition, 2);
+    claim.bind(6, nowUtcMs);
+    claim.next();
+    require(sqlite3_changes(db) == 1, "Scheduled occurrence changed while claiming the Run");
+    transaction.commit();
+    return HistoryScheduledWorkflowAdmission{std::move(admitted), std::move(input)};
+}
+
+bool HistoryStore::canDispatchScheduledWorkflow(const HistoryAdmission& admission, const HistoryScheduledRoute& route,
+                                                qint64 nowUtcMs) const
+{
+    const auto scope = scheduledWorkflowScope();
+    if (scope.isEmpty() || admission.replayed || nowUtcMs <= 0 || nowUtcMs > lastScheduleUtcMs) return false;
+    Statement query(database_->handle, R"sql(SELECT 1 FROM scheduled_workflow_grants_v1 s
+        JOIN runs r ON r.id=s.run AND r.conversation=s.conversation JOIN tasks t ON t.id=r.task
+        JOIN conversations c ON c.id=r.conversation
+        WHERE s.origin_scope=? AND s.state='admitted' AND s.due_ms<=? AND s.expires_ms>?
+        AND c.archived=0 AND r.status='running' AND r.id=? AND r.attempt=? AND r.task=? AND r.conversation=?
+        AND t.mode='agent' AND t.preset='material-workflow' AND t.provider=s.provider AND t.model=s.model
+        AND t.endpoint=s.endpoint AND s.provider=? AND s.model=? AND s.endpoint=?)sql");
+    query.bind(1, scope);
+    query.bind(2, nowUtcMs);
+    query.bind(3, nowUtcMs);
+    query.bind(4, admission.runId);
+    query.bind(5, admission.attemptId);
+    query.bind(6, admission.taskId);
+    query.bind(7, admission.conversationId);
+    query.bind(8, route.provider);
+    query.bind(9, route.model);
+    query.bind(10, route.endpoint);
+    return query.next();
+}
+
+bool HistoryStore::recordScheduledWorkflowRead(const HistoryAdmission& admission, const HistoryScheduledRoute& route,
+                                              const QString& materialId, const QByteArray& materialSha256,
+                                              const QString& approvalText, qint64 nowUtcMs)
+{
+    if (materialId.isEmpty() || !hexDigest(materialSha256) || !scheduledText(approvalText, 4096)) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    if (!canDispatchScheduledWorkflow(admission, route, nowUtcMs)) return false;
+    Statement approvedMaterial(db, R"sql(SELECT m.content FROM scheduled_workflow_grants_v1 s
+        JOIN runs r ON r.id=s.run JOIN materials m ON m.task=r.task AND m.id=s.material_id
+        WHERE s.run=? AND s.material_id=? AND s.material_sha256=? AND m.sha256=s.material_sha256
+        AND m.allow_send=1 AND m.approved_endpoint=s.endpoint
+        AND EXISTS(SELECT 1 FROM events e WHERE e.run=r.id AND e.update_id='workflow-read'
+                   AND e.kind='approval_requested' AND e.text=?))sql");
+    approvedMaterial.bind(1, admission.runId);
+    approvedMaterial.bind(2, materialId);
+    approvedMaterial.bind(3, materialSha256);
+    approvedMaterial.bind(4, approvalText);
+    if (!approvedMaterial.next() || digest(approvedMaterial.bytes(0)) != materialSha256) return false;
+    Statement decision(db, R"sql(INSERT INTO events(run,update_id,kind,text)
+        VALUES(?,'llm.decision/workflow-read','decision_allowed',?) ON CONFLICT(run,update_id) DO NOTHING)sql");
+    decision.bind(1, admission.runId);
+    decision.bind(2, approvalText);
+    decision.next();
+    const bool recorded = sqlite3_changes(db) == 1;
+    transaction.commit();
+    return recorded;
 }
 
 QString HistoryStore::createWorkspace(const QString& name)
@@ -674,7 +1099,9 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
             task.bind(3, sourceTask);
             task.next();
             Statement material(db, R"sql(INSERT INTO materials(task,id,name,content,sha256,allow_send,approved_endpoint)
-                SELECT ?,id,name,content,sha256,allow_send,approved_endpoint FROM materials WHERE task=? ORDER BY rowid)sql");
+                SELECT ?,m.id,m.name,m.content,m.sha256,m.allow_send,m.approved_endpoint FROM materials m
+                WHERE m.task=? AND NOT EXISTS(SELECT 1 FROM scheduled_workflow_grants_v1 s JOIN runs r ON r.id=s.run
+                    WHERE r.task=m.task) ORDER BY m.rowid)sql");
             material.bind(1, copy);
             material.bind(2, sourceTask);
             material.next();
@@ -695,7 +1122,9 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
         storeEvent(db, runId, QStringLiteral("branch_origin"), sourceRun);
         Statement events(db, R"sql(INSERT INTO events(run,update_id,kind,text)
             SELECT ?,update_id,kind,text FROM events WHERE run=? AND kind NOT IN ('branch_origin','workspace_search_artifact')
-            AND (update_id IS NULL OR kind NOT IN ('workspace_review_requested','workspace_review')) ORDER BY seq)sql");
+            AND (update_id IS NULL OR kind NOT IN ('workspace_review_requested','workspace_review'))
+            AND (update_id IS NULL OR update_id<>'llm.decision/workflow-read'
+                OR NOT EXISTS(SELECT 1 FROM scheduled_workflow_grants_v1 s WHERE s.run=events.run)) ORDER BY seq)sql");
         events.bind(1, runId);
         events.bind(2, sourceRun);
         events.next();
@@ -732,25 +1161,8 @@ HistoryAdmission HistoryStore::submit(const HistorySubmission& input)
             link.next();
         }
     }
-    if (const auto known = previousAdmission(db, conversation, input.requestKey, hash)) return *known;
-    const auto taskId = createTask(db, conversation, input);
-    if (!input.presetId.isEmpty()) setPreferredPreset(conversation, input.presetId);
-    for (const auto& material : input.materials) {
-        require(!material.allowModelSend || (!material.approvedEndpoint.isEmpty()
-                && material.approvedEndpoint == input.endpoint), "Material authorization refers to a different endpoint");
-        Statement snapshot(db, "INSERT INTO materials(task,id,name,content,sha256,allow_send,approved_endpoint)"
-                               " VALUES(?,?,?,?,?,?,?)");
-        snapshot.bind(1, taskId);
-        snapshot.bind(2, material.materialId.isEmpty() ? newId() : material.materialId);
-        snapshot.bind(3, material.name);
-        snapshot.bind(4, material.content);
-        snapshot.bind(5, digest(material.content));
-        snapshot.bind(6, qint64(material.allowModelSend));
-        snapshot.bind(7, material.approvedEndpoint);
-        snapshot.next();
-    }
-    const auto admitted = createRun(db, conversation, taskId, input.requestKey, hash);
-    if (input.reviewFiles) storeEvent(db, admitted.runId, QStringLiteral("workspace_review_requested"), {});
+    const auto admitted = submitInConversation(db, input, conversation, hash);
+    if (!admitted.replayed && !input.presetId.isEmpty()) setPreferredPreset(conversation, input.presetId);
     transaction.commit();
     return admitted;
 }
