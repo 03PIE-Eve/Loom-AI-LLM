@@ -2,6 +2,7 @@
 #include "installed_skills.hpp"
 #include "installed_reminders.hpp"
 #include "installed_files.hpp"
+#include "installed_workspace_query.hpp"
 #include "installed_goals.hpp"
 #include "installed_workspace_search.hpp"
 
@@ -792,7 +793,7 @@ int main(int argc, char** argv)
             verify(live.isEmpty() || workflowPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
-                live == "live-agent-workspace-search" || live == "legacy-agent-workspace-search" ||
+                live == "live-agent-workspace-search" || live == "legacy-agent-workspace-search" || live == "workspace-query-upgrade" ||
                 live == QStringLiteral("live") || live == QStringLiteral("live-tool")
                 || live == QStringLiteral("live-plan") || live == QStringLiteral("live-summary") || live == QStringLiteral("live-catalog"),
                 "unknown optional integration mode");
@@ -804,6 +805,14 @@ int main(int argc, char** argv)
                 "cannot allocate isolated workspaces");
             stageRuntime(input.runtime, runtimeCopy.path());
             arguments[0] = runtimeCopy.path();
+            if (live == "workspace-query-upgrade") {
+                const auto shared = qEnvironmentVariable("LOOM_AI_QUERY_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated workspace pattern trial");
+                child(arguments, live, shared);
+                child(arguments, "workspace-query-run", shared);
+                child(arguments, "workspace-query-reopen", shared);
+                return 0;
+            }
             if (goalPhases.contains(live)) {
                 const auto shared = qEnvironmentVariable("LOOM_AI_GOAL_TRIAL");
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated conversation goal trial");
@@ -959,6 +968,19 @@ int main(int argc, char** argv)
                 install(host, input.agentPackage, agent);
             } else host.showChat();
             exerciseAgentWorkspaceSearch(host, root, input.evidence, phase);
+            host.close();
+        }
+        else if (phase.startsWith("workspace-query-")) {
+            const QDir trial(root);
+            InstalledHost host(input.runtime, trial.filePath("workspace"));
+            if (phase == "workspace-query-upgrade") {
+                install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+                install(host, qEnvironmentVariable("LOOM_AI_TEST_QUERY_PRIOR_FILES"), QStringLiteral("org.loom.ai.tool.files"));
+            }
+            host.showChat();
+            waitForDirectOnly(host);
+            exerciseInstalledWorkspaceQuery(host, root, input.evidence, phase);
             host.close();
         }
         else if (phase == "live-files" || phase == "reopen-files" || phase == "live-file-search" ||

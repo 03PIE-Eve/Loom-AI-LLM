@@ -74,6 +74,8 @@ ctest --preset msvc-release --no-tests=error
 
 开启本机 vLLM 和 `-DLOOM_AI_TEST_AGENT_WORKSPACE_SEARCH=ON`，为 `LOOM_AI_TEST_FILES` 提供支持检索的 Files 包，为 `LOOM_AI_TEST_SEARCH_PRIOR_HARNESS` 提供旧 Harness 包。运行 `ctest --preset msvc-release -R installed_agent_workspace_search --no-tests=error`。旧 Harness 保留现有 Agent 预设。测试随后使用新版安装组合，在两个子目录放置相同查询词和不同内容，从界面只选择其一。回环代理核对实际 WSL 返回的原始工具调用标识和参数。批准后，第二次模型请求只包含获准目录的匹配节录，工具正文摘要与已提交的 Harness 收据相同。拒绝的运行保持未取用范围、无结果和无模型续调。
 
+开启 `-DLOOM_AI_TEST_WORKSPACE_QUERY=ON`，将 `LOOM_AI_TEST_FILES` 指向 Files 0.5.0，将 `LOOM_AI_TEST_QUERY_PRIOR_FILES` 指向 0.4.0 包。运行 `ctest --preset msvc-release -R '^ai\.installed_workspace_query$' --no-tests=error`。用例验证旧包的字面查找并原地更新同一工作区，在右栏验证子目录范围、递归与花括号通配、忽略文件、路径筛选、UTF-16 列和零宽正则命中。替换文件使旧命中失效，冷启动后重新查询得到新版本。回环审计和 SQLite 核对全程零模型请求和零会话材料。截图保存在 `artifacts/workspace-pattern-*.png`。
+
 探针从结果卡打开已核验的文件行。冷启动后用保存的命中元数据再次打开，替换原文件后检查旧卡片拒绝预览新版内容。测试同时核对 SQLite 持久化的摘要、相对路径和行号。截图写入 `artifacts/agent-search-*.png`。
 
 ## 正式启动入口验收
