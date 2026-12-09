@@ -131,6 +131,18 @@ QString WorkspaceBrowser::selectedDirectory() const
     return item->data(0, Qt::UserRole + 1).toBool() ? path : path.left(qMax(0, path.lastIndexOf('/')));
 }
 
+std::optional<WorkspaceBrowser::SearchPreview> WorkspaceBrowser::searchPreview() const
+{
+    if (!isVisible() || !available_ || workspace_.isEmpty() || root_.identity.isEmpty() || previewPath_.isEmpty()) return {};
+    if (openedPathHit_) return SearchPreview{files::WorkspacePathMatch{previewPath_}, {}};
+    if (matchDigest_.size() != 64 || matchLine_ < 1) return {};
+    const files::WorkspaceMatch match{previewPath_, matchLine_, {}, matchDigest_};
+    if (matchColumns_)
+        return SearchPreview{files::WorkspaceRegexMatch{match, matchColumns_->start, matchColumns_->length}, {}};
+    if (matchQuery_.isEmpty()) return {};
+    return SearchPreview{match, matchQuery_};
+}
+
 WorkspaceBrowser::~WorkspaceBrowser()
 {
     disconnect(tree_, nullptr, this, nullptr);

@@ -1,6 +1,7 @@
 #pragma once
 #include "workspace_search_pane.hpp"
 #include "workspace_media_pane.hpp"
+#include <loom_ai/workspace_browser.hpp>
 #include <loom_ai/workspace_files.hpp>
 #include <QHash>
 #include <QWidget>
@@ -41,6 +42,11 @@ public:
     const QString& workspace() const { return workspace_; }
     const files::WorkspaceRoot& root() const { return root_; }
     QString selectedDirectory() const;
+    struct SearchPreview {
+        files::WorkspaceBrowserTarget target;
+        QString literalQuery;
+    };
+    std::optional<SearchPreview> searchPreview() const;
     void openMatch(const files::WorkspaceMatch& match, const QString& query);
     void openPathMatch(const QString& path);
     void openRegexMatch(const files::WorkspaceRegexMatch& result);
