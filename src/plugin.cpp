@@ -1,8 +1,11 @@
 #include "session_controller.hpp"
+#include "history_location.hpp"
 #include <plugin_runtime/module/qt_plugin.hpp>
 #include <plugin_runtime/ui/commands.hpp>
 #include <plugin_runtime/ui/pages.hpp>
 #include <QDir>
+#include <QCoreApplication>
+#include <QStandardPaths>
 #include <QJsonDocument>
 #include <QJsonObject>
 
@@ -191,7 +194,11 @@ public:
         auto history = doc.object().value("historyDir");
         if (!doc.isObject() || (!history.isUndefined() && (!history.isString() || !QDir::isAbsolutePath(history.toString()))))
             return pr::failedTask(pr::makeError(pr::ErrorCode::ConfigInvalid, "historyDir must be an absolute directory"));
-        auto session = std::make_shared<SessionController>(history.toString());
+        const auto location = history.isUndefined()
+            ? loom_ai::defaultHistoryLocation(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation),
+                                             QCoreApplication::arguments())
+            : loom_ai::HistoryLocation{history.toString(), {}};
+        auto session = std::make_shared<SessionController>(location.directory, nullptr, location.choiceFile);
         scheduler_ = std::make_shared<pr::qt::QtScheduler>(this);
         auto lifetime = ctx.effect([session](pr::EffectSetupContext setup) {
             session->bindTo(setup.cancellation());

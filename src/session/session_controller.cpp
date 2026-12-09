@@ -1,4 +1,5 @@
 #include "session_controller.hpp"
+#include "history_location.hpp"
 #include "../skill_scope.hpp"
 #include "transcript.hpp"
 #include "send_scope.hpp"
@@ -70,8 +71,9 @@ struct SessionController::Run {
     bool settling = false;
 };
 
-SessionController::SessionController(QString directory, std::shared_ptr<ModelDispatch> model)
-    : reminders_(lane_), files_([this] { render(); }, [this](HistoryWorkspace expected, ports::WorkspaceRoot root) {
+SessionController::SessionController(QString directory, std::shared_ptr<ModelDispatch> model, QString historyChoice)
+    : historyChoice_(std::move(historyChoice)),
+      reminders_(lane_), files_([this] { render(); }, [this](HistoryWorkspace expected, ports::WorkspaceRoot root) {
           if (stopping_ || !open_) return;
           fileReview_.invalidate(expected.id);
           revokeWorkspaceSearch(expected.id);
@@ -108,9 +110,16 @@ std::unique_ptr<QWidget> SessionController::createPage()
     view->setCatalogFilter(filter_.title, filter_.archived);
     summaries_.bind(page_);
     connect(page_, &View::openHistoryRequested, this, [this] {
-        if (!page_ || stopping_) return;
+        if (!page_ || opening_ || stopping_) return;
         auto dir = QFileDialog::getExistingDirectory(page_, tr("选择会话历史目录"), directory_);
-        if (!dir.isEmpty()) openDirectory(dir);
+        if (dir.isEmpty() || stopping_) return;
+        if (!open_) {
+            openDirectory(dir, !historyChoice_.isEmpty());
+        } else if (!historyChoice_.isEmpty()) {
+            showError(saveHistoryLocation(historyChoice_, dir)
+                ? tr("重启 Loom 后将打开所选任务历史。")
+                : tr("无法保存任务历史目录。请检查本地数据目录权限。"));
+        }
     });
     bindCatalog(page_);
     reminders_.bind(page_);
@@ -163,11 +172,11 @@ std::unique_ptr<QWidget> SessionController::createPage()
     return view;
 }
 
-void SessionController::openDirectory(const QString& directory)
+void SessionController::openDirectory(const QString& directory, bool remember)
 {
     if (open_ || opening_ || stopping_ || !runs_.isEmpty() || !admitting_.isEmpty()) return;
     opening_ = true;
-    lane_.post([this, directory](HistoryLane::Storage& db) {
+    lane_.post([this, directory, remember](HistoryLane::Storage& db) {
         db.reset();
         db = std::make_unique<HistoryStore>(directory);
         QSettings prefs(prefsFile(directory), QSettings::IniFormat);
@@ -185,7 +194,7 @@ void SessionController::openDirectory(const QString& directory)
         settings.endpoint = prefs.value("endpoint", defaultVllmEndpoint().toString()).toString();
         settings.hasApiKey = hasModelCredential(QUrl(settings.endpoint));
         const auto reminderScope = db->reminderScope();
-        return [this, directory, settings, conversations, workspace, reminderScope] {
+        return [this, directory, remember, settings, conversations, workspace, reminderScope] {
             opening_ = false;
             if (stopping_) return;
             open_ = true;
@@ -195,6 +204,8 @@ void SessionController::openDirectory(const QString& directory)
             filter_.workspace = workspace;
             reminders_.setScope(reminderScope);
             load(conversations.isEmpty() ? QString{} : conversations.first().id);
+            if (remember && !saveHistoryLocation(historyChoice_, directory))
+                showError(tr("已打开任务历史，但无法保存此目录供下次启动使用。"));
         };
     }, [this](const QString& reason) { opening_ = false; showError(reason); render(); });
 }
@@ -308,8 +319,8 @@ void SessionController::render()
     page_->setWorkspaceSearchScope(searchScope);
     page_->setModelSettings(settings_);
     goalAgent_.render();
-    page_->setHistoryRequired(!open_);
-    page_->setHistoryLoading(open_ && !historyReady_);
+    page_->setHistoryRequired(!open_, !historyChoice_.isEmpty());
+    page_->setHistoryLoading(opening_ || (open_ && !historyReady_));
     page_->setAgentAvailable(agent_.has_value() && !agentLifetime_.isCancellationRequested());
     QVector<ui::PresetChoice> choices;
     for (const auto& preset : presets_->choices()) {
