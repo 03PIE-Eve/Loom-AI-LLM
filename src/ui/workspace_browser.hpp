@@ -28,6 +28,7 @@ class WorkspaceBrowser final : public QWidget {
     Q_OBJECT
 public:
     explicit WorkspaceBrowser(QWidget* parent);
+    ~WorkspaceBrowser() override;
     void setScope(const QString& workspace, const files::WorkspaceRoot& root, bool available);
     void showPanel();
     WorkspaceSearchPane* searchPane() const { return search_; }
@@ -38,6 +39,8 @@ public:
     void previewResult(const QString& request, const files::WorkspaceText&, const QString& error);
     const QString& workspace() const { return workspace_; }
     const files::WorkspaceRoot& root() const { return root_; }
+    QString selectedDirectory() const;
+    void openMatch(const files::WorkspaceMatch& match, const QString& query);
 Q_SIGNALS:
     void rootRequested(const QString& path);
     void listRequested(const QString& request, const QString& directory);
@@ -45,6 +48,7 @@ Q_SIGNALS:
     void previewCancelled();
     void attachRequested(const WorkspaceFileDraft& choice);
     void panelClosed();
+    void directorySelectionChanged();
 protected:
     void hideEvent(QHideEvent*) override;
     void showEvent(QShowEvent*) override;

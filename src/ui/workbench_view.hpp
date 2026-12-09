@@ -5,6 +5,7 @@
 #include <loom_ai/agent_presets.hpp>
 #include "workspace_browser.hpp"
 #include "workspace_review_pane.hpp"
+#include "workspace_search_view.hpp"
 
 #include <QHash>
 #include <QPointer>
@@ -77,6 +78,7 @@ struct Message {
     QString retryTaskId;
     QVector<PlanStep> planSteps;
     QString workspaceReview;
+    QString workspaceSearch;
 };
 
 struct Approval {
@@ -137,6 +139,8 @@ public:
     WorkspaceBrowser* fileBrowser() const { return fileBrowser_; }
     void setFileScope(const QString& workspace, const files::WorkspaceRoot& root, bool available);
     void setReviewScope(WorkspaceReviewScope scope);
+    void setWorkspaceSearchScope(loom_ai::ports::WorkspaceSearchScope scope);
+    loom_ai::ports::WorkspaceSearchScope submittedSearch(const QString& session, const QString& submission) const;
     QVector<loom_ai::ports::AgentPreset> submittedSkills(const QString& session, const QString& submission) const;
     WorkspaceReviewScope submittedReview(const QString& originSession, const QString& submissionId) const;
     void openWorkspaceReview(const QString& metadata, std::shared_ptr<const ReviewReport> report);
@@ -221,6 +225,8 @@ private:
     WorkspaceReviewPane* reviewPane_ = nullptr;
     QCheckBox* reviewTurn_ = nullptr;
     WorkspaceReviewScope reviewRoot_;
+    loom_ai::ports::WorkspaceSearchScope workspaceSearchRoot_;
+    QComboBox* workspaceSearchScope_ = nullptr;
     QPushButton* browseFiles_ = nullptr;
     QPushButton* workspaceActions_ = nullptr;
     QPushButton* historySearch_ = nullptr;
@@ -266,7 +272,7 @@ private:
     QPushButton* stop_ = nullptr;
     QString activeId_;
     QHash<QString, ComposerDraft> drafts_;
-    struct Submitted { QString id; quint64 revision; bool keptMaterial; HistoryExcerpt excerpt; WorkspaceFileDraft file; WorkspaceReviewScope review; QVector<loom_ai::ports::AgentPreset> skills; };
+    struct Submitted { QString id; quint64 revision; bool keptMaterial; HistoryExcerpt excerpt; WorkspaceFileDraft file; WorkspaceReviewScope review; QVector<loom_ai::ports::AgentPreset> skills; loom_ai::ports::WorkspaceSearchScope search; };
     QHash<QString, Submitted> submissions_;
     QVector<loom_ai::ports::AgentPreset> routingSkills_;
     QVector<Message> messages_;

@@ -3,8 +3,17 @@
 namespace loom_ai {
 namespace ui = loom::ai::ui;
 namespace {
-QString activityTitle(const QString& kind)
+QString activityTitle(const QString& kind, bool search)
 {
+    if (search) {
+        static const QHash<QString, QString> searchTitles{
+            {"approval_requested", QObject::tr("工作区检索申请")}, {"tool_completed", QObject::tr("工作区检索完成")},
+            {"tool_denied", QObject::tr("已拒绝工作区检索")}, {"tool_cancelled", QObject::tr("工作区检索已取消")},
+            {"tool_failed", QObject::tr("工作区检索失败")}, {"tool_unavailable", QObject::tr("工作区检索服务不可用")},
+            {"decision_allowed", QObject::tr("用户允许本次检索")}, {"decision_denied", QObject::tr("用户拒绝本次检索")}
+        };
+        if (searchTitles.contains(kind)) return searchTitles.value(kind);
+    }
     static const QHash<QString, QString> titles{
         {"approval_requested", QObject::tr("资料读取申请")}, {"tool_completed", QObject::tr("资料读取完成")},
         {"tool_denied", QObject::tr("已拒绝读取")}, {"tool_cancelled", QObject::tr("读取已取消")},
@@ -64,6 +73,8 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
                 workspaceReview = QStringLiteral(R"({"state":"unavailable","files":[]})");
             } else if (kind == "workspace_review") {
                 workspaceReview = event->text;
+            } else if (kind == "workspace_search_result" && completed && turn.presetId == loom_ai::ports::workspaceSearchPreset) {
+                answer.workspaceSearch = event->text;
             } else if (kind == "reference") {
                 const auto it = materials.constFind(event->text);
                 if (it != materials.cend()) answer.references.append(it.value());
@@ -77,7 +88,7 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
                        kind == "agent_preset" || kind == "plan_step" || kind.startsWith("tool_") ||
                        kind.startsWith("approval_") || kind.startsWith("decision_")) {
                 const auto detail = kind == "agent_preset" ? presetLabel(event->text) : event->text;
-                result.append({ui::Message::Kind::Tool, activityTitle(kind), detail});
+                result.append({ui::Message::Kind::Tool, activityTitle(kind, turn.presetId == loom_ai::ports::workspaceSearchPreset), detail});
             }
         }
         if (completed) {
@@ -87,7 +98,8 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
             const auto status = turn.status == "cancelled" ? QObject::tr("已停止") :
                                 turn.status == "interrupted" ? QObject::tr("运行已中断") : QObject::tr("运行失败");
             const auto reason = turn.text.isEmpty() || turn.text == status ? status : status + "\n" + turn.text;
-            ui::Message end{ui::Message::Kind::System, reason, {}, {}, turn.runId, turn.mode == "goal" ? QString{} : turn.taskId};
+            const bool freshScope = turn.mode == "goal" || turn.presetId == loom_ai::ports::workspaceSearchPreset;
+            ui::Message end{ui::Message::Kind::System, reason, {}, {}, turn.runId, freshScope ? QString{} : turn.taskId};
             end.workspaceReview = workspaceReview;
             result.append(std::move(end));
         }

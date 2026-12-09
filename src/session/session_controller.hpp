@@ -60,6 +60,8 @@ private:
     void dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> history);
     void cancelSelected();
     void cancelReviewFor(const QString& conversation);
+    void revokeWorkspaceSearch(const QString& workspace = {}, const QString& conversation = {});
+    bool workspaceSearchCurrent(const Run&) const;
     void poll();
     void update(const std::shared_ptr<Run>& run, const ports::PublicUpdate& update);
     void persistUpdate(const std::shared_ptr<Run>& run, ports::PublicUpdate event);

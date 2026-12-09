@@ -21,6 +21,7 @@ public:
     void setWorkspace(const HistoryWorkspace& group);
     void snapshot(const File& file, plugin_runtime::CancellationSource stop, Read done);
     bool available() const;
+    plugin_runtime::CancellationToken lifetime() const { return lifetime_; }
     bool changingRoot(const QString& workspace) const { return identifying_ && workspace == group_.id; }
     bool busy() const { return pending_ != 0; }
 private:

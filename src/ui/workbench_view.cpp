@@ -75,7 +75,8 @@ bool sameTranscript(const QVector<Message>& previous, const QVector<Message>& ne
         const auto& a = previous.at(i);
         const auto& b = next.at(i);
         if (a.kind != b.kind || a.text != b.text || a.detail != b.detail || a.runId != b.runId || a.retryTaskId != b.retryTaskId
-            || a.workspaceReview != b.workspaceReview || a.references.size() != b.references.size() || a.planSteps != b.planSteps) return false;
+            || a.workspaceReview != b.workspaceReview || a.workspaceSearch != b.workspaceSearch
+            || a.references.size() != b.references.size() || a.planSteps != b.planSteps) return false;
         for (int j = 0; j < a.references.size(); ++j) {
             if (a.references.at(j).label != b.references.at(j).label
                 || a.references.at(j).text != b.references.at(j).text
@@ -247,6 +248,7 @@ void WorkbenchView::buildPage()
     split->addWidget(main, 2);
     fileBrowser_ = new WorkspaceBrowser(this);
     split->addWidget(fileBrowser_, 1);
+    connect(fileBrowser_, &WorkspaceBrowser::directorySelectionChanged, this, &WorkbenchView::updateControls);
     reviewPane_ = new WorkspaceReviewPane(this);
     split->addWidget(reviewPane_, 1);
     connect(browseFiles_, &QPushButton::clicked, reviewPane_, &QWidget::hide);
@@ -424,6 +426,14 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
     box->addWidget(prompt_);
     reviewTurn_ = new QCheckBox(tr("记录本轮文件变更"), composer);
     reviewTurn_->setObjectName("loomAiReviewThisTurn");
+    workspaceSearchScope_ = new QComboBox(composer);
+    workspaceSearchScope_->setObjectName("loomAiWorkspaceSearchScope");
+    workspaceSearchScope_->setAccessibleName(tr("本轮工作区检索范围"));
+    workspaceSearchScope_->addItem(tr("检索整个工作区目录"));
+    workspaceSearchScope_->addItem(tr("检索树中选定的子目录"));
+    workspaceSearchScope_->hide();
+    box->addWidget(workspaceSearchScope_);
+    connect(workspaceSearchScope_, qOverload<int>(&QComboBox::currentIndexChanged), this, &WorkbenchView::updateControls);
     reviewTurn_->setToolTip(tr("在发送前与回答结束时比较已关联工作区的文本文件。结果仅在本地审阅。"));
     reviewTurn_->hide();
     box->addWidget(reviewTurn_);
@@ -685,6 +695,14 @@ void WorkbenchView::updateControls()
     reviewScope_->setVisible(enhanced && selectedPreset == "delegated-review");
     const bool skill = enhanced && loom_ai::ports::isSkillPreset(selectedPreset) && preset_->currentData(Qt::UserRole + 1).toBool();
     const bool routing = enhanced && selectedPreset == "skill-routing";
+    const bool workspaceSearch = enhanced && selectedPreset == loom_ai::ports::workspaceSearchPreset;
+    const auto directory = fileBrowser_ && fileBrowser_->workspace() == workspaceSearchRoot_.workspaceId
+        ? fileBrowser_->selectedDirectory() : QString{};
+    workspaceSearchScope_->setVisible(workspaceSearch);
+    workspaceSearchScope_->setEnabled(!running_ && !historyLoading_ && !workspaceSearchRoot_.workspaceId.isEmpty());
+    workspaceSearchScope_->setItemText(1, directory.isEmpty() ? tr("请先在文件树中选定子目录") : tr("检索子目录 · %1").arg(directory));
+    const bool searchReady = !workspaceSearch || (!workspaceSearchRoot_.workspaceId.isEmpty() &&
+        modelSettings_.provider == QStringLiteral("vllm") && (workspaceSearchScope_->currentIndex() == 0 || !directory.isEmpty()));
     skillScope_->setVisible(skill || routing);
     if (routing) {
         const bool advertised = preset_->currentData(Qt::UserRole + 1).toBool() && !routingSkills_.isEmpty();
@@ -733,7 +751,7 @@ void WorkbenchView::updateControls()
     preset_->setEnabled(!running_ && !historyRequired_);
     const bool presetReady = !enhanced || !preset_->count() || preset_->currentData(Qt::UserRole + 1).toBool();
     send_->setVisible(!running_);
-    send_->setEnabled(presetReady && (!routing || !routingSkills_.isEmpty()) && !running_ && !historyLoading_ && !historyRequired_ && approval_.id.isEmpty()
+    send_->setEnabled(presetReady && searchReady && (!routing || !routingSkills_.isEmpty()) && !running_ && !historyLoading_ && !historyRequired_ && approval_.id.isEmpty()
         && !draft.text.trimmed().isEmpty() && (!remoteUpload || draft.upload));
     stop_->setVisible(running_);
     stop_->setEnabled(running_ && !stopping_);
@@ -822,6 +840,20 @@ void WorkbenchView::setReviewScope(WorkspaceReviewScope scope)
     reviewTurn_->setToolTip(tr("在发送前和回答结束时比较目录 %1 下可读取的文本文件。差异只在本地显示。").arg(reviewRoot_.root.path));
     reviewTurn_->setVisible(!reviewRoot_.workspace.isEmpty());
 }
+void WorkbenchView::setWorkspaceSearchScope(loom_ai::ports::WorkspaceSearchScope scope)
+{
+    if (loom_ai::ports::workspaceSearchScopeDigest(workspaceSearchRoot_) != loom_ai::ports::workspaceSearchScopeDigest(scope)) {
+        const QSignalBlocker block(workspaceSearchScope_);
+        workspaceSearchScope_->setCurrentIndex(0);
+    }
+    workspaceSearchRoot_ = std::move(scope);
+    updateControls();
+}
+loom_ai::ports::WorkspaceSearchScope WorkbenchView::submittedSearch(const QString& session, const QString& submission) const
+{
+    const auto it = submissions_.constFind(session);
+    return it != submissions_.cend() && it->id == submission ? it->search : loom_ai::ports::WorkspaceSearchScope{};
+}
 WorkspaceReviewScope WorkbenchView::submittedReview(const QString& session, const QString& token) const
 {
     const auto it = submissions_.constFind(session);
@@ -862,10 +894,15 @@ void WorkbenchView::submit()
     const auto token = QUuid::createUuid().toString(QUuid::WithoutBraces);
     const bool enhanced = agentAvailable_ && mode_->currentData().toBool();
     const bool onlyMessages = enhanced && preset_->count() && !preset_->currentData(Qt::UserRole + 2).toBool();
+    auto search = enhanced && preset_->currentData() == loom_ai::ports::workspaceSearchPreset
+        ? workspaceSearchRoot_ : loom_ai::ports::WorkspaceSearchScope{};
+    if (!search.workspaceId.isEmpty() && workspaceSearchScope_->currentIndex() == 1)
+        search.relativeDirectory = fileBrowser_->selectedDirectory();
     submissions_.insert(activeId_, {token, draft.revision, onlyMessages && draft.hasMaterial(),
                                     onlyMessages ? HistoryExcerpt{} : draft.excerpt, onlyMessages ? WorkspaceFileDraft{} : draft.file,
                                     reviewTurn_->isChecked() ? reviewRoot_ : WorkspaceReviewScope{},
-                                    enhanced && preset_->currentData() == "skill-routing" ? routingSkills_ : QVector<loom_ai::ports::AgentPreset>{}});
+                                    enhanced && preset_->currentData() == "skill-routing" ? routingSkills_ : QVector<loom_ai::ports::AgentPreset>{},
+                                    std::move(search)});
     const bool remoteUpload = !onlyMessages && modelSettings_.provider == QStringLiteral("vllm")
         && draft.hasMaterial() && draft.upload;
     emit sendRequested(draft.text.trimmed(), onlyMessages ? QString{} : draft.materialPath, remoteUpload, enhanced, token,
@@ -1006,6 +1043,26 @@ TranscriptEntry WorkbenchView::addMessage(const Message& message, int index)
             if (activeId_ == conversation) emit workspaceReviewRequested(conversation, id);
         });
         parts->addWidget(review);
+    }
+    if (!message.workspaceSearch.isEmpty()) {
+        auto* search = new QPushButton(tr("本轮工作区匹配"), body);
+        search->setObjectName("loomAiOpenWorkspaceSearchResults");
+        connect(search, &QPushButton::clicked, this, [this, metadata = message.workspaceSearch, conversation = activeId_] {
+            if (conversation != activeId_) return;
+            showWorkspaceSearchRecord(this, metadata, [this, conversation](const WorkspaceSearchRecord& record,
+                                                                           const files::WorkspaceMatch& hit) {
+                auto scope = workspaceSearchRoot_;
+                scope.relativeDirectory = record.directory;
+                if (conversation != activeId_ || historyLoading_ || scope.workspaceId != record.workspaceId ||
+                    fileBrowser_->workspace() != scope.workspaceId || loom_ai::ports::workspaceSearchScopeDigest(scope) != record.scopeSha256) {
+                    showStatus(tr("原工作区目录已变化，请重新检索"));
+                    return;
+                }
+                reviewPane_->hide();
+                fileBrowser_->openMatch(hit, record.query);
+            });
+        });
+        parts->addWidget(search);
     }
     for (const auto& reference : message.references) {
         auto* button = new QPushButton(reference.label, body);

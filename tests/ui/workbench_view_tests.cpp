@@ -22,6 +22,7 @@
 #include <QToolButton>
 #include <QTemporaryDir>
 #include <QTextBrowser>
+#include <QTreeWidget>
 #include <QShortcut>
 
 #include <cstdlib>
@@ -427,6 +428,72 @@ void historySearchScope(WorkbenchView& view)
     reopened->reject();
 }
 
+void workspaceAgentSearch()
+{
+    WorkbenchView view;
+    view.show();
+    view.setHistoryRequired(false);
+    view.setSessions({{"session", "Project"}}, "session");
+    view.setAgentAvailable(true);
+    view.setPresets({{"workspace-search", "Search", false}}, "workspace-search");
+    const files::WorkspaceRoot root{"C:/private/example", "root-identity"};
+    const files::WorkspaceSearchScope scope{"workspace", root, "chosen"};
+    view.setFileScope("workspace", root, true);
+    view.setWorkspaceSearchScope({"workspace", root, {}});
+    item<QComboBox>(view, "loomAiMode")->setCurrentIndex(1);
+    item<QPlainTextEdit>(view, "loomAiPrompt")->setPlainText("find proof");
+    auto* picker = item<QComboBox>(view, "loomAiWorkspaceSearchScope");
+    auto* send = item<QPushButton>(view, "loomAiSend");
+    require(!picker->isHidden() && send->isEnabled(), "search scope unavailable on a usable root");
+    picker->setCurrentIndex(1);
+    require(!send->isEnabled(), "missing directory silently broadened search");
+    view.fileBrowser()->showPanel();
+    auto* tree = item<QTreeWidget>(view, "loomAiFileTree");
+    auto* directory = new QTreeWidgetItem(tree, {"chosen"});
+    directory->setData(0, Qt::UserRole, "chosen");
+    directory->setData(0, Qt::UserRole + 1, true);
+    tree->setCurrentItem(directory);
+    QString token;
+    QObject::connect(&view, &WorkbenchView::sendRequested, &view,
+        [&](const QString&, const QString&, bool, bool, const QString& id, const QString&) { token = id; });
+    require(send->isEnabled() && picker->currentText().contains("chosen"), "selected folder was not reflected at send");
+    send->click();
+    require(!token.isEmpty() && files::workspaceSearchScopeDigest(view.submittedSearch("session", token)) ==
+        files::workspaceSearchScopeDigest(scope), "submitted search did not capture the chosen folder and root");
+
+    const QByteArray digest(64, 'a');
+    const files::WorkspaceMatches matches{{{"chosen/config.txt", 3, "PRIVATE_EXCERPT", digest}}, 0, false};
+    auto metadata = workspaceSearchMetadata(scope, "proof", matches);
+    require(!metadata.isEmpty() && !metadata.contains(root.path) && !metadata.contains("PRIVATE_EXCERPT"),
+            "search history exposed an absolute path or excerpt");
+    auto wrongPath = matches;
+    wrongPath.matches[0].relativeFile = "elsewhere/config.txt";
+    require(workspaceSearchMetadata(scope, "proof", wrongPath).isEmpty(), "search card accepted an out-of-scope path");
+    Message report{Message::Kind::Assistant, "result"};
+    report.runId = "run";
+    report.workspaceSearch = std::move(metadata);
+    view.setTranscript({report}, {});
+    int previews = 0;
+    QObject::connect(view.fileBrowser(), &WorkspaceBrowser::previewRequested, &view,
+        [&](const QString&, const QString& path, const QByteArray& expected) {
+            require(path == "chosen/config.txt" && expected == digest, "verified preview lost the path or digest");
+            ++previews;
+        });
+    auto open = [&] {
+        item<QPushButton>(view, "loomAiOpenWorkspaceSearchResults")->click();
+        auto* dialog = item<QDialog>(view, "loomAiWorkspaceSearchResults");
+        require(item<QListWidget>(*dialog, "loomAiWorkspaceSearchResultRows")->count() == 1, "search hit card did not render");
+        item<QPushButton>(*dialog, "loomAiOpenWorkspaceSearchMatch")->click();
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    };
+    view.setWorkspaceSearchScope({"workspace", {root.path, "replacement"}, {}});
+    open();
+    require(previews == 0, "stale workspace identity opened a historical hit");
+    view.setWorkspaceSearchScope({"workspace", root, {}});
+    open();
+    require(previews == 1, "verified historical hit did not open using the local preview");
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -446,6 +513,7 @@ int main(int argc, char* argv[])
     modelSettingsFlow(view);
     presetFlow(view);
     historySearchScope(view);
+    workspaceAgentSearch();
     std::cout << "workbench interactions passed\n";
     return EXIT_SUCCESS;
 }

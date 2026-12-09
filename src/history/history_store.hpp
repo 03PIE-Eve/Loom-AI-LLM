@@ -136,7 +136,8 @@ public:
     HistoryAdmission retry(const QString& taskId, const QString& requestKey);
     bool requestCancel(const QString& runId);
     bool finish(const QString& runId, const QString& attemptId, HistoryOutcome outcome, const QString& text,
-                const QStringList& references = {}, const ModelUsage& usage = {}, const QString& reviewMetadata = {});
+                const QStringList& references = {}, const ModelUsage& usage = {}, const QString& reviewMetadata = {},
+                const QString& searchMetadata = {});
     ConversationStatistics statistics(const QString& conversationId) const;
     bool appendPublicEvent(const QString& runId, const QString& updateId, const QString& kind, const QString& text);
     void setPlanStepChecked(const QString& conversationId, const QString& runId, const QString& stepId, bool checked);

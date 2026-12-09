@@ -771,7 +771,8 @@ bool HistoryStore::requestCancel(const QString& runId)
 
 namespace {
 bool finishRun(sqlite3* db, bool goalRound, const QString& runId, const QString& attemptId, HistoryOutcome outcome,
-               const QString& text, const QStringList& references, const ModelUsage& usage, const QString& reviewMetadata)
+               const QString& text, const QStringList& references, const ModelUsage& usage, const QString& reviewMetadata,
+               const QString& searchMetadata = {})
 {
     const bool cancelled = outcome == HistoryOutcome::Cancelled;
     const auto status = cancelled ? QStringLiteral("cancelled") :
@@ -797,6 +798,13 @@ bool finishRun(sqlite3* db, bool goalRound, const QString& runId, const QString&
                 "An unfinished review cannot carry observed file changes");
         storeEvent(db, runId, QStringLiteral("workspace_review"), data);
     } else require(reviewMetadata.isEmpty(), "Workspace review was not requested for this attempt");
+    if (!searchMetadata.isEmpty()) {
+        Statement search(db, "SELECT 1 FROM tasks t JOIN runs r ON r.task=t.id WHERE r.id=? AND t.preset='workspace-search'");
+        search.bind(1, runId);
+        require(outcome == HistoryOutcome::Completed && search.next() && searchMetadata.toUtf8().size() <= 16384,
+                "Workspace search metadata requires a completed search run");
+        storeEvent(db, runId, QStringLiteral("workspace_search_result"), searchMetadata);
+    }
     require(usage.completedCalls >= 0 && usage.reportedCalls >= 0 && usage.reportedCalls <= usage.completedCalls
             && usage.inputTokens >= 0 && usage.outputTokens >= 0 && usage.totalTokens >= usage.inputTokens
             && usage.totalTokens - usage.inputTokens == usage.outputTokens
@@ -833,11 +841,12 @@ bool finishRun(sqlite3* db, bool goalRound, const QString& runId, const QString&
 } // namespace
 
 bool HistoryStore::finish(const QString& runId, const QString& attemptId, HistoryOutcome outcome, const QString& text,
-                          const QStringList& references, const ModelUsage& usage, const QString& reviewMetadata)
+                          const QStringList& references, const ModelUsage& usage, const QString& reviewMetadata,
+                          const QString& searchMetadata)
 {
     auto* db = database_->handle;
     Transaction transaction(db);
-    if (!finishRun(db, false, runId, attemptId, outcome, text, references, usage, reviewMetadata)) return false;
+    if (!finishRun(db, false, runId, attemptId, outcome, text, references, usage, reviewMetadata, searchMetadata)) return false;
     transaction.commit();
     return true;
 }
@@ -1072,7 +1081,7 @@ bool HistoryStore::appendPublicEvent(const QString& runId, const QString& update
     require(!updateId.isEmpty() && !kind.isEmpty(), "Public event requires kind and update identity");
     static const QSet<QString> ownedKinds{"running", "cancelling", "cancelled", "completed",
                                          "failed", "interrupted", "reference", "branch_origin", "model_usage", "plan_progress",
-                                         "workspace_review_requested", "workspace_review"};
+                                         "workspace_review_requested", "workspace_review", "workspace_search_result"};
     require(!ownedKinds.contains(kind), "Run transitions and report references must be committed by the history owner");
     auto* db = database_->handle;
     Transaction transaction(db);

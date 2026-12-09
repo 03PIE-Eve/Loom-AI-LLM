@@ -13,6 +13,7 @@ public:
     void detach();
     void bind(loom::ai::ui::WorkspaceBrowser* panel);
     bool available() const;
+    plugin_runtime::CancellationToken lifetime() const { return lifetime_; }
     bool busy() const { return pending_ != 0; }
 private:
     void cancel();

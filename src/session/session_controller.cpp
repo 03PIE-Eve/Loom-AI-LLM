@@ -52,6 +52,9 @@ struct SessionController::Run {
     ui::WorkspaceFileDraft file;
     QByteArray workspaceBytes;
     WorkspaceReviewConnection::Job review;
+    ports::WorkspaceSearchScope searchScope;
+    pr::CancellationToken searchFilesBinding, searchBinding, searchAgentBinding;
+    QString searchMetadata;
     CatalogFilter originFilter;
     ModelDispatch::WorkflowTask workflow;
     bool acceptsMaterials = true;
@@ -70,6 +73,7 @@ SessionController::SessionController(QString directory, std::shared_ptr<ModelDis
     : reminders_(lane_), files_([this] { render(); }, [this](HistoryWorkspace expected, ports::WorkspaceRoot root) {
           if (stopping_ || !open_) return;
           fileReview_.invalidate(expected.id);
+          revokeWorkspaceSearch(expected.id);
           lane_.post([this, expected, root](HistoryLane::Storage& db) {
               db->changeWorkspaceRoot(expected, root.path, root.identity);
               return [this] { load(selected_); };
@@ -113,7 +117,10 @@ std::unique_ptr<QWidget> SessionController::createPage()
     fileSearch_.bind(page_->fileBrowser());
     fileMedia_.bind(page_->fileBrowser());
     connect(page_->fileBrowser(), &ui::WorkspaceBrowser::rootRequested, this, [this] {
-        if (page_) fileReview_.invalidate(page_->fileBrowser()->workspace());
+        if (page_) {
+            fileReview_.invalidate(page_->fileBrowser()->workspace());
+            revokeWorkspaceSearch(page_->fileBrowser()->workspace());
+        }
         render();
     });
     connect(page_, &View::workspaceReviewRequested, this, [this](const QString& conversation, const QString& run) {
@@ -208,7 +215,10 @@ void SessionController::saveSettings(QString provider, QString model, QString en
     if (prefs.status() != QSettings::NoError) { showError(tr("无法保存模型设置")); return; }
     const Settings saved{provider, model.trimmed(), url.toString(), hasModelCredential(url)};
     if (settings_.provider != saved.provider || settings_.model != saved.model || settings_.endpoint != saved.endpoint ||
-        !key.isEmpty() || clearKey) goalAgent_.revoke(selected_);
+        !key.isEmpty() || clearKey) {
+        goalAgent_.revoke(selected_);
+        revokeWorkspaceSearch();
+    }
     settings_ = saved;
     lastError_.clear();
     render();
@@ -271,10 +281,14 @@ void SessionController::render()
     QVector<ui::WorkspaceSummary> groups;
     HistoryWorkspace fileGroup;
     ui::WorkspaceReviewScope reviewScope;
+    ports::WorkspaceSearchScope searchScope;
     const auto owner = selected_.isEmpty() ? filter_.workspace.value_or(QString{}) : selectedWorkspaceId_;
     for (const auto& group : workspaces_) {
         groups.append({group.id, group.name});
-        if (filter_.workspace && group.id == *filter_.workspace) fileGroup = group;
+        if (group.id == filter_.workspace.value_or(owner)) fileGroup = group;
+        if (group.id == owner && !group.id.isEmpty() && files_.available() && !files_.changingRoot(owner) &&
+            !group.rootPath.isEmpty() && !group.rootIdentity.isEmpty() && !stopping_)
+            searchScope = {group.id, {group.rootPath, group.rootIdentity}, {}};
         if (group.id == owner && !group.rootIdentity.isEmpty() && !group.rootPath.isEmpty() && fileReview_.available() && !files_.changingRoot(owner) && !stopping_)
             reviewScope = {group.id, {group.rootPath, group.rootIdentity}};
     }
@@ -286,13 +300,18 @@ void SessionController::render()
     page_->fileBrowser()->setMediaAvailable(fileMedia_.available() && !stopping_);
     page_->setSessions(sessions, selected_, selectedTitle_);
     page_->setReviewScope(reviewScope);
+    page_->setWorkspaceSearchScope(searchScope);
     page_->setModelSettings(settings_);
     goalAgent_.render();
     page_->setHistoryRequired(!open_);
     page_->setHistoryLoading(open_ && !historyReady_);
     page_->setAgentAvailable(agent_.has_value() && !agentLifetime_.isCancellationRequested());
     QVector<ui::PresetChoice> choices;
-    for (const auto& preset : presets_->choices()) choices.append({preset.id, preset.label, presets_->acceptsMaterials(preset.id)});
+    for (const auto& preset : presets_->choices()) {
+        if (preset.id == ports::workspaceSearchPreset &&
+            (searchScope.workspaceId.isEmpty() || !fileSearch_.available() || !usesEndpoint(settings_))) continue;
+        choices.append({preset.id, preset.label, preset.id != ports::workspaceSearchPreset && presets_->acceptsMaterials(preset.id)});
+    }
     page_->setPresets(choices, selected_.isEmpty() ? draftPreset_ : selectedPreset_);
     auto run = runs_.value(selected_);
     page_->setTranscript(transcript_, run ? run->draft : QString{});
@@ -337,7 +356,8 @@ void SessionController::submit(const QString& text, const QString& path, bool up
     const bool withFile = !file.digest.isEmpty();
     const bool withMaterial = withExcerpt || withFile || !path.isEmpty();
     if ((withExcerpt && withFile) || (!path.isEmpty() && (withExcerpt || withFile))) return reject(tr("每次可选择一个文件或一段历史回答"));
-    const bool acceptsMaterials = !agentMode || presets_->acceptsMaterials(presetId);
+    const bool workspaceSearch = agentMode && presetId == ports::workspaceSearchPreset;
+    const bool acceptsMaterials = !agentMode || (!workspaceSearch && presets_->acceptsMaterials(presetId));
     if (!acceptsMaterials && withMaterial) return reject(tr("此预设只接收文字，所选资料仍留在草稿中"));
     if (usesEndpoint(settings_) && withMaterial && !upload) return reject(tr("请确认本轮材料的发送范围"));
     auto run = std::make_shared<Run>();
@@ -354,6 +374,30 @@ void SessionController::submit(const QString& text, const QString& path, bool up
     run->acceptsMaterials = acceptsMaterials;
     run->presetId = agentMode ? presetId : QString{};
     run->input.presetId = run->presetId;
+    if (workspaceSearch) {
+        run->searchScope = page_ ? page_->submittedSearch(before, submissionId) : ports::WorkspaceSearchScope{};
+        run->searchFilesBinding = files_.lifetime();
+        run->searchBinding = fileSearch_.lifetime();
+        run->searchAgentBinding = agentLifetime_;
+        const auto owner = before.isEmpty() ? run->input.workspaceId : selectedWorkspaceId_;
+        if (run->searchScope.workspaceId != owner || !workspaceSearchCurrent(*run))
+            return reject(tr("请先选择已关联、可检索的工作区目录及本机模型"));
+        const auto& scope = run->searchScope;
+        ui::askSendScope(page_, this, ui::SendScope::WorkspaceSearch,
+            tr("目录：%1\n子目录：%2\n模型：%3\n端点：%4\n先发送本轮消息。模型提出查询后，须批准才能检索并向同一模型发送匹配节录。")
+                .arg(scope.root.path, scope.relativeDirectory.isEmpty() ? tr("整个目录") : scope.relativeDirectory,
+                     run->settings.model, run->settings.endpoint),
+            [this, page = page_, run, before, submissionId, epoch = refresh_](std::optional<bool> consent) {
+                if (consent != true || !page || page != page_ || selected_ != before || epoch != refresh_ ||
+                    !historyReady_ || runs_.contains(before) || admitting_.contains(before) ||
+                    goalAgent_.busyFor(before) || !workspaceSearchCurrent(*run)) {
+                    if (page) page->rejectSend(before, submissionId);
+                    return;
+                }
+                admit(run, {}, false);
+            });
+        return;
+    }
     if (run->presetId == "skill-routing") {
         run->routing = presets_->routing(page_ ? page_->submittedSkills(before, submissionId) : QVector<ports::AgentPreset>{});
         if (run->routing.choices.isEmpty()) return reject(tr("可用技能目录已更改。请查看当前目录后重新发送。"));
@@ -398,6 +442,7 @@ void SessionController::retry(const QString& taskId)
     auto existing = std::find_if(turns_.crbegin(), turns_.crend(), [&](const auto& t) { return t.taskId == taskId; });
     if (existing == turns_.crend() || existing->status == "completed" || existing->mode == "goal") return;
     const auto original = *existing;
+    if (original.presetId == ports::workspaceSearchPreset) return;
     if (original.mode == "agent" && (!agent_ || agentLifetime_.isCancellationRequested())) {
         showError(tr("重试此任务需要 Agent 和 Harness")); return;
     }
@@ -460,6 +505,12 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
 {
     const auto before = run->input.conversationId;
     lane_.post([this, run, before, path, upload, retryTask, scope = run->originFilter.workspace, archived = run->originFilter.archived](HistoryLane::Storage& db) {
+        if (!run->searchScope.workspaceId.isEmpty()) {
+            const auto owner = before.isEmpty() ? run->input.workspaceId : db->conversation(before).value_or(HistoryConversation{}).workspaceId;
+            const auto& search = run->searchScope;
+            if (owner != search.workspaceId || !db->workspaceRootMatches(owner, search.root.path, search.root.identity))
+                throw std::runtime_error("The workspace search scope has changed. Select the directory again.");
+        }
         if (run->review) {
             const auto& scope = run->review->scope;
             const auto owner = before.isEmpty() ? run->input.workspaceId :
@@ -571,8 +622,19 @@ void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> 
                                                     ports::PublicUpdate{"skill.selected","skill_selected",selected});
         };
     }
-    model_->admit(id, baseline, run->acceptsMaterials ? materials : QVector<ports::Material>{},
-                  run->acceptsMaterials ? permitted : QSet<QString>{}, run->stop.token(), run->presetId, std::move(run->workflow), std::move(skillAvailable), std::move(run->routing));
+    if (!run->searchScope.workspaceId.isEmpty()) {
+        auto current = [this, weak = std::weak_ptr<Run>(run)] {
+            const auto active = weak.lock();
+            return active && workspaceSearchCurrent(*active);
+        };
+        if (!current() || !model_->admitWorkspaceSearch(id, baseline, run->searchScope, run->stop.token(), std::move(current))) {
+            run->pending = pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Workspace search scope unavailable"));
+            return;
+        }
+    } else {
+        model_->admit(id, baseline, run->acceptsMaterials ? materials : QVector<ports::Material>{},
+                      run->acceptsMaterials ? permitted : QSet<QString>{}, run->stop.token(), run->presetId, std::move(run->workflow), std::move(skillAvailable), std::move(run->routing));
+    }
     if (run->stop.token().isCancellationRequested()) {
         run->pending = pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Cancelled"));
     } else if (!enhanced) {
@@ -597,7 +659,8 @@ void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> 
 
 void SessionController::update(const std::shared_ptr<Run>& run, const ports::PublicUpdate& event)
 {
-    if (event.kind.startsWith("workspace_review") || event.kind == "skill_selected" || event.kind == "skill_direct" ||
+    if (event.kind.startsWith("workspace_review") || event.kind.startsWith("workspace_search") ||
+        event.kind == "skill_selected" || event.kind == "skill_direct" ||
         event.id == "skill.selected" || event.id == "skill.direct") return;
     if (event.kind.startsWith("decision_") || event.id.startsWith("llm.decision/")) return;
     auto canonical = event;
@@ -616,11 +679,13 @@ void SessionController::update(const std::shared_ptr<Run>& run, const ports::Pub
             if (preset.id == event.text) { canonical.text = preset.label; break; }
     }
     if (event.kind == "approval_requested") {
+        const bool search = run->presetId == ports::workspaceSearchPreset;
         canonical.text = run->approvalScopes.value(event.id);
-        if (canonical.text.isEmpty()) canonical.text = model_->materialApprovalLabel(run->admission.runId, event.id);
+        if (canonical.text.isEmpty()) canonical.text = search ? model_->workspaceSearchApprovalLabel(run->admission.runId, event.id) :
+                                                               model_->materialApprovalLabel(run->admission.runId, event.id);
         if (canonical.text.isEmpty()) {
             run->stop.requestCancel();
-            showError(tr("无法核实本次读取的资料范围"));
+            showError(search ? tr("无法核实本次检索范围") : tr("无法核实本次读取的资料范围"));
             return;
         }
         run->approvalScopes.insert(event.id, canonical.text);
@@ -654,9 +719,13 @@ void SessionController::decide(const QString& action, bool allow)
         return [this, run, action, allow, id, inserted] {
             if (!inserted || run->settling || run->stop.token().isCancellationRequested() ||
                 !agent_ || agentLifetime_.isCancellationRequested()) return;
-            if (!model_->approveMaterial(id, action, allow) && allow) {
+            const auto approve = [this, run, id, action](bool decision) {
+                return run->presetId == ports::workspaceSearchPreset ? model_->approveWorkspaceSearch(id, action, decision) :
+                                                                    model_->approveMaterial(id, action, decision);
+            };
+            if (!approve(allow) && allow) {
                 run->stop.requestCancel();
-                showError(tr("该资料读取许可已失效"));
+                showError(tr("该操作许可已失效"));
                 return;
             }
             bool accepted = false;
@@ -664,7 +733,7 @@ void SessionController::decide(const QString& action, bool allow)
                 accepted = port.answer(id, action, allow);
             });
             if (!result.hasValue() || !accepted) {
-                model_->approveMaterial(id, action, false);
+                approve(false);
                 run->stop.requestCancel();
                 showError(tr("此审批已失效"));
             }
@@ -677,6 +746,38 @@ void SessionController::cancelReviewFor(const QString& conversation)
 {
     for (const auto& run : {runs_.value(conversation), admitting_.value(conversation)})
         if (run && run->review) run->review->stop.requestCancel();
+}
+
+void SessionController::revokeWorkspaceSearch(const QString& workspace, const QString& conversation)
+{
+    auto revoke = [&](const auto& active) {
+        for (const auto& run : active) {
+            const auto& scope = run->searchScope;
+            const auto& id = run->admission.conversationId.isEmpty() ? run->input.conversationId : run->admission.conversationId;
+            if (scope.workspaceId.isEmpty() || (!workspace.isEmpty() && scope.workspaceId != workspace) ||
+                (!conversation.isEmpty() && id != conversation)) continue;
+            run->approval = {};
+            run->stop.requestCancel();
+        }
+    };
+    revoke(runs_);
+    revoke(admitting_);
+}
+
+bool SessionController::workspaceSearchCurrent(const Run& run) const
+{
+    const auto& scope = run.searchScope;
+    if (scope.workspaceId.isEmpty() || !open_ || stopping_ || filter_.archived ||
+        run.stop.token().isCancellationRequested() || !agent_ || agentLifetime_.isCancellationRequested() ||
+        run.searchAgentBinding.isCancellationRequested() || run.searchBinding.isCancellationRequested() ||
+        run.searchFilesBinding.isCancellationRequested() || !presets_->offers(ports::workspaceSearchPreset) ||
+        !fileSearch_.available() || !files_.available() || files_.changingRoot(scope.workspaceId) ||
+        !usesEndpoint(run.settings) || !isLocalModelEndpoint(QUrl(run.settings.endpoint)) ||
+        run.settings.provider != settings_.provider || run.settings.endpoint != settings_.endpoint || run.settings.model != settings_.model)
+        return false;
+    return std::any_of(workspaces_.cbegin(), workspaces_.cend(), [&](const HistoryWorkspace& workspace) {
+        return workspace.id == scope.workspaceId && workspace.rootPath == scope.root.path && workspace.rootIdentity == scope.root.identity;
+    });
 }
 
 void SessionController::cancelSelected()
@@ -719,6 +820,10 @@ void SessionController::finish(const std::shared_ptr<Run>& run)
     } else if (run->presetId == "skill-routing" && !model_->matchesRoutedAnswer(run->admission.runId, *run->answer)) {
         outcome = HistoryOutcome::Failed; text = tr("自动选择技能的回答未通过本轮核验");
     }
+    if (outcome == HistoryOutcome::Completed && !run->searchScope.workspaceId.isEmpty()) {
+        if (const auto search = model_->workspaceSearchResult(run->admission.runId))
+            run->searchMetadata = ui::workspaceSearchMetadata(search->scope, search->action.query, search->matches);
+    }
     const auto usage = model_->usage(run->admission.runId);
     model_->release(run->admission.runId);
     if (run->review && outcome == HistoryOutcome::Completed) {
@@ -731,6 +836,10 @@ void SessionController::settle(const std::shared_ptr<Run>& run, HistoryOutcome o
                                std::shared_ptr<ports::WorkspaceReviewReport> report)
 {
     lane_.post([this, run, outcome, text, usage, report = std::move(report)](HistoryLane::Storage& db) mutable {
+        if (!run->searchScope.workspaceId.isEmpty() && run->stop.token().isCancellationRequested()) {
+            outcome = HistoryOutcome::Cancelled;
+            text = tr("已停止");
+        }
         QString metadata;
         if (run->review) {
             const auto& scope = run->review->scope;
@@ -740,7 +849,15 @@ void SessionController::settle(const std::shared_ptr<Run>& run, HistoryOutcome o
             metadata = WorkspaceReviewConnection::metadata(report, run->review->startedAt, run->review->endedAt);
         }
         const auto references = outcome == HistoryOutcome::Completed ? run->answer->references : QStringList{};
-        if (!db->finish(run->admission.runId, run->admission.attemptId, outcome, text, references, usage, metadata))
+        QString searchMetadata;
+        if (outcome == HistoryOutcome::Completed && !run->searchMetadata.isEmpty()) {
+            const auto& scope = run->searchScope;
+            const auto conversation = db->conversation(run->admission.conversationId);
+            if (conversation && !conversation->archived && conversation->workspaceId == scope.workspaceId &&
+                db->workspaceRootMatches(scope.workspaceId, scope.root.path, scope.root.identity))
+                searchMetadata = run->searchMetadata;
+        }
+        if (!db->finish(run->admission.runId, run->admission.attemptId, outcome, text, references, usage, metadata, searchMetadata))
             throw std::runtime_error("The public history rejected the run settlement.");
         return [this, run, report] {
             fileReview_.remember(run->admission.runId, report);
@@ -761,6 +878,7 @@ void SessionController::poll()
     if (agent_ && agentLifetime_.isCancellationRequested()) detachAgent();
     goalAgent_.poll();
     for (const auto& run : runs_.values()) {
+        if (!run->searchScope.workspaceId.isEmpty() && !workspaceSearchCurrent(*run)) run->stop.requestCancel();
         if (run->review && run->stop.token().isCancellationRequested()) run->review->stop.requestCancel();
         if (!run->settling && run->pending && run->pending->isReady()) finish(run);
     }

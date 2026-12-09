@@ -143,7 +143,11 @@ void ContextSummaryDialog::receive(const QString& preview, const QString& error)
     apply_->show();
 }
 
-WorkbenchView::~WorkbenchView() { retireContextSummary(); }
+WorkbenchView::~WorkbenchView()
+{
+    disconnect(fileBrowser_, &WorkspaceBrowser::directorySelectionChanged, this, &WorkbenchView::updateControls);
+    retireContextSummary();
+}
 
 void WorkbenchView::setContextSummaryState(bool canGenerate, bool stored, bool matchesRoute)
 {
