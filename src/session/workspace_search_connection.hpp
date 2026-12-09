@@ -1,5 +1,6 @@
 #pragma once
 #include "workspace_browser.hpp"
+#include <loom_ai/workspace_read_tool.hpp>
 #include <plugin_runtime/qt/scheduler.hpp>
 #include <QPointer>
 #include <optional>
@@ -12,12 +13,16 @@ public:
     void attach(plugin_runtime::ServiceRef<ports::WorkspaceSearchPort>, plugin_runtime::CancellationToken);
     void attach(plugin_runtime::ServiceRef<ports::WorkspaceQueryPort>, plugin_runtime::CancellationToken);
     void detach();
+    void attach(plugin_runtime::ServiceRef<ports::WorkspaceReadToolPort>, plugin_runtime::CancellationToken);
     void detachQuery();
+    void detachRead();
     void bind(loom::ai::ui::WorkspaceBrowser* panel);
     bool available() const;
     bool queryAvailable() const;
+    bool readAvailable() const;
     plugin_runtime::CancellationToken lifetime() const { return literal_.lifetime; }
     plugin_runtime::CancellationToken queryLifetime() const { return query_.lifetime; }
+    plugin_runtime::CancellationToken readLifetime() const { return read_.lifetime; }
     bool busy() const { return pending_ != 0; }
 private:
     template<class Port> struct Binding {
@@ -36,6 +41,7 @@ private:
     std::shared_ptr<plugin_runtime::qt::QtScheduler> scheduler_;
     Binding<ports::WorkspaceSearchPort> literal_;
     Binding<ports::WorkspaceQueryPort> query_;
+    Binding<ports::WorkspaceReadToolPort> read_;
     int pending_ = 0;
 };
 }

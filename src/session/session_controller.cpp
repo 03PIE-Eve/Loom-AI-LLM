@@ -55,7 +55,7 @@ struct SessionController::Run {
     WorkspaceReviewConnection::Job review;
     ports::WorkspaceSearchScope searchScope;
     pr::CancellationToken searchFilesBinding, searchBinding, searchAgentBinding;
-    std::optional<pr::CancellationToken> searchPatternBinding;
+    std::optional<pr::CancellationToken> searchPatternBinding, searchReadBinding;
     QString searchMetadata;
     CatalogFilter originFilter;
     ModelDispatch::WorkflowTask workflow;
@@ -640,6 +640,7 @@ void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> 
     }
     if (!run->searchScope.workspaceId.isEmpty()) {
         if (fileSearch_.queryAvailable()) run->searchPatternBinding = fileSearch_.queryLifetime();
+        if (fileSearch_.readAvailable()) run->searchReadBinding = fileSearch_.readLifetime();
         const std::weak_ptr<Run> weak = run;
         auto current = [this, weak] {
             const auto active = weak.lock();
@@ -650,8 +651,12 @@ void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> 
             return active && active->searchPatternBinding &&
                 !active->searchPatternBinding->isCancellationRequested() && fileSearch_.queryAvailable();
         };
+        auto readCurrent = [this, weak] {
+            const auto active = weak.lock();
+            return active && active->searchReadBinding && !active->searchReadBinding->isCancellationRequested() && fileSearch_.readAvailable();
+        };
         if (!current() || !model_->admitWorkspaceSearch(id, baseline, run->searchScope, run->stop.token(),
-                                                       std::move(current), std::move(patternsCurrent))) {
+                                                       std::move(current), std::move(patternsCurrent), std::move(readCurrent))) {
             run->pending = pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Workspace search scope unavailable"));
             return;
         }
@@ -932,6 +937,7 @@ ports::Task SessionController::stop()
     fileMedia_.detach();
     fileSearch_.detach();
     fileSearch_.detachQuery();
+    fileSearch_.detachRead();
     files_.detach();
     for (const auto& run : admitting_) run->stop.requestCancel();
     summaries_.closeDialog();
