@@ -582,10 +582,10 @@ void WorkbenchView::setRunState(bool running, bool stopping)
     updateControls();
 }
 
-void WorkbenchView::setHistoryRequired(bool required)
+void WorkbenchView::setHistoryRequired(bool required, bool canChoose)
 {
     historyRequired_ = required;
-    emptyMessage_->setText(required ? tr("打开任务历史后开始会话") : tr("在下方输入第一条消息"));
+    historyChoiceAllowed_ = canChoose;
     updateControls();
 }
 
@@ -732,7 +732,12 @@ void WorkbenchView::updateControls()
     }
     upload_->setVisible(remoteUpload);
     upload_->setText(tr("允许本轮将所选资料发送至本机模型 %1").arg(modelSettings_.endpoint));
-    openHistory_->setVisible(historyRequired_);
+    const auto emptyText = historyRequired_ ? (historyLoading_ ? tr("正在打开任务历史…") : tr("打开任务历史后开始会话"))
+                                           : tr("在下方输入第一条消息");
+    if (emptyMessage_->text() != emptyText) emptyMessage_->setText(emptyText);
+    openHistory_->setVisible(historyRequired_ || historyChoiceAllowed_);
+    openHistory_->setEnabled(!historyLoading_ && !running_);
+    openHistory_->setText(historyRequired_ ? tr("打开任务历史…") : tr("选择其他任务历史…"));
     newSession_->setEnabled(!historyRequired_);
     workspaceSelector_->setEnabled(!historyRequired_);
     workspaceActions_->setEnabled(!historyRequired_);

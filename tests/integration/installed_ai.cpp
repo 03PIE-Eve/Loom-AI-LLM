@@ -10,6 +10,7 @@
 #include <QApplication>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QDialogButtonBox>
 #include <QDir>
 #include <QDirIterator>
 #include <QElapsedTimer>
@@ -103,6 +104,75 @@ QString writeFixtureFile(const QDir& trial, const QString& name, const QByteArra
     verify(material.open(QIODevice::WriteOnly) && material.write(contents) == contents.size() && material.flush(),
         "cannot write the isolated test fixture");
     return path;
+}
+
+QString defaultHistoryTestWorkspace(const QString& root, const QString& phase)
+{
+    return QDir(root).filePath(phase.endsWith("-second") ? "second-workspace" : "first-workspace");
+}
+
+void exerciseDefaultHistory(const Inputs& input, const QString& root, const QString& phase)
+{
+    const QDir trial(root);
+    const bool second = phase.endsWith("-second");
+    const bool explicitDirectory = phase.endsWith("-explicit");
+    const bool reopening = phase.startsWith("default-history-reopen-");
+    const auto firstQuestion = QStringLiteral("DEFAULT_HISTORY_FIRST_WORKSPACE");
+    const auto secondQuestion = QStringLiteral("DEFAULT_HISTORY_SECOND_WORKSPACE");
+    const auto explicitQuestion = QStringLiteral("CONFIGURED_HISTORY_TAKES_PRIORITY");
+    const auto question = explicitDirectory ? explicitQuestion : second ? secondQuestion : firstQuestion;
+    InstalledHost host(input.runtime, defaultHistoryTestWorkspace(root, phase));
+    if (phase.startsWith("default-history-seed-")) install(host, input.llmPackage, llm);
+    if (phase == "default-history-set-explicit")
+        host.configureHistory(prepareHistory(QDir(trial.filePath("explicit-store"))));
+    host.showChat();
+    waitForDirectOnly(host);
+    auto* prompt = control<QPlainTextEdit>(host, "loomAiPrompt");
+    until([&] { return prompt->isEnabled(); },
+          "opening standalone chat did not enable input without selecting a history directory");
+    verify(host.chat()->findChildren<QFileDialog*>().isEmpty(), "opening chat displayed a history file-picker");
+    auto* sessions = control<QListWidget>(host, "loomAiSessions");
+    if (!reopening) {
+        verify(sessions->count() == 0, "a new history location inherited sessions from another workspace");
+        auto* modelButton = control<QPushButton>(host, "loomAiModel");
+        modelButton->click();
+        auto* provider = control<QComboBox>(host, "loomAiProvider");
+        const auto replay = provider->findData(QStringLiteral("replay"));
+        verify(replay >= 0, "the standalone model settings did not offer offline replay");
+        provider->setCurrentIndex(replay);
+        auto* settings = control<QDialogButtonBox>(host, "loomAiModelActions");
+        settings->button(QDialogButtonBox::Save)->click();
+        until([&] { return modelButton->text().contains(QStringLiteral("离线重放")); }, "the selected replay model was not applied");
+        prompt->setPlainText(question);
+        auto* send = control<QPushButton>(host, "loomAiSend");
+        until([&] { return send->isEnabled(); }, "entering a prompt did not enable Send after default history startup");
+        send->click();
+    } else {
+        until([&] { return sessions->count() == 1; }, "cold standalone chat did not restore its single session");
+        sessions->setCurrentRow(0);
+        verify(control<QPushButton>(host, "loomAiModel")->text().contains(QStringLiteral("离线重放")),
+               "cold standalone chat lost the model selection from its history directory");
+    }
+    until([&] { return sessions->count() == 1 && answersWith(host, question) == 1 &&
+        control<QPushButton>(host, "loomAiStop")->isHidden(); }, "standalone chat did not save or restore the replay answer");
+    for (const auto& other : {firstQuestion, secondQuestion, explicitQuestion}) {
+        if (other != question) verify(answersWith(host, other) == 0, "another history location's answer leaked into this workspace");
+    }
+    if (explicitDirectory)
+        verify(QFileInfo(trial.filePath("explicit-store/history/history.sqlite3")).isFile(), "explicit history did not create its own SQLite database");
+    if (!second && !explicitDirectory)
+        host.capture(QDir(input.evidence).filePath(reopening ? "default-history-reopened.png" : "default-history-first-answer.png"));
+    host.close();
+}
+
+QStringList defaultHistoryDatabases()
+{
+    QStringList found;
+    QDirIterator files(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation),
+        {QStringLiteral("history.sqlite3")}, QDir::Files | QDir::NoSymLinks, QDirIterator::Subdirectories);
+    while (files.hasNext()) found.append(files.next());
+    found.sort();
+    return found;
 }
 
 void exerciseForward(const Inputs& input, const QString& root)
@@ -717,7 +787,9 @@ void child(const QStringList& original, const QString& phase, const QString& dir
     const QDir runtime(original.first());
     process.setWorkingDirectory(runtime.absolutePath());
     const auto executable = QFileInfo(QCoreApplication::applicationFilePath()).fileName();
-    process.start(runtime.absoluteFilePath(executable), original + QStringList{phase, directory});
+    auto arguments = original + QStringList{phase, directory};
+    if (phase.startsWith("default-history-")) arguments << "--workspace=" + defaultHistoryTestWorkspace(directory, phase);
+    process.start(runtime.absoluteFilePath(executable), arguments);
     verify(process.waitForStarted(), "failed to launch an isolated test process");
     if (phase == "workflow-crash" || phase == "goal-crash") {
         // The loopback fixture holds the first summary response. At this point
@@ -781,6 +853,8 @@ int main(int argc, char** argv)
     QStandardPaths::setTestModeEnabled(true);
     try {
         auto arguments = app.arguments().mid(1);
+        if (arguments.size() == 9 && arguments[6].startsWith("default-history-") && arguments.last().startsWith("--workspace="))
+            arguments.removeLast();
         verify(arguments.size() == 6 || arguments.size() == 7 || arguments.size() == 8,
             "usage: loom_ai_installed_test runtime llm agent harness materials evidence [mode [trial-directory]]");
         const Inputs input{arguments[0], arguments[1], arguments[2], arguments[3], arguments[4], arguments[5]};
@@ -795,7 +869,7 @@ int main(int argc, char** argv)
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
                 live == "live-agent-workspace-search" || live == "legacy-agent-workspace-search" ||
-                live == "live-agent-workspace-query" || live == "workspace-query-upgrade" ||
+                live == "live-agent-workspace-query" || live == "workspace-query-upgrade" || live == "default-history" ||
                 live == QStringLiteral("live") || live == QStringLiteral("live-tool")
                 || live == QStringLiteral("live-plan") || live == QStringLiteral("live-summary") || live == QStringLiteral("live-catalog"),
                 "unknown optional integration mode");
@@ -807,6 +881,21 @@ int main(int argc, char** argv)
                 "cannot allocate isolated workspaces");
             stageRuntime(input.runtime, runtimeCopy.path());
             arguments[0] = runtimeCopy.path();
+            if (live == "default-history") {
+                QCoreApplication::setApplicationName(QStringLiteral("LoomAiIntegration-") + QFileInfo(trial.path()).fileName());
+                child(arguments, "default-history-seed-first", trial.path());
+                const auto first = defaultHistoryDatabases();
+                verify(first.size() == 1, "the first workspace did not use one app-local SQLite history");
+                child(arguments, "default-history-seed-second", trial.path());
+                const auto both = defaultHistoryDatabases();
+                verify(both.size() == 2 && both.contains(first.front()), "separate workspaces shared the default SQLite history");
+                child(arguments, "default-history-reopen-first", trial.path());
+                child(arguments, "default-history-reopen-second", trial.path());
+                child(arguments, "default-history-set-explicit", trial.path());
+                child(arguments, "default-history-reopen-explicit", trial.path());
+                verify(defaultHistoryDatabases() == both, "reopening or configuring an explicit directory changed the two default history locations");
+                return 0;
+            }
             if (live == "workspace-query-upgrade") {
                 const auto shared = qEnvironmentVariable("LOOM_AI_QUERY_TRIAL");
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated workspace pattern trial");
@@ -904,7 +993,8 @@ int main(int argc, char** argv)
         QLibrary uiRuntime(QDir(input.runtime).absoluteFilePath(QStringLiteral("plugin_runtime_ui.dll")));
         uiRuntime.setLoadHints(QLibrary::PreventUnloadHint);
         if (!uiRuntime.load()) throw std::runtime_error(uiRuntime.errorString().toStdString());
-        if (phase == QStringLiteral("forward")) exerciseForward(input, root);
+        if (phase.startsWith("default-history-")) exerciseDefaultHistory(input, root, phase);
+        else if (phase == QStringLiteral("forward")) exerciseForward(input, root);
         else if (phase == "upgrade-seed" || phase == "upgrade-install" || phase == "upgrade-reopen")
             exerciseUpgrade(input, root, phase);
         else if (phase == QStringLiteral("reopen")) exerciseReopen(input, root);

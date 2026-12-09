@@ -122,7 +122,7 @@ public:
     void setAgentAvailable(bool available, const QString& reason = {});
     void setPresets(const QVector<PresetChoice>& choices, const QString& selectedId);
     void setApproval(const Approval& approval);
-    void setHistoryRequired(bool required);
+    void setHistoryRequired(bool required, bool canChoose = false);
     void setHistoryLoading(bool loading);
     void showStatus(const QString& text);
     void setContextSummaryState(bool canGenerate, bool stored, bool matchesRoute = true);
@@ -305,6 +305,7 @@ private:
     bool stopping_ = false;
     bool agentAvailable_ = false;
     bool historyRequired_ = false;
+    bool historyChoiceAllowed_ = false;
     bool historyLoading_ = false;
 };
 
