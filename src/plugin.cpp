@@ -17,6 +17,28 @@ pr::Task<void> status(const pr::Result<void>& result)
     return result.hasValue() ? pr::completedTask() : pr::failedTask(result.error());
 }
 
+template<class Port, class Connection>
+pr::Result<void> mountWorkspacePort(const pr::Context& root, const std::shared_ptr<SessionController>& session,
+                                   const char* key, Connection& (SessionController::*member)())
+{
+    pr::Runtime child([session, key, member](pr::Context context) {
+        auto route = context.consume<Port>({key});
+        if (!route.hasValue()) return pr::failedTask(route.error());
+        auto effect = context.effect([session, member, ref = route.value()](pr::EffectSetupContext setup) {
+            auto cleanup = setup.addCleanup([session, member] {
+                ((*session).*member)().detach();
+                return pr::completedTask();
+            });
+            if (!cleanup.hasValue()) return pr::failedTask(cleanup.error());
+            ((*session).*member)().attach(ref, setup.cancellation());
+            return pr::completedTask();
+        }, std::string(key) + ".connection");
+        return effect.hasValue() ? effect.value().ready() : pr::failedTask(effect.error());
+    }, {pr::ServiceRequirement::of<Port>({key})});
+    const auto mounted = root.inject(child);
+    return mounted.hasValue() ? pr::Result<void>::success() : pr::Result<void>::failure(mounted.error());
+}
+
 pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<SessionController>& session)
 {
     pr::Runtime model([session](pr::Context context) {
@@ -75,50 +97,14 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     auto planChild = root.inject(planning);
     if (!planChild.hasValue()) return pr::Result<void>::failure(planChild.error());
 
-    pr::Runtime files([session](pr::Context context) {
-        auto route = context.consume<WorkspaceFilesPort>({workspaceFilesKey});
-        if (!route.hasValue()) return pr::failedTask(route.error());
-        auto effect = context.effect([session, ref = route.value()](pr::EffectSetupContext setup) {
-            session->files().attach(ref, setup.cancellation());
-            return status(setup.addCleanup([session] {
-                session->files().detach();
-                return pr::completedTask();
-            }));
-        }, "loom.ai.workspace-files.connection");
-        return effect.hasValue() ? effect.value().ready() : pr::failedTask(effect.error());
-    }, {pr::ServiceRequirement::of<WorkspaceFilesPort>({workspaceFilesKey})});
-    auto filesChild = root.inject(files);
-    if (!filesChild.hasValue()) return pr::Result<void>::failure(filesChild.error());
-
-    pr::Runtime search([session](pr::Context context) {
-        auto route = context.consume<WorkspaceSearchPort>({workspaceSearchKey});
-        if (!route.hasValue()) return pr::failedTask(route.error());
-        auto effect = context.effect([session, ref = route.value()](pr::EffectSetupContext setup) {
-            session->fileSearch().attach(ref, setup.cancellation());
-            return status(setup.addCleanup([session] {
-                session->fileSearch().detach();
-                return pr::completedTask();
-            }));
-        }, "loom.ai.workspace-search.connection");
-        return effect.hasValue() ? effect.value().ready() : pr::failedTask(effect.error());
-    }, {pr::ServiceRequirement::of<WorkspaceSearchPort>({workspaceSearchKey})});
-    auto searchChild = root.inject(search);
-    if (!searchChild.hasValue()) return pr::Result<void>::failure(searchChild.error());
-
-    pr::Runtime fileReview([session](pr::Context context) {
-        auto route = context.consume<WorkspaceReviewPort>({workspaceReviewKey});
-        if (!route.hasValue()) return pr::failedTask(route.error());
-        auto effect = context.effect([session, ref = route.value()](pr::EffectSetupContext setup) {
-            session->fileReview().attach(ref, setup.cancellation());
-            return status(setup.addCleanup([session] {
-                session->fileReview().detach();
-                return pr::completedTask();
-            }));
-        }, "loom.ai.workspace-review.connection");
-        return effect.hasValue() ? effect.value().ready() : pr::failedTask(effect.error());
-    }, {pr::ServiceRequirement::of<WorkspaceReviewPort>({workspaceReviewKey})});
-    auto fileReviewChild = root.inject(fileReview);
-    if (!fileReviewChild.hasValue()) return pr::Result<void>::failure(fileReviewChild.error());
+    const auto files = mountWorkspacePort<WorkspaceFilesPort>(root, session, workspaceFilesKey, &SessionController::files);
+    if (!files.hasValue()) return files;
+    const auto search = mountWorkspacePort<WorkspaceSearchPort>(root, session, workspaceSearchKey, &SessionController::fileSearch);
+    if (!search.hasValue()) return search;
+    const auto reviewFiles = mountWorkspacePort<WorkspaceReviewPort>(root, session, workspaceReviewKey, &SessionController::fileReview);
+    if (!reviewFiles.hasValue()) return reviewFiles;
+    const auto media = mountWorkspacePort<WorkspaceMediaPort>(root, session, workspaceMediaKey, &SessionController::fileMedia);
+    if (!media.hasValue()) return media;
 
     pr::Runtime connection([session](pr::Context context) {
         auto route = context.consume<AgentPort>({agentKey});

@@ -2,6 +2,7 @@
 #include "history_lane.hpp"
 #include "workspace_files_connection.hpp"
 #include "workspace_review_connection.hpp"
+#include "workspace_media_connection.hpp"
 #include "workspace_search_connection.hpp"
 #include "reminder_controller.hpp"
 #include "catalog.hpp"
@@ -26,6 +27,7 @@ public:
     ReminderController& reminders() { return reminders_; }
     WorkspaceReviewConnection& fileReview() { return fileReview_; }
     WorkspaceFilesConnection& files() { return files_; }
+    WorkspaceMediaConnection& fileMedia() { return fileMedia_; }
     WorkspaceSearchConnection& fileSearch() { return fileSearch_; }
     std::shared_ptr<ModelDispatch> model() const { return model_; }
     std::shared_ptr<PresetConnection> presets() const { return presets_; }
@@ -91,6 +93,7 @@ private:
     ReminderController reminders_;
     WorkspaceFilesConnection files_;
     WorkspaceSearchConnection fileSearch_;
+    WorkspaceMediaConnection fileMedia_;
     WorkspaceReviewConnection fileReview_;
     SummaryController summaries_;
     std::shared_ptr<ModelDispatch> model_;

@@ -1,16 +1,21 @@
 #pragma once
 #include "workspace_search_pane.hpp"
+#include "workspace_media_pane.hpp"
 #include <loom_ai/workspace_files.hpp>
 #include <QHash>
 #include <QWidget>
 
 class QLabel;
+class QStackedWidget;
+class QCheckBox;
 class QPushButton;
 class QPlainTextEdit;
 class QTreeWidget;
 class QTreeWidgetItem;
 namespace loom::ai::ui {
 namespace files = loom_ai::ports;
+
+class LocalMarkdownBrowser;
 
 struct WorkspaceFileDraft {
     QString workspace;
@@ -27,6 +32,8 @@ public:
     void showPanel();
     WorkspaceSearchPane* searchPane() const { return search_; }
     void setSearchAvailable(bool available);
+    WorkspaceMediaPane* mediaPane() const { return media_; }
+    void setMediaAvailable(bool available);
     void directoryResult(const QString& request, const files::WorkspaceListing&, const QString& error);
     void previewResult(const QString& request, const files::WorkspaceText&, const QString& error);
     const QString& workspace() const { return workspace_; }
@@ -35,7 +42,7 @@ Q_SIGNALS:
     void rootRequested(const QString& path);
     void listRequested(const QString& request, const QString& directory);
     void previewRequested(const QString& request, const QString& file, const QByteArray& expectedDigest);
-    void matchPreviewCancelled();
+    void previewCancelled();
     void attachRequested(const WorkspaceFileDraft& choice);
     void panelClosed();
 protected:
@@ -47,9 +54,13 @@ private:
     void openPreview(QString path, QByteArray digest = {}, qint64 line = 0, QString query = {});
     void updateSearchAvailability();
     void populate(QTreeWidgetItem* item);
-    QString workspace_, previewId_, previewPath_;
+    QString workspace_, previewId_, previewPath_, markdownSource_;
     files::WorkspaceRoot root_;
-    bool available_ = false, searchAvailable_ = false;
+    bool available_ = false, searchAvailable_ = false, mediaAvailable_ = false;
+    QStackedWidget* previews_;
+    WorkspaceMediaPane* media_;
+    LocalMarkdownBrowser* markdown_;
+    QCheckBox* formatted_;
     QString matchQuery_;
     QByteArray matchDigest_;
     qint64 matchLine_ = 0;

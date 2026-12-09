@@ -1,4 +1,5 @@
 #include "workbench_view.hpp"
+#include "local_markdown_browser.hpp"
 #include "../skill_scope.hpp"
 #include <loom_ai/skill_routing.hpp>
 #include "composer_menu.hpp"
@@ -49,12 +50,10 @@ QLabel* plainLabel(const QString& text, QWidget* parent = nullptr)
     return label;
 }
 
-class MarkdownView final : public QTextBrowser {
+class MarkdownView final : public LocalMarkdownBrowser {
 public:
     explicit MarkdownView(const QString& text)
     {
-        setOpenLinks(false);
-        setOpenExternalLinks(false);
         setFrameShape(QFrame::NoFrame);
         setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
@@ -65,15 +64,7 @@ public:
                 this, [this](const QSizeF& size) {
                     setFixedHeight(qMax(fontMetrics().height(), qCeil(size.height()) + 2));
                 });
-        const auto features = QTextDocument::MarkdownFeatures(QTextDocument::MarkdownDialectGitHub)
-            | QTextDocument::MarkdownNoHTML;
-        document()->setMarkdown(text, features);
-    }
-
-protected:
-    QVariant loadResource(int, const QUrl&) override
-    {
-        return {};
+        showMarkdown(text);
     }
 };
 

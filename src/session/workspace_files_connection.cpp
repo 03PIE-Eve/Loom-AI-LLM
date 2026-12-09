@@ -92,7 +92,7 @@ void WorkspaceFilesConnection::bind(Browser* panel)
                  if (panel && !token.isCancellationRequested()) panel->directoryResult(request, *out, error);
              });
     });
-    connect(panel, &Browser::matchPreviewCancelled, this, [this] { previewStop_.requestCancel(); });
+    connect(panel, &Browser::previewCancelled, this, [this] { previewStop_.requestCancel(); });
     connect(panel, &Browser::previewRequested, this, [this](const QString& request, const QString& relative, const QByteArray& expected) {
         previewStop_.requestCancel();
         previewStop_ = pr::CancellationSource{};

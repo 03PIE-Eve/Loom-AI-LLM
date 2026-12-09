@@ -75,7 +75,7 @@ SessionController::SessionController(QString directory, std::shared_ptr<ModelDis
               return [this] { load(selected_); };
           }, [this](const QString& reason) { showError(reason); load(selected_); });
       }, [this](QString error) { showError(error); }),
-      fileSearch_([this] { render(); }), fileReview_([this] { render(); }),
+      fileSearch_([this] { render(); }), fileMedia_([this] { render(); }), fileReview_([this] { render(); }),
       summaries_(lane_, [this](const QString& id) { if (selected_ == id) { historyReady_ = false; render(); } },
                  [this](const QString& id) { if (selected_ == id) load(id); },
                  [this](const QString& reason) { showError(reason); }),
@@ -109,6 +109,7 @@ std::unique_ptr<QWidget> SessionController::createPage()
     reminders_.bind(page_);
     files_.bind(page_->fileBrowser());
     fileSearch_.bind(page_->fileBrowser());
+    fileMedia_.bind(page_->fileBrowser());
     connect(page_->fileBrowser(), &ui::WorkspaceBrowser::rootRequested, this, [this] {
         if (page_) fileReview_.invalidate(page_->fileBrowser()->workspace());
         render();
@@ -268,9 +269,11 @@ void SessionController::render()
             reviewScope = {group.id, {group.rootPath, group.rootIdentity}};
     }
     files_.setWorkspace(fileGroup);
-    page_->setFileScope(fileGroup.id, {fileGroup.rootPath, fileGroup.rootIdentity}, files_.available() && !stopping_);
+    page_->setFileScope(fileGroup.id, {fileGroup.rootPath, fileGroup.rootIdentity},
+                        files_.available() && !files_.changingRoot(fileGroup.id) && !stopping_);
     page_->setWorkspaces(groups, filter_.workspace.value_or(QString{}), !filter_.workspace);
     page_->fileBrowser()->setSearchAvailable(fileSearch_.available() && !stopping_);
+    page_->fileBrowser()->setMediaAvailable(fileMedia_.available() && !stopping_);
     page_->setSessions(sessions, selected_, selectedTitle_);
     page_->setReviewScope(reviewScope);
     page_->setModelSettings(settings_);
@@ -748,7 +751,7 @@ void SessionController::poll()
         if (run->review && run->stop.token().isCancellationRequested()) run->review->stop.requestCancel();
         if (!run->settling && run->pending && run->pending->isReady()) finish(run);
     }
-    if (stopping_ && !closingLane_ && runs_.isEmpty() && admitting_.isEmpty() && !files_.busy() && !fileSearch_.busy() && !reminders_.busy() && !summaries_.busy()) {
+    if (stopping_ && !closingLane_ && runs_.isEmpty() && admitting_.isEmpty() && !files_.busy() && !fileSearch_.busy() && !fileMedia_.busy() && !reminders_.busy() && !summaries_.busy()) {
         closingLane_ = true;
         model_->shutdown().thenOn(scheduler_, [this](const pr::Result<void>& modelResult) {
             if (!modelResult.hasValue()) { stopped_.reject(modelResult.error()); return; }
@@ -766,6 +769,7 @@ ports::Task SessionController::stop()
     stopping_ = true;
     reminders_.stop();
     fileReview_.detach();
+    fileMedia_.detach();
     fileSearch_.detach();
     files_.detach();
     for (const auto& run : admitting_) run->stop.requestCancel();

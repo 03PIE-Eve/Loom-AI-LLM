@@ -1,4 +1,8 @@
 #include "workspace_browser.hpp"
+#include "local_markdown_browser.hpp"
+#include <QCheckBox>
+#include <QFileInfo>
+#include <QStackedWidget>
 #include <QCryptographicHash>
 #include <QFileDialog>
 #include <QHeaderView>
@@ -43,27 +47,49 @@ WorkspaceBrowser::WorkspaceBrowser(QWidget* parent) : QWidget(parent)
     tree_->setObjectName("loomAiFileTree");
     tree_->setHeaderLabel(tr("工作区文件"));
     tree_->header()->setSectionResizeMode(QHeaderView::ResizeToContents);
-    preview_ = new QPlainTextEdit(split);
+    previews_ = new QStackedWidget(split);
+    preview_ = new QPlainTextEdit(previews_);
+    previews_->addWidget(preview_);
+    markdown_ = new LocalMarkdownBrowser(previews_);
+    markdown_->setObjectName("loomAiMarkdownPreview");
+    previews_->addWidget(markdown_);
+    media_ = new WorkspaceMediaPane(previews_);
+    previews_->addWidget(media_);
     preview_->setObjectName("loomAiFilePreview");
     preview_->setReadOnly(true);
     preview_->setPlaceholderText(tr("选择文本文件预览"));
     layout->addWidget(split, 1);
+    formatted_ = new QCheckBox(tr("格式化 Markdown"), this);
+    formatted_->setObjectName("loomAiMarkdownFormatted");
+    layout->addWidget(formatted_);
+    connect(formatted_, &QCheckBox::toggled, this, [this](bool enabled) {
+        if (enabled && !digest_.isEmpty()) {
+            markdown_->showMarkdown(markdownSource_);
+            previews_->setCurrentWidget(markdown_);
+        } else {
+            previews_->setCurrentWidget(preview_);
+            markdown_->clear();
+        }
+    });
     status_ = new QLabel(this);
     status_->setObjectName("loomAiFileStatus");
     status_->setTextFormat(Qt::PlainText);
     status_->setWordWrap(true);
     layout->addWidget(status_);
+    connect(media_, &WorkspaceMediaPane::feedback, status_, &QLabel::setText);
     attach_ = new QPushButton(tr("加入本轮资料"), this);
     attach_->setObjectName("loomAiAttachWorkspaceFile");
     layout->addWidget(attach_);
     connect(close, &QPushButton::clicked, this, &QWidget::hide);
-    connect(this, &WorkspaceBrowser::rootRequested, search_, &WorkspaceSearchPane::reset);
+    connect(this, &WorkspaceBrowser::rootRequested, this, [this] {
+        clearPreview();
+        ++viewGeneration_;
+        pending_.clear();
+        tree_->clear();
+        search_->reset();
+    });
     connect(search_, &WorkspaceSearchPane::invalidated, this, [this] {
-        if (!matchDigest_.isEmpty()) {
-            clearPreview();
-            status_->clear();
-            emit matchPreviewCancelled();
-        }
+        if (!matchDigest_.isEmpty()) clearPreview();
     });
     connect(search_, &WorkspaceSearchPane::matchOpened, this, [this](const files::WorkspaceMatch& match, const QString& query) {
         if (match.sha256.size() != 64 || match.line < 1 || match.relativeFile.isEmpty() || query.isEmpty()) {
@@ -86,11 +112,11 @@ WorkspaceBrowser::WorkspaceBrowser(QWidget* parent) : QWidget(parent)
     });
     connect(tree_, &QTreeWidget::itemExpanded, this, &WorkspaceBrowser::populate);
     connect(tree_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem* item) {
-        clearPreview();
         const auto path = item ? item->data(0, Qt::UserRole).toString() : QString{};
         const bool directory = item && item->data(0, Qt::UserRole + 1).toBool();
         search_->selectDirectory(directory ? path : path.left(qMax(0, path.lastIndexOf('/'))));
         if (item && !directory) openPreview(path);
+        else clearPreview();
     });
     connect(attach_, &QPushButton::clicked, this, [this] {
         if (!digest_.isEmpty() && available_) emit attachRequested({workspace_, root_, previewPath_, digest_});
@@ -116,6 +142,16 @@ void WorkspaceBrowser::setSearchAvailable(bool available)
     updateSearchAvailability();
 }
 
+void WorkspaceBrowser::setMediaAvailable(bool available)
+{
+    if (mediaAvailable_ == available) return;
+    mediaAvailable_ = available;
+    if (previews_->currentWidget() == media_) {
+        const auto type = workspaceMediaType(previewPath_);
+        if (!type.isEmpty()) media_->open(previewPath_, type, available && available_);
+    }
+}
+
 void WorkspaceBrowser::updateSearchAvailability()
 {
     search_->setEnabledForScope(searchAvailable_ && available_ && !workspace_.isEmpty() && !root_.identity.isEmpty());
@@ -123,9 +159,16 @@ void WorkspaceBrowser::updateSearchAvailability()
 
 void WorkspaceBrowser::clearPreview()
 {
+    emit previewCancelled();
     previewId_.clear(); previewPath_.clear(); digest_.clear();
+    markdownSource_.clear();
+    formatted_->setChecked(false);
+    formatted_->hide();
+    media_->reset();
+    previews_->setCurrentWidget(preview_);
     matchDigest_.clear(); matchLine_ = 0; matchQuery_.clear();
     preview_->clear();
+    status_->clear();
     attach_->setEnabled(false);
 }
 
@@ -136,6 +179,12 @@ void WorkspaceBrowser::openPreview(QString path, QByteArray digest, qint64 line,
     matchDigest_ = std::move(digest);
     matchLine_ = line;
     matchQuery_ = std::move(query);
+    const auto type = workspaceMediaType(previewPath_);
+    if (!matchLine_ && !type.isEmpty()) {
+        previews_->setCurrentWidget(media_);
+        media_->open(previewPath_, type, mediaAvailable_ && available_);
+        return;
+    }
     previewId_ = requestId();
     status_->setText(tr("正在读取…"));
     emit previewRequested(previewId_, previewPath_, matchDigest_);
@@ -242,6 +291,10 @@ void WorkspaceBrowser::previewResult(const QString& request, const files::Worksp
         preview_->centerCursor();
     }
     digest_ = text.sha256;
+    const auto suffix = QFileInfo(previewPath_).suffix().toLower();
+    const bool markdown = suffix == "md" || suffix == "markdown";
+    if (markdown) markdownSource_ = std::move(source);
+    formatted_->setVisible(markdown);
     attach_->setEnabled(true);
     status_->setText(tr("%1 · %2 字节").arg(previewPath_).arg(text.utf8.size()));
 }
