@@ -7,6 +7,6 @@ inline bool isSkillFamily(const QString& preset) { return preset.startsWith(QStr
 
 inline bool usesOnlyCurrentText(const QString& preset)
 {
-    return preset == QStringLiteral("delegated-review") || isSkillFamily(preset);
+    return preset == QStringLiteral("delegated-review") || preset == QStringLiteral("skill-routing") || isSkillFamily(preset);
 }
 } // namespace loom_ai

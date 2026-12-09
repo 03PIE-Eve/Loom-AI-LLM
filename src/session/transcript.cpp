@@ -11,6 +11,7 @@ QString activityTitle(const QString& kind)
         {"tool_failed", QObject::tr("资料读取失败")}, {"tool_unavailable", QObject::tr("读取服务不可用")},
         {"decision_allowed", QObject::tr("用户允许本次读取")}, {"decision_denied", QObject::tr("用户拒绝本次读取")},
         {"delegation_started", QObject::tr("委派审阅已开始")}, {"delegation_completed", QObject::tr("委派审阅已完成")},
+        {"skill_direct", QObject::tr("模型直接作答")}, {"skill_selected", QObject::tr("模型已选择技能")},
         {"skill_activated", QObject::tr("已激活技能")}, {"agent_preset", QObject::tr("本轮 Agent 预设")}, {"plan_step", QObject::tr("计划步骤")}
     };
     return titles.value(kind, kind);
@@ -72,6 +73,7 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
                 const auto title = workflowActivity(event->updateId);
                 if (!title.isEmpty()) result.append({ui::Message::Kind::Tool, title, event->text});
             } else if (kind == "delegation_started" || kind == "delegation_completed" || kind == "skill_activated" ||
+                       kind == "skill_selected" || kind == "skill_direct" ||
                        kind == "agent_preset" || kind == "plan_step" || kind.startsWith("tool_") ||
                        kind.startsWith("approval_") || kind.startsWith("decision_")) {
                 const auto detail = kind == "agent_preset" ? presetLabel(event->text) : event->text;

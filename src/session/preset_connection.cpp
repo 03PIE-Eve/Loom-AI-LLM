@@ -75,6 +75,20 @@ QVector<ports::AgentPreset> PresetConnection::choices() const
     return values;
 }
 
+SkillRoutingAdmission PresetConnection::routing(const QVector<ports::AgentPreset>& visible) const
+{
+    const auto frozen = routeDirectory(visible);
+    const auto weak = weak_from_this();
+    const auto token = presets_.lifetime;
+    auto current = [weak, token, frozen] {
+        const auto self = weak.lock();
+        if (!self || token.isCancellationRequested() || !self->available()) return false;
+        const auto now = self->choices();
+        const bool routing = std::any_of(now.cbegin(), now.cend(), [](const auto& p) { return p.id == "skill-routing"; });
+        return routing && sameRouteDirectory(frozen, routeDirectory(now)) && !token.isCancellationRequested();
+    };
+    return current() ? SkillRoutingAdmission{frozen, std::move(current), {}} : SkillRoutingAdmission{};
+}
 bool PresetConnection::offers(const QString& presetId) const
 {
     const auto current = choices();

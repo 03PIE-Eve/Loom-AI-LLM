@@ -107,6 +107,8 @@ bool StreamDecoder::acceptDelta(const QJsonObject& choice)
     }
     for (const auto& value : delta.toObject().value("tool_calls").toArray()) {
         const auto part = value.toObject();
+        if (part.contains("type") && !part.value("type").isNull() && part.value("type") != "function")
+            return fail(QStringLiteral("Unsupported model tool call type."));
         const int index = part.value("index").toInt(-1);
         if (index < 0 || index >= 128)
             return fail(QStringLiteral("Invalid model tool call index."));

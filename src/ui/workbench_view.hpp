@@ -1,6 +1,7 @@
 #pragma once
 
 #include "history_excerpt.hpp"
+#include <loom_ai/agent_presets.hpp>
 #include "workspace_browser.hpp"
 #include "workspace_review_pane.hpp"
 
@@ -134,6 +135,7 @@ public:
     WorkspaceBrowser* fileBrowser() const { return fileBrowser_; }
     void setFileScope(const QString& workspace, const files::WorkspaceRoot& root, bool available);
     void setReviewScope(WorkspaceReviewScope scope);
+    QVector<loom_ai::ports::AgentPreset> submittedSkills(const QString& session, const QString& submission) const;
     WorkspaceReviewScope submittedReview(const QString& originSession, const QString& submissionId) const;
     void openWorkspaceReview(const QString& metadata, std::shared_ptr<const ReviewReport> report);
     WorkspaceFileDraft submittedFile(const QString& originSession, const QString& submissionId) const;
@@ -256,8 +258,9 @@ private:
     QPushButton* stop_ = nullptr;
     QString activeId_;
     QHash<QString, ComposerDraft> drafts_;
-    struct Submitted { QString id; quint64 revision; bool keptMaterial; HistoryExcerpt excerpt; WorkspaceFileDraft file; WorkspaceReviewScope review; };
+    struct Submitted { QString id; quint64 revision; bool keptMaterial; HistoryExcerpt excerpt; WorkspaceFileDraft file; WorkspaceReviewScope review; QVector<loom_ai::ports::AgentPreset> skills; };
     QHash<QString, Submitted> submissions_;
+    QVector<loom_ai::ports::AgentPreset> routingSkills_;
     QVector<Message> messages_;
     QString transcriptSession_;
     Approval approval_;

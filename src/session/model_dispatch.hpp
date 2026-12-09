@@ -1,6 +1,6 @@
 #pragma once
 
-#include "model_gateway.hpp"
+#include "skill_route.hpp"
 #include <loom_ai/material_source.hpp>
 #include <loom_ai/workflow_material.hpp>
 #include <loom_ai/action_receipts.hpp>
@@ -13,7 +13,7 @@
 namespace loom_ai {
 
 class ModelDispatch final : public QObject, public ports::ModelPort, public ports::MaterialSourcePort, public ports::PlanningPort,
-                            public ports::DelegatedReviewPort, public ports::SkillModelPort {
+                            public ports::DelegatedReviewPort, public ports::SkillModelPort, public ports::SkillRoutingPort {
 public:
     using Runner = std::function<ModelResult(const ModelRequest&, const Cancelled&, const TextDelta&)>;
     explicit ModelDispatch(QObject* parent = nullptr);
@@ -28,9 +28,10 @@ public:
     };
     void admit(const QString& runId, ModelRequest baseline, QVector<ports::Material> materials,
                QSet<QString> remotelyPermitted, plugin_runtime::CancellationToken stop, QString presetId = {}, WorkflowTask task = {},
-               std::function<bool()> skillAvailable = {});
+               std::function<bool()> skillAvailable = {}, SkillRoutingAdmission routing = {});
     void release(const QString& runId);
     ModelUsage usage(const QString& runId) const;
+    bool matchesRoutedAnswer(const QString& runId, const ports::AgentReply&) const;
     bool approveMaterial(const QString& runId, const QString& actionId, bool allow);
     QString materialApprovalLabel(const QString& runId, const QString& actionId) const;
     plugin_runtime::Result<QString> prepare(const QString& runId, const QString& actionId,
@@ -45,6 +46,10 @@ public:
                        ports::Delta delta, std::shared_ptr<ports::AgentReply> output) override;
     ports::Task generateWithSkill(QString runId, QString presetId, QString instructions, plugin_runtime::CancellationToken,
                                   ports::Delta, std::shared_ptr<ports::AgentReply>) override;
+    ports::Task choose(QString runId, QVector<ports::SkillRouteChoice>, plugin_runtime::CancellationToken,
+                       ports::Delta, std::shared_ptr<ports::ModelReply>) override;
+    ports::Task apply(QString runId, QString presetId, QString instructions, plugin_runtime::CancellationToken,
+                      ports::Delta, std::shared_ptr<ports::ModelReply>) override;
     ports::Task shutdown();
 
 private:
@@ -52,6 +57,8 @@ private:
     ports::Task send(ports::ModelStep, ports::Delta, std::shared_ptr<ports::ModelReply>, std::shared_ptr<ports::PlanReply>);
     ports::Task runCurrentText(const QString& id, const QString& expectedPreset, QString instructions,
                                plugin_runtime::CancellationToken, ports::Delta, std::shared_ptr<ports::AgentReply>);
+    ports::Task route(QString id, std::optional<QVector<ports::SkillRouteChoice>> choices, QString preset, QString instructions,
+                      plugin_runtime::CancellationToken, ports::Delta, std::shared_ptr<ports::ModelReply>);
     struct State;
     std::shared_ptr<State> state_;
 };

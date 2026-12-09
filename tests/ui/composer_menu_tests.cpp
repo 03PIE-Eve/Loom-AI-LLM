@@ -110,6 +110,22 @@ void skillFlow(WorkbenchView& view)
     view.setPresets({{selected, "Outline 1.2"}}, {});
     mode->setCurrentIndex(1);
     check(preset->currentIndex() == -1 && !scope->isVisible(), "catalog implicitly selected a skill");
+    view.setPresets({{"skill-routing", "自动选择技能", false},{selected, "Outline 1.2"}}, {});
+    check(preset->currentIndex() == -1 && !scope->isVisible(), "model routing implicitly selected");
+    view.setPresets({{"skill-routing", "自动选择技能", false},{selected, "Outline 1.2"}}, "skill-routing");
+    check(scope->isVisible() && scope->text().contains(QStringLiteral("直接回答")) &&
+          scope->toolTip().contains("outline@1.2") && !scope->toolTip().contains('#'), "routing authority not visible");
+    QString submission;
+    {
+        QObject probe;
+        QObject::connect(&view, &WorkbenchView::sendRequested, &probe, [&](const QString&, const QString&, bool, bool, const QString& id) { submission = id; });
+        editor->setPlainText("route question");
+        send->click();
+    }
+    const auto admittedCatalog = view.submittedSkills("a", submission);
+    check(admittedCatalog.size() == 1 && admittedCatalog.first().id == selected && admittedCatalog.first().label == "Outline 1.2",
+          "submitted directory did not match visible title and revision");
+    view.rejectSend("a",submission);
     view.setPresets(options, "materials");
     mode->setCurrentIndex(0);
     focusEditor(view, editor, "keep ");

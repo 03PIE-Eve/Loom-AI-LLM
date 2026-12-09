@@ -35,6 +35,13 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     auto skillChild = root.inject(skill);
     if (!skillChild.hasValue()) return pr::Result<void>::failure(skillChild.error());
 
+    pr::Runtime routing([session](pr::Context context) {
+        auto port = context.provide<SkillRoutingPort>({skillRoutingKey}, session->model());
+        return port.hasValue() ? pr::completedTask() : pr::failedTask(port.error());
+    }, {}, {pr::ServiceOutput::of<SkillRoutingPort>({skillRoutingKey})});
+    auto routingChild = root.inject(routing);
+    if (!routingChild.hasValue()) return pr::Result<void>::failure(routingChild.error());
+
     pr::Runtime review([session](pr::Context context) {
         auto port = context.provide<DelegatedReviewPort>({delegatedReviewKey}, session->model());
         return port.hasValue() ? pr::completedTask() : pr::failedTask(port.error());

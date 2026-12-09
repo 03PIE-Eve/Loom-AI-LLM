@@ -57,6 +57,7 @@ private:
     void cancelReviewFor(const QString& conversation);
     void poll();
     void update(const std::shared_ptr<Run>& run, const ports::PublicUpdate& update);
+    void persistUpdate(const std::shared_ptr<Run>& run, ports::PublicUpdate event);
     void decide(const QString& action, bool allow);
     void finish(const std::shared_ptr<Run>& run);
     void settle(const std::shared_ptr<Run>& run, HistoryOutcome outcome, QString text, ModelUsage usage,

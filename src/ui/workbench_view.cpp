@@ -1,5 +1,6 @@
 #include "workbench_view.hpp"
 #include "../skill_scope.hpp"
+#include <loom_ai/skill_routing.hpp>
 #include "composer_menu.hpp"
 #include "transcript_navigation.hpp"
 #include "plan_checklist.hpp"
@@ -624,6 +625,9 @@ void WorkbenchView::setApproval(const Approval& approval)
 
 void WorkbenchView::setPresets(const QVector<PresetChoice>& choices, const QString& selectedId)
 {
+    routingSkills_.clear();
+    for (const auto& choice : choices)
+        if (loom_ai::ports::isSkillPreset(choice.id)) routingSkills_.append({choice.id, choice.label});
     // A session can be reopened with a different Agent version. Preserve an unavailable choice visibly.
     const bool missing = !selectedId.isEmpty() && !(choices.isEmpty() && selectedId == "materials") &&
         std::none_of(choices.cbegin(), choices.cend(), [&](const auto& p) { return p.id == selectedId; });
@@ -650,7 +654,7 @@ void WorkbenchView::setPresets(const QVector<PresetChoice>& choices, const QStri
     int selected = preset_->findData(selectedId);
     if (selected < 0) {
         for (int i = 0; i < preset_->count(); ++i) {
-            if (!loom_ai::isSkillFamily(preset_->itemData(i).toString())) { selected = i; break; }
+            if (preset_->itemData(i) != "skill-routing" && !loom_ai::isSkillFamily(preset_->itemData(i).toString())) { selected = i; break; }
         }
     }
     preset_->setCurrentIndex(selected);
@@ -681,10 +685,21 @@ void WorkbenchView::updateControls()
     const auto selectedPreset = preset_->currentData().toString();
     reviewScope_->setVisible(enhanced && selectedPreset == "delegated-review");
     const bool skill = enhanced && loom_ai::ports::isSkillPreset(selectedPreset) && preset_->currentData(Qt::UserRole + 1).toBool();
-    skillScope_->setVisible(skill);
-    if (skill) {
+    const bool routing = enhanced && selectedPreset == "skill-routing";
+    skillScope_->setVisible(skill || routing);
+    if (routing) {
+        const bool advertised = preset_->currentData(Qt::UserRole + 1).toBool() && !routingSkills_.isEmpty();
+        const auto message = advertised ? tr("仅发送本轮文字和 %1 项技能的名称、版本、标题。本机模型可直接回答或选择一个技能。").arg(routingSkills_.size())
+                                        : tr("自动选择技能当前不可用。可以保留草稿或切换到直接问答。");
+        skillScope_->setText(message);
+        QStringList entries;
+        for (const auto& item : routingSkills_) entries.append(loom_ai::ports::skillRouteName(item.id) + " · " + item.label);
+        skillScope_->setToolTip(entries.join('\n'));
+        skillScope_->setAccessibleDescription(entries.join('\n'));
+    } else if (skill) {
         skillScope_->setText(tr("技能 %1 · 仅发送本轮输入的文字").arg(preset_->currentText()));
         skillScope_->setToolTip(selectedPreset);
+        skillScope_->setAccessibleDescription(selectedPreset);
     }
     const bool remoteUpload = attached && !onlyMessages && modelSettings_.provider == QStringLiteral("vllm");
     QString name = QFileInfo(draft.materialPath).fileName();
@@ -719,7 +734,7 @@ void WorkbenchView::updateControls()
     preset_->setEnabled(!running_ && !historyRequired_);
     const bool presetReady = !enhanced || !preset_->count() || preset_->currentData(Qt::UserRole + 1).toBool();
     send_->setVisible(!running_);
-    send_->setEnabled(presetReady && !running_ && !historyLoading_ && !historyRequired_ && approval_.id.isEmpty()
+    send_->setEnabled(presetReady && (!routing || !routingSkills_.isEmpty()) && !running_ && !historyLoading_ && !historyRequired_ && approval_.id.isEmpty()
         && !draft.text.trimmed().isEmpty() && (!remoteUpload || draft.upload));
     stop_->setVisible(running_);
     stop_->setEnabled(running_ && !stopping_);
@@ -813,6 +828,11 @@ WorkspaceReviewScope WorkbenchView::submittedReview(const QString& session, cons
     const auto it = submissions_.constFind(session);
     return it != submissions_.cend() && it->id == token ? it->review : WorkspaceReviewScope{};
 }
+QVector<loom_ai::ports::AgentPreset> WorkbenchView::submittedSkills(const QString& session, const QString& submission) const
+{
+    const auto it = submissions_.constFind(session);
+    return it != submissions_.cend() && it->id == submission ? it->skills : QVector<loom_ai::ports::AgentPreset>{};
+}
 void WorkbenchView::openWorkspaceReview(const QString& metadata, std::shared_ptr<const ReviewReport> report)
 {
     fileBrowser_->hide();
@@ -840,7 +860,8 @@ void WorkbenchView::submit()
     const bool onlyMessages = enhanced && preset_->count() && !preset_->currentData(Qt::UserRole + 2).toBool();
     submissions_.insert(activeId_, {token, draft.revision, onlyMessages && draft.hasMaterial(),
                                     onlyMessages ? HistoryExcerpt{} : draft.excerpt, onlyMessages ? WorkspaceFileDraft{} : draft.file,
-                                    reviewTurn_->isChecked() ? reviewRoot_ : WorkspaceReviewScope{}});
+                                    reviewTurn_->isChecked() ? reviewRoot_ : WorkspaceReviewScope{},
+                                    enhanced && preset_->currentData() == "skill-routing" ? routingSkills_ : QVector<loom_ai::ports::AgentPreset>{}});
     const bool remoteUpload = !onlyMessages && modelSettings_.provider == QStringLiteral("vllm")
         && draft.hasMaterial() && draft.upload;
     emit sendRequested(draft.text.trimmed(), onlyMessages ? QString{} : draft.materialPath, remoteUpload, enhanced, token,

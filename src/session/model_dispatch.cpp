@@ -30,6 +30,7 @@ struct Call {
     std::shared_ptr<ModelReply> output;
     std::shared_ptr<PlanReply> plan;
     std::shared_ptr<AgentReply> agentReply;
+    std::function<pr::Result<void>(ModelResult&)> routeResult;
     QJsonArray submitted;
     QSet<QString> offered;
     QStringList references;
@@ -61,6 +62,10 @@ struct Admission {
     QString preset;
     ModelDispatch::WorkflowTask workflowTask;
     std::function<bool()> skillAvailable;
+    SkillRoutingAdmission routing;
+    bool chose = false, applied = false;
+    QString selectedSkill;
+    QString routedAnswer;
     QString proposedRead;
     QHash<QString, Material> materials;
     QSet<QString> permitted;
@@ -75,6 +80,28 @@ struct Admission {
     QStringList verifiedReferences;
     std::shared_ptr<Call> call;
 };
+
+bool authorizedText(const ModelRequest& baseline)
+{
+    if (baseline.messages.isEmpty()) return false;
+    const auto& message = baseline.messages.last();
+    return message.role == "user" && !message.content.trimmed().isEmpty() && message.toolCallId.isEmpty() && message.toolCalls.isEmpty() &&
+        (baseline.config.provider == ModelProvider::Replay || (baseline.config.provider == ModelProvider::Vllm &&
+         isLocalModelEndpoint(baseline.config.endpoint) && baseline.config.endpoint == baseline.approvedEndpoint));
+}
+ModelRequest currentText(const ModelRequest& baseline, QString system)
+{
+    ModelRequest request;
+    request.config = baseline.config;
+    request.approvedEndpoint = baseline.approvedEndpoint;
+    request.messages = {{"system", std::move(system)}, {"user", baseline.messages.last().content}};
+    return request;
+}
+QString skillSystem(const QString& instructions)
+{
+    return QStringLiteral("Apply the selected skill instructions to the current user message. "
+        "Follow the user's requested language and format.\n\n") + instructions;
+}
 
 bool decodePlan(const QString& text, PlanReply& output)
 {
@@ -233,6 +260,14 @@ struct ModelDispatch::State {
             } else if (call->plan && !decodePlan(result.text, *call->plan)) {
                 call->done.reject(pr::makeError(pr::ErrorCode::AbiProtocol, "Model returned an invalid plan"));
             } else {
+                if (call->routeResult) {
+                    const auto finalized = call->routeResult(call->result);
+                    if (!finalized.hasValue()) { call->done.reject(finalized.error()); continue; }
+                    if (call->cancelled() || a->released) {
+                        call->done.reject(pr::makeError(pr::ErrorCode::OperationCancelled, "Skill route retired"));
+                        continue;
+                    }
+                }
                 ++a->usage.completedCalls;
                 if (result.usage) {
                     ++a->usage.reportedCalls;
@@ -305,7 +340,7 @@ ModelDispatch::~ModelDispatch()
 
 void ModelDispatch::admit(const QString& id, ModelRequest baseline, QVector<ports::Material> materials,
                           QSet<QString> permitted, pr::CancellationToken stop, QString presetId, WorkflowTask task,
-                          std::function<bool()> skillAvailable)
+                          std::function<bool()> skillAvailable, SkillRoutingAdmission routing)
 {
     if (state_->closing || id.isEmpty() || state_->runs.contains(id)) return;
     auto a = std::make_shared<Admission>();
@@ -313,6 +348,7 @@ void ModelDispatch::admit(const QString& id, ModelRequest baseline, QVector<port
     a->preset = std::move(presetId);
     a->workflowTask = std::move(task);
     a->skillAvailable = std::move(skillAvailable);
+    a->routing = std::move(routing);
     a->permitted = std::move(permitted);
     a->stop = std::move(stop);
     for (const auto& material : materials) {
@@ -326,6 +362,13 @@ ModelUsage ModelDispatch::usage(const QString& id) const
 {
     const auto a = state_->runs.value(id);
     return a ? a->usage : ModelUsage{};
+}
+
+bool ModelDispatch::matchesRoutedAnswer(const QString& id, const AgentReply& reply) const
+{
+    const auto admission = state_->runs.value(id);
+    return admission && admission->preset == "skill-routing" && !admission->routedAnswer.isEmpty() &&
+           reply.text == admission->routedAnswer && reply.references.isEmpty();
 }
 
 void ModelDispatch::release(const QString& id)
@@ -476,9 +519,7 @@ ports::Task ModelDispatch::generateWithSkill(QString runId, QString presetId, QS
 {
     if (!ports::matchesSkillInstructions(presetId, instructions))
         return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Instructions do not match the selected skill"));
-    const auto system = QStringLiteral("Apply the selected skill instructions to the current user message. "
-        "Follow the user's requested language and format.\n\n") + instructions;
-    return runCurrentText(runId, presetId, system, cancel, std::move(delta), std::move(output));
+    return runCurrentText(runId, presetId, skillSystem(instructions), cancel, std::move(delta), std::move(output));
 }
 
 ports::Task ModelDispatch::runCurrentText(const QString& id, const QString& expectedPreset, QString system,
@@ -495,10 +536,7 @@ ports::Task ModelDispatch::runCurrentText(const QString& id, const QString& expe
         return pr::failedTask(pr::makeError(pr::ErrorCode::ConfigConflict, "Current-text model call already consumed"));
 
     const auto& baseline = a->baseline;
-    if (baseline.messages.isEmpty() || baseline.messages.last().role != "user" || baseline.messages.last().content.trimmed().isEmpty() ||
-        !baseline.messages.last().toolCallId.isEmpty() || !baseline.messages.last().toolCalls.isEmpty() ||
-        (baseline.config.provider == ModelProvider::Vllm &&
-         (!isLocalModelEndpoint(baseline.config.endpoint) || baseline.config.endpoint != baseline.approvedEndpoint)))
+    if (!authorizedText(baseline))
         return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Preset requires authorized current user text and destination"));
 
     // Reserve before consulting another plugin; a reentrant call cannot consume the same Run.
@@ -510,15 +548,83 @@ ports::Task ModelDispatch::runCurrentText(const QString& id, const QString& expe
             cancel.isCancellationRequested())
             return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Skill Run retired"));
     }
-    ModelRequest request;
-    request.config = baseline.config;
-    request.approvedEndpoint = baseline.approvedEndpoint;
-    request.messages = {{"system", std::move(system)}, {"user", baseline.messages.last().content}};
+    auto request = currentText(baseline, std::move(system));
     auto call = std::make_shared<Call>();
     call->ownerStop = a->stop;
     call->stepStop = cancel;
     call->delta = std::move(delta);
     call->agentReply = std::move(output);
+    return state_->start(a, call, std::move(request));
+}
+
+ports::Task ModelDispatch::choose(QString id, QVector<SkillRouteChoice> choices, pr::CancellationToken stop,
+                                  Delta delta, std::shared_ptr<ModelReply> output)
+{
+    return route(std::move(id), std::move(choices), {}, {}, stop, std::move(delta), std::move(output));
+}
+ports::Task ModelDispatch::apply(QString id, QString preset, QString instructions, pr::CancellationToken stop,
+                                 Delta delta, std::shared_ptr<ModelReply> output)
+{
+    return route(std::move(id), std::nullopt, std::move(preset), std::move(instructions), stop, std::move(delta), std::move(output));
+}
+
+ports::Task ModelDispatch::route(QString id, std::optional<QVector<SkillRouteChoice>> choices, QString preset, QString instructions,
+                                 pr::CancellationToken stop, Delta delta, std::shared_ptr<ModelReply> output)
+{
+    if (thread() != QThread::currentThread())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "Skill routing requires the owner's thread"));
+    const auto a = state_->runs.value(id);
+    if (!a || a->preset != "skill-routing" || a->released || state_->closing || !output || !authorizedText(a->baseline))
+        return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Skill routing Run or destination is not admitted"));
+    if (a->stop.isCancellationRequested() || stop.isCancellationRequested())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Skill routing cancelled"));
+
+    const bool choosing = choices.has_value();
+    bool& consumed = choosing ? a->chose : a->applied;
+    if (a->call || consumed)
+        return pr::failedTask(pr::makeError(pr::ErrorCode::ConfigConflict, "Skill routing stage is busy or consumed"));
+    if (choosing ? !sameRouteDirectory(*choices, a->routing.choices)
+                 : (a->selectedSkill.isEmpty() || a->selectedSkill != preset || !matchesSkillInstructions(preset, instructions)))
+        return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Catalog or activated revision does not match the Run"));
+    consumed = true;
+    if (!a->routing.stillAvailable || !a->routing.stillAvailable())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::DependencyMissing, "The authorized skill catalog was withdrawn"));
+    if (a->released || state_->closing || a->stop.isCancellationRequested() || stop.isCancellationRequested())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Skill routing owner retired"));
+
+    auto request = currentText(a->baseline, choosing ? QStringLiteral(
+        "Answer the current user directly, or call skill once with one listed name when that text skill would help. "
+        "The catalog contains names and titles only.\n") : skillSystem(instructions));
+    auto call = std::make_shared<Call>();
+    call->ownerStop = a->stop;
+    call->stepStop = stop;
+    call->output = std::move(output);
+    if (choosing) {
+        setRouteDirectory(request, a->routing.choices);
+        call->offered.insert("skill");
+    }
+    // Buffer any direct text until the model has finished and the response branch is known.
+    call->routeResult = [a, choosing, stop, delta = std::move(delta)](ModelResult& result) {
+        using R = pr::Result<void>;
+        if (!a->routing.stillAvailable() || a->released || a->stop.isCancellationRequested() || stop.isCancellationRequested())
+            return R::failure(pr::makeError(pr::ErrorCode::OperationCancelled, "Skill routing owner retired"));
+        if (choosing) {
+            const auto selected = selectedSkill(result, a->routing.choices);
+            if (!selected) return R::failure(pr::makeError(pr::ErrorCode::AbiProtocol, "Model returned an invalid skill choice"));
+            a->selectedSkill = *selected;
+            if (!selected->isEmpty()) result.text.clear();
+            if (a->routing.decided) a->routing.decided(*selected);
+        } else if (result.text.trimmed().isEmpty() || !result.toolCalls.isEmpty()) {
+            return R::failure(pr::makeError(pr::ErrorCode::AbiProtocol, "Skill application must return final text"));
+        }
+        if (delta && !result.text.isEmpty()) {
+            try { delta(result.text); }
+            catch (...) { return R::failure(pr::makeError(pr::ErrorCode::CallbackFailed, "Skill reply consumer failed")); }
+        }
+        if (!a->released && !a->stop.isCancellationRequested() && !stop.isCancellationRequested() && !result.text.isEmpty())
+            a->routedAnswer = result.text;
+        return R::success();
+    };
     return state_->start(a, call, std::move(request));
 }
 

@@ -47,6 +47,8 @@ struct SessionController::Run {
     HistorySubmission input;
     Settings settings;
     QString presetId;
+    SkillRoutingAdmission routing;
+    QString routedToken;
     ui::WorkspaceFileDraft file;
     QByteArray workspaceBytes;
     WorkspaceReviewConnection::Job review;
@@ -338,6 +340,10 @@ void SessionController::submit(const QString& text, const QString& path, bool up
     run->acceptsMaterials = acceptsMaterials;
     run->presetId = agentMode ? presetId : QString{};
     run->input.presetId = run->presetId;
+    if (run->presetId == "skill-routing") {
+        run->routing = presets_->routing(page_ ? page_->submittedSkills(before, submissionId) : QVector<ports::AgentPreset>{});
+        if (run->routing.choices.isEmpty()) return reject(tr("可用技能目录已更改。请查看当前目录后重新发送。"));
+    }
     if (withExcerpt) {
         const auto source = std::find_if(turns_.cbegin(), turns_.cend(), [&](const HistoryTurn& turn) {
             return turn.runId == excerpt.runId && turn.status == "completed";
@@ -393,12 +399,21 @@ void SessionController::retry(const QString& taskId)
     run->presetId = original.presetId;
     run->acceptsMaterials = original.mode != "agent" || presets_->acceptsMaterials(original.presetId);
     run->input.presetId = original.presetId;
-    if (usesEndpoint(run->settings)) {
+    if (original.presetId == "skill-routing") {
+        run->routing = presets_->routing(presets_->choices());
+        if (run->routing.choices.isEmpty()) { showError(tr("当前没有可用于重试的技能目录")); return; }
+    }
+    if (usesEndpoint(run->settings) || original.presetId == "skill-routing") {
         QStringList files;
         for (const auto& m : original.materials) files << m.name;
-        const auto scopeText = usesOnlyCurrentText(original.presetId)
+        auto scopeText = usesOnlyCurrentText(original.presetId)
             ? tr("将原问题的本轮文字重新发送至 %1？").arg(original.endpoint)
             : tr("重发原问题及已选快照到 %1？\n%2").arg(original.endpoint, files.join(", "));
+        if (original.presetId == "skill-routing") {
+            QStringList entries;
+            for (const auto& skill : run->routing.choices) entries.append(skill.name + " · " + skill.label);
+            scopeText += tr("\n本轮同时提供以下技能目录供模型选择：\n") + entries.join('\n');
+        }
         ui::askSendScope(page_, this, ui::SendScope::Retry, scopeText,
             [this, run, taskId, origin, page = page_, epoch = refresh_](std::optional<bool> consent) {
                 if (consent.value_or(false) && !stopping_ && page && page == page_ && origin == selected_ &&
@@ -533,8 +548,17 @@ void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> 
     if (ports::isSkillPreset(run->presetId)) {
         skillAvailable = [catalog = presets_, preset = run->presetId] { return catalog->offers(preset); };
     }
+    if (run->presetId == "skill-routing") {
+        run->routing.decided = [this, weak = std::weak_ptr<Run>(run)](const QString& selected) {
+            const auto run = weak.lock();
+            if (!run || run->settling || run->stop.token().isCancellationRequested()) return;
+            run->routedToken = selected;
+            persistUpdate(run, selected.isEmpty() ? ports::PublicUpdate{"skill.direct","skill_direct", {}} :
+                                                    ports::PublicUpdate{"skill.selected","skill_selected",selected});
+        };
+    }
     model_->admit(id, baseline, run->acceptsMaterials ? materials : QVector<ports::Material>{},
-                  run->acceptsMaterials ? permitted : QSet<QString>{}, run->stop.token(), run->presetId, std::move(run->workflow), std::move(skillAvailable));
+                  run->acceptsMaterials ? permitted : QSet<QString>{}, run->stop.token(), run->presetId, std::move(run->workflow), std::move(skillAvailable), std::move(run->routing));
     if (run->stop.token().isCancellationRequested()) {
         run->pending = pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Cancelled"));
     } else if (!enhanced) {
@@ -559,7 +583,8 @@ void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> 
 
 void SessionController::update(const std::shared_ptr<Run>& run, const ports::PublicUpdate& event)
 {
-    if (event.kind.startsWith("workspace_review")) return;
+    if (event.kind.startsWith("workspace_review") || event.kind == "skill_selected" || event.kind == "skill_direct" ||
+        event.id == "skill.selected" || event.id == "skill.direct") return;
     if (event.kind.startsWith("decision_") || event.id.startsWith("llm.decision/")) return;
     auto canonical = event;
     if (event.kind == "delegation_started" || event.kind == "delegation_completed") {
@@ -567,8 +592,11 @@ void SessionController::update(const std::shared_ptr<Run>& run, const ports::Pub
         if (run->presetId != "delegated-review" || event.id != expected ||
             event.text != ports::delegatedReviewChildId(run->admission.runId)) return;
     }
-    if (event.kind == "skill_activated" &&
-        (!ports::isSkillPreset(run->presetId) || event.id != "skill.activated" || event.text != run->presetId)) return;
+    if (event.kind == "skill_activated" || event.id == "skill.activated") {
+        const auto expected = run->presetId == "skill-routing" ? run->routedToken : run->presetId;
+        if (event.kind != "skill_activated" || event.id != "skill.activated" ||
+            !ports::isSkillPreset(expected) || event.text != expected) return;
+    }
     if (event.kind == "agent_preset") {
         for (const auto& preset : presets_->choices())
             if (preset.id == event.text) { canonical.text = preset.label; break; }
@@ -583,7 +611,11 @@ void SessionController::update(const std::shared_ptr<Run>& run, const ports::Pub
         }
         run->approvalScopes.insert(event.id, canonical.text);
     }
-    lane_.post([this, run, event = std::move(canonical)](HistoryLane::Storage& db) {
+    persistUpdate(run, std::move(canonical));
+}
+void SessionController::persistUpdate(const std::shared_ptr<Run>& run, ports::PublicUpdate event)
+{
+    lane_.post([this, run, event = std::move(event)](HistoryLane::Storage& db) {
         const bool inserted = db->appendPublicEvent(run->admission.runId, event.id, event.kind, event.text);
         return [this, run, event, inserted] {
             if (!inserted || runs_.value(run->admission.conversationId) != run) return;
@@ -669,6 +701,8 @@ void SessionController::finish(const std::shared_ptr<Run>& run)
         outcome = HistoryOutcome::Cancelled; text = tr("已停止");
     } else if (!result->hasValue()) {
         outcome = HistoryOutcome::Failed; text = QString::fromStdString(result->error().message);
+    } else if (run->presetId == "skill-routing" && !model_->matchesRoutedAnswer(run->admission.runId, *run->answer)) {
+        outcome = HistoryOutcome::Failed; text = tr("自动选择技能的回答未通过本轮核验");
     }
     const auto usage = model_->usage(run->admission.runId);
     model_->release(run->admission.runId);

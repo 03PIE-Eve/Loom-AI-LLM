@@ -1,5 +1,5 @@
 #pragma once
-#include <loom_ai/agent_presets.hpp>
+#include "skill_route.hpp"
 #include <loom_ai/preset_policies.hpp>
 #include <optional>
 
@@ -14,6 +14,7 @@ public:
     bool offers(const QString& presetId) const;
     bool acceptsMaterials(const QString& presetId) const;
     QVector<ports::AgentPreset> choices() const;
+    SkillRoutingAdmission routing(const QVector<ports::AgentPreset>& visible) const;
     ports::Task start(const QString& presetId, ports::RunInput run, ports::Delta delta,
                       ports::Update update, std::shared_ptr<ports::AgentReply> reply) const;
 
