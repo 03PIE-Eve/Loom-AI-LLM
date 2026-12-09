@@ -5,6 +5,7 @@
 #include "installed_workspace_query.hpp"
 #include "installed_goals.hpp"
 #include "installed_workspace_search.hpp"
+#include "installed_read.hpp"
 
 #include <loom_ai/ports.hpp>
 #include <QApplication>
@@ -813,7 +814,7 @@ void child(const QStringList& original, const QString& phase, const QString& dir
     }
     const bool liveModel = phase.startsWith("live") || phase == "workflow-retry" || phase == "run-media-preview";
     const auto timeout = phase == "live-agent-workspace-query" ? 415000 :
-        phase == "live-agent-workspace-search" ? 235000 : phase.startsWith("goal-") ? 155000 :
+        (phase == "live-agent-workspace-search" || phase == "live-agent-workspace-read") ? 235000 : phase.startsWith("goal-") ? 155000 :
         phase == "run-workspace-review" ? 145000 : (liveModel ? 105000 : 30000);
     if (!process.waitForFinished(timeout)) {
         process.kill();
@@ -869,7 +870,8 @@ int main(int argc, char** argv)
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
                 live == "live-agent-workspace-search" || live == "legacy-agent-workspace-search" ||
-                live == "live-agent-workspace-query" || live == "workspace-query-upgrade" || live == "default-history" ||
+                live == "live-agent-workspace-query" || live == "live-agent-workspace-read" ||
+                live == "workspace-query-upgrade" || live == "default-history" ||
                 live == QStringLiteral("live") || live == QStringLiteral("live-tool")
                 || live == QStringLiteral("live-plan") || live == QStringLiteral("live-summary") || live == QStringLiteral("live-catalog"),
                 "unknown optional integration mode");
@@ -930,6 +932,13 @@ int main(int argc, char** argv)
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated Agent workspace query trial");
                 child(arguments, live, shared);
                 child(arguments, "reopen-agent-workspace-query", shared);
+                return 0;
+            }
+            if (live == "live-agent-workspace-read") {
+                const auto shared = qEnvironmentVariable("LOOM_AI_AGENT_WORKSPACE_READ_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated Agent workspace read trial");
+                child(arguments, live, shared);
+                child(arguments, "reopen-agent-workspace-read", shared);
                 return 0;
             }
             if (live == "live-workspace-review") {
@@ -1051,7 +1060,8 @@ int main(int argc, char** argv)
                 exerciseInstalledSkills(host, root, input.evidence, phase == "reopen-skills");
             host.close();
         }
-        else if (phase.endsWith("-agent-workspace-search") || phase.endsWith("-agent-workspace-query")) {
+        else if (phase.endsWith("-agent-workspace-search") || phase.endsWith("-agent-workspace-query") ||
+                 phase.endsWith("-agent-workspace-read")) {
             const QDir trial(root);
             const bool reopen = phase.startsWith("reopen-");
             InstalledHost host(input.runtime, trial.filePath("workspace"));
@@ -1060,7 +1070,7 @@ int main(int argc, char** argv)
                 host.configureHistory(prepareHistory(trial, "vllm"));
                 host.showChat();
                 waitForDirectOnly(host);
-                if (phase.startsWith("live-")) seedAgentWorkspaceSearch(host);
+                if (phase.startsWith("live-") && !phase.endsWith("-agent-workspace-read")) seedAgentWorkspaceSearch(host);
                 install(host, qEnvironmentVariable("LOOM_AI_TEST_FILES_PACKAGE"), QStringLiteral("org.loom.ai.tool.files"));
                 const auto harnessPackage = phase.startsWith("legacy-") ? qEnvironmentVariable("LOOM_AI_TEST_SEARCH_PRIOR_HARNESS") : input.harnessPackage;
                 install(host, harnessPackage, harness);
@@ -1068,6 +1078,7 @@ int main(int argc, char** argv)
                 install(host, input.agentPackage, agent);
             } else host.showChat();
             if (phase.endsWith("-agent-workspace-query")) exerciseAgentWorkspaceQuery(host, root, input.evidence, reopen);
+            else if (phase.endsWith("-agent-workspace-read")) exerciseAgentWorkspaceRead(host, root, input.evidence, reopen);
             else exerciseAgentWorkspaceSearch(host, root, input.evidence, phase);
             host.close();
         }

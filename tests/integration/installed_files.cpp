@@ -1,5 +1,5 @@
 #include "installed_files.hpp"
-#include "installed_host.hpp"
+#include "installed_chat.hpp"
 #include <QAction>
 #include <QCheckBox>
 #include <QComboBox>
@@ -28,9 +28,7 @@ const QString selected = QStringLiteral("selected.md");
 template<class T>
 T* widget(InstalledHost& host, const char* name)
 {
-    auto* found = host.chat()->findChild<T*>(name);
-    verify(found != nullptr, name);
-    return found;
+    return control<T>(host, name);
 }
 
 void writeText(const QString& path, const QByteArray& bytes)
@@ -57,11 +55,16 @@ void openPanel(InstalledHost& host)
     auto* browse = widget<QPushButton>(host,"loomAiBrowseFiles");
     until([&] { return browse->isVisible(); }, "Files panel unavailable in named workspace");
     if (!widget<QWidget>(host,"loomAiFilePanel")->isVisible()) browse->click();
+    until([&] { return widget<QWidget>(host, "loomAiFilePanel")->isVisible(); }, "Files panel did not become visible");
 }
 
 void chooseRoot(InstalledHost& host, const QString& directory)
 {
-    widget<QPushButton>(host,"loomAiChooseWorkspaceRoot")->click();
+    until([&] {
+        auto* choose = widget<QPushButton>(host, "loomAiChooseWorkspaceRoot");
+        return choose->isVisible() && choose->isEnabled();
+    }, "the current Files panel did not enable its folder picker");
+    widget<QPushButton>(host, "loomAiChooseWorkspaceRoot")->click();
     auto* dialog = widget<QFileDialog>(host,"loomAiWorkspaceRootDialog");
     verify(QMetaObject::invokeMethod(dialog,"fileSelected",Qt::DirectConnection,Q_ARG(QString,directory)),
            "cannot select an explicit workspace directory");

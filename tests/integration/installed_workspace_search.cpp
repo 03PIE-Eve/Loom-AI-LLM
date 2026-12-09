@@ -17,6 +17,7 @@
 #include <QTextBlock>
 #include <QTextBrowser>
 #include <algorithm>
+#include <stdexcept>
 #include <loom_ai/agent_presets.hpp>
 #include <loom_ai/workspace_query_tool.hpp>
 
@@ -190,15 +191,26 @@ void openPatternResult(InstalledHost& host, WorkspaceQueryKind kind)
 
 void expectPatternPreview(InstalledHost& host, WorkspaceQueryKind kind)
 {
-    auto* preview = control<QPlainTextEdit>(host, "loomAiFilePreview");
-    until([&] {
-        if (!preview->isVisible() || !preview->toPlainText().contains(patternCode)) return false;
+    try {
+        until([&] {
+            const auto* preview = control<QPlainTextEdit>(host, "loomAiFilePreview");
+            if (!preview->isVisible() || !preview->toPlainText().contains(patternCode)) return false;
+            const auto cursor = preview->textCursor();
+            if (kind == WorkspaceQueryKind::Glob) return !cursor.hasSelection();
+            const auto target = cursor.block().position() + 3;
+            return cursor.blockNumber() == 2 && cursor.selectionStart() == target && cursor.selectionEnd() == target + 17 &&
+                   cursor.selectedText() == QStringLiteral("LoomRegex") + patternCode;
+        }, "the pattern card did not preview the exact path or UTF-16 match");
+    } catch (const std::runtime_error& error) {
+        const auto* preview = control<QPlainTextEdit>(host, "loomAiFilePreview");
+        const auto* status = control<QLabel>(host, "loomAiFileStatus");
+        const auto* workbench = control<QLabel>(host, "loomAiStatus");
         const auto cursor = preview->textCursor();
-        if (kind == WorkspaceQueryKind::Glob) return !cursor.hasSelection();
-        const auto target = cursor.block().position() + 3;
-        return cursor.blockNumber() == 2 && cursor.selectionStart() == target && cursor.selectionEnd() == target + 17 &&
-               cursor.selectedText() == QStringLiteral("LoomRegex") + patternCode;
-    }, "the pattern card did not preview the exact path or UTF-16 match");
+        throw std::runtime_error(QStringLiteral("%1 [%2, visible=%3, length=%4, line=%5, selected=%6, file status=%7, page status=%8]")
+            .arg(QString::fromUtf8(error.what()), kind == WorkspaceQueryKind::Glob ? QStringLiteral("glob") : QStringLiteral("regex"))
+            .arg(preview->isVisible()).arg(preview->toPlainText().size()).arg(cursor.blockNumber() + 1)
+            .arg(cursor.selectedText().size()).arg(status->text(), workbench->text()).toStdString());
+    }
 }
 }
 
