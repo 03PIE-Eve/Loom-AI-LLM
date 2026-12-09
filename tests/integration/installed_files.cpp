@@ -107,6 +107,8 @@ void selectInstalledWorkspace(InstalledHost& host, const QString& name)
 }
 
 void openInstalledFilePanel(InstalledHost& host) { openPanel(host); }
+void createInstalledWorkspace(InstalledHost& host, const QString& name) { createWorkspace(host, name); }
+void chooseInstalledWorkspaceRoot(InstalledHost& host, const QString& directory) { chooseRoot(host, directory); }
 
 void selectInstalledFile(InstalledHost& host, const QString& name)
 {

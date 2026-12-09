@@ -3,6 +3,7 @@
 #include "installed_reminders.hpp"
 #include "installed_files.hpp"
 #include "installed_goals.hpp"
+#include "installed_workspace_search.hpp"
 
 #include <loom_ai/ports.hpp>
 #include <QApplication>
@@ -738,7 +739,8 @@ void child(const QStringList& original, const QString& phase, const QString& dir
         return;
     }
     const bool liveModel = phase.startsWith("live") || phase == "workflow-retry" || phase == "run-media-preview";
-    const auto timeout = phase.startsWith("goal-") ? 155000 : phase == "run-workspace-review" ? 145000 : (liveModel ? 105000 : 30000);
+    const auto timeout = phase == "live-agent-workspace-search" ? 235000 : phase.startsWith("goal-") ? 155000 :
+        phase == "run-workspace-review" ? 145000 : (liveModel ? 105000 : 30000);
     if (!process.waitForFinished(timeout)) {
         process.kill();
         process.waitForFinished();
@@ -790,6 +792,7 @@ int main(int argc, char** argv)
             verify(live.isEmpty() || workflowPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
+                live == "live-agent-workspace-search" || live == "legacy-agent-workspace-search" ||
                 live == QStringLiteral("live") || live == QStringLiteral("live-tool")
                 || live == QStringLiteral("live-plan") || live == QStringLiteral("live-summary") || live == QStringLiteral("live-catalog"),
                 "unknown optional integration mode");
@@ -813,6 +816,13 @@ int main(int argc, char** argv)
                 child(arguments, live, shared);
                 child(arguments, "run-media-preview", shared);
                 child(arguments, "reopen-media-preview", shared);
+                return 0;
+            }
+            if (live.endsWith("-agent-workspace-search")) {
+                const auto shared = qEnvironmentVariable("LOOM_AI_AGENT_WORKSPACE_SEARCH_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated Agent workspace search trial");
+                child(arguments, live, shared);
+                if (live == "live-agent-workspace-search") child(arguments, "reopen-agent-workspace-search", shared);
                 return 0;
             }
             if (live == "live-workspace-review") {
@@ -931,6 +941,24 @@ int main(int argc, char** argv)
                 exerciseInstalledSkillRouting(host, root, input.evidence, phase.startsWith("reopen-"));
             else
                 exerciseInstalledSkills(host, root, input.evidence, phase == "reopen-skills");
+            host.close();
+        }
+        else if (phase.endsWith("-agent-workspace-search")) {
+            const QDir trial(root);
+            InstalledHost host(input.runtime, trial.filePath("workspace"));
+            if (phase != "reopen-agent-workspace-search") {
+                install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+                host.showChat();
+                waitForDirectOnly(host);
+                if (phase == "live-agent-workspace-search") seedAgentWorkspaceSearch(host);
+                install(host, qEnvironmentVariable("LOOM_AI_TEST_FILES_PACKAGE"), QStringLiteral("org.loom.ai.tool.files"));
+                const auto harnessPackage = phase.startsWith("legacy-") ? qEnvironmentVariable("LOOM_AI_TEST_SEARCH_PRIOR_HARNESS") : input.harnessPackage;
+                install(host, harnessPackage, harness);
+                host.configureEntry("loom.ai.harness", {{"journalDir", trial.filePath("journal")}});
+                install(host, input.agentPackage, agent);
+            } else host.showChat();
+            exerciseAgentWorkspaceSearch(host, root, input.evidence, phase);
             host.close();
         }
         else if (phase == "live-files" || phase == "reopen-files" || phase == "live-file-search" ||
