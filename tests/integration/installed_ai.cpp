@@ -740,7 +740,8 @@ void child(const QStringList& original, const QString& phase, const QString& dir
         return;
     }
     const bool liveModel = phase.startsWith("live") || phase == "workflow-retry" || phase == "run-media-preview";
-    const auto timeout = phase == "live-agent-workspace-search" ? 235000 : phase.startsWith("goal-") ? 155000 :
+    const auto timeout = phase == "live-agent-workspace-query" ? 415000 :
+        phase == "live-agent-workspace-search" ? 235000 : phase.startsWith("goal-") ? 155000 :
         phase == "run-workspace-review" ? 145000 : (liveModel ? 105000 : 30000);
     if (!process.waitForFinished(timeout)) {
         process.kill();
@@ -793,7 +794,8 @@ int main(int argc, char** argv)
             verify(live.isEmpty() || workflowPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
-                live == "live-agent-workspace-search" || live == "legacy-agent-workspace-search" || live == "workspace-query-upgrade" ||
+                live == "live-agent-workspace-search" || live == "legacy-agent-workspace-search" ||
+                live == "live-agent-workspace-query" || live == "workspace-query-upgrade" ||
                 live == QStringLiteral("live") || live == QStringLiteral("live-tool")
                 || live == QStringLiteral("live-plan") || live == QStringLiteral("live-summary") || live == QStringLiteral("live-catalog"),
                 "unknown optional integration mode");
@@ -832,6 +834,13 @@ int main(int argc, char** argv)
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated Agent workspace search trial");
                 child(arguments, live, shared);
                 if (live == "live-agent-workspace-search") child(arguments, "reopen-agent-workspace-search", shared);
+                return 0;
+            }
+            if (live == "live-agent-workspace-query") {
+                const auto shared = qEnvironmentVariable("LOOM_AI_AGENT_WORKSPACE_QUERY_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated Agent workspace query trial");
+                child(arguments, live, shared);
+                child(arguments, "reopen-agent-workspace-query", shared);
                 return 0;
             }
             if (live == "live-workspace-review") {
@@ -952,22 +961,24 @@ int main(int argc, char** argv)
                 exerciseInstalledSkills(host, root, input.evidence, phase == "reopen-skills");
             host.close();
         }
-        else if (phase.endsWith("-agent-workspace-search")) {
+        else if (phase.endsWith("-agent-workspace-search") || phase.endsWith("-agent-workspace-query")) {
             const QDir trial(root);
+            const bool reopen = phase.startsWith("reopen-");
             InstalledHost host(input.runtime, trial.filePath("workspace"));
-            if (phase != "reopen-agent-workspace-search") {
+            if (!reopen) {
                 install(host, input.llmPackage, llm);
                 host.configureHistory(prepareHistory(trial, "vllm"));
                 host.showChat();
                 waitForDirectOnly(host);
-                if (phase == "live-agent-workspace-search") seedAgentWorkspaceSearch(host);
+                if (phase.startsWith("live-")) seedAgentWorkspaceSearch(host);
                 install(host, qEnvironmentVariable("LOOM_AI_TEST_FILES_PACKAGE"), QStringLiteral("org.loom.ai.tool.files"));
                 const auto harnessPackage = phase.startsWith("legacy-") ? qEnvironmentVariable("LOOM_AI_TEST_SEARCH_PRIOR_HARNESS") : input.harnessPackage;
                 install(host, harnessPackage, harness);
                 host.configureEntry("loom.ai.harness", {{"journalDir", trial.filePath("journal")}});
                 install(host, input.agentPackage, agent);
             } else host.showChat();
-            exerciseAgentWorkspaceSearch(host, root, input.evidence, phase);
+            if (phase.endsWith("-agent-workspace-query")) exerciseAgentWorkspaceQuery(host, root, input.evidence, reopen);
+            else exerciseAgentWorkspaceSearch(host, root, input.evidence, phase);
             host.close();
         }
         else if (phase.startsWith("workspace-query-")) {

@@ -18,8 +18,10 @@ option(LOOM_AI_TEST_WORKSPACE_REVIEW "Verify opt-in local turn changes against a
 option(LOOM_AI_TEST_MEDIA_PREVIEW "Verify local image, PDF and Markdown preview without model uploads" OFF)
 option(LOOM_AI_TEST_GOAL_ROUNDS "Verify installed Wuwe work rounds and cold recovery with local vLLM" OFF)
 option(LOOM_AI_TEST_AGENT_WORKSPACE_SEARCH "Verify installed Wuwe workspace search and scoped local vLLM tool traffic" OFF)
+option(LOOM_AI_TEST_AGENT_WORKSPACE_QUERY "Verify installed Wuwe path and regex tools and their scoped local vLLM traffic" OFF)
 option(LOOM_AI_TEST_WORKSPACE_QUERY "Verify installed glob and regex queries with a legacy Files upgrade" OFF)
 set(LOOM_AI_TEST_QUERY_PRIOR_FILES "" CACHE FILEPATH "Earlier Files package without pattern queries")
+set(LOOM_AI_TEST_LITERAL_SEARCH_FILES "" CACHE FILEPATH "Files package for testing literal-only Agent search")
 set(LOOM_AI_TEST_SEARCH_PRIOR_HARNESS "" CACHE FILEPATH "Earlier Harness package without the workspace search tool")
 set(LOOM_AI_TEST_GOAL_PRIOR_AGENT "" CACHE FILEPATH "Earlier Agent package without conversation goal work rounds")
 set(LOOM_AI_TEST_MEDIA_PRIOR_FILES "" CACHE FILEPATH "Earlier Files package without binary media preview")
@@ -47,6 +49,9 @@ target_link_libraries(loom_ai_installed_test PRIVATE
     "${LOOM_AI_MODULE_qt}" "${LOOM_AI_MODULE_native}" "${LOOM_AI_MODULE_requests}" "${LOOM_AI_MODULE_abi}")
 
 if(BUILD_TESTING)
+    if(LOOM_AI_TEST_AGENT_WORKSPACE_QUERY AND NOT LOOM_AI_TEST_LIVE_VLLM)
+        message(FATAL_ERROR "Agent workspace query requires LOOM_AI_TEST_LIVE_VLLM")
+    endif()
     set(installed_inputs
         "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "${LOOM_AI_TEST_AGENT}"
         "${LOOM_AI_TEST_HARNESS}" "${LOOM_AI_TEST_MATERIALS}" "${CMAKE_BINARY_DIR}/artifacts")
@@ -153,13 +158,26 @@ if(BUILD_TESTING)
             set_tests_properties(ai.installed_goal_rounds PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 340)
         endif()
         if(LOOM_AI_TEST_AGENT_WORKSPACE_SEARCH)
-            if(NOT EXISTS "${LOOM_AI_TEST_FILES}" OR NOT EXISTS "${LOOM_AI_TEST_SEARCH_PRIOR_HARNESS}")
-                message(FATAL_ERROR "Agent workspace search needs LOOM_AI_TEST_FILES and LOOM_AI_TEST_SEARCH_PRIOR_HARNESS")
+            set(literal_search_files "${LOOM_AI_TEST_FILES}")
+            if(LOOM_AI_TEST_LITERAL_SEARCH_FILES)
+                set(literal_search_files "${LOOM_AI_TEST_LITERAL_SEARCH_FILES}")
+            endif()
+            if(NOT EXISTS "${literal_search_files}" OR NOT EXISTS "${LOOM_AI_TEST_SEARCH_PRIOR_HARNESS}")
+                message(FATAL_ERROR "Agent workspace search needs a Files package and LOOM_AI_TEST_SEARCH_PRIOR_HARNESS")
             endif()
             add_test(NAME ai.installed_agent_workspace_search COMMAND "${Python3_EXECUTABLE}" -B
-                "${CMAKE_CURRENT_SOURCE_DIR}/agent_workspace_search_wire.py" "${LOOM_AI_TEST_FILES}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/agent_workspace_search_wire.py" "${literal_search_files}"
                 "${LOOM_AI_TEST_SEARCH_PRIOR_HARNESS}" $<TARGET_FILE:loom_ai_installed_test> ${installed_inputs})
             set_tests_properties(ai.installed_agent_workspace_search PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 345)
+        endif()
+        if(LOOM_AI_TEST_AGENT_WORKSPACE_QUERY)
+            if(NOT EXISTS "${LOOM_AI_TEST_FILES}")
+                message(FATAL_ERROR "Agent workspace query needs LOOM_AI_TEST_FILES")
+            endif()
+            add_test(NAME ai.installed_agent_workspace_query COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/agent_workspace_query_wire.py" "${LOOM_AI_TEST_FILES}"
+                $<TARGET_FILE:loom_ai_installed_test> ${installed_inputs})
+            set_tests_properties(ai.installed_agent_workspace_query PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 420)
         endif()
         set_tests_properties(ai.installed_llm_vllm ai.installed_llm_vllm_catalog ai.installed_four_packages_vllm_tool
             ai.installed_four_packages_vllm_plan ai.installed_llm_vllm_summary ai.installed_workflow_vllm

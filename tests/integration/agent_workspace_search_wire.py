@@ -88,6 +88,25 @@ class Audit:
         return "result"
 
 
+def provider_assistant(lines):
+    messages, calls = [], {}
+    for raw in lines:
+        if not raw.startswith(b"data:") or raw[5:].strip() == b"[DONE]":
+            continue
+        for choice in json.loads(raw[5:]).get("choices", []):
+            if choice.get("index", 0) != 0:
+                continue
+            delta = choice.get("delta", {})
+            messages.append(delta.get("content") or "")
+            for part in delta.get("tool_calls") or []:
+                tool = calls.setdefault(part["index"], {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                tool["id"] += part.get("id") or ""
+                fn = part.get("function") or {}
+                tool["function"]["name"] += fn.get("name") or ""
+                tool["function"]["arguments"] += fn.get("arguments") or ""
+    return {"role": "assistant", "content": "".join(messages), "tool_calls": [calls[index] for index in sorted(calls)]}
+
+
 class WorkspaceSearchHandler(AuditHandler):
     def __init__(self, *args, audit):
         self.audit = audit
@@ -99,26 +118,12 @@ class WorkspaceSearchHandler(AuditHandler):
         # Extract the actual provider envelope before sending the stream back.
         # This makes its exact wire ID available for the next request's audit.
         lines = list(super().response_lines(event, response))
-        messages, calls = [], {}
-        for raw in lines:
-            if not raw.startswith(b"data:") or raw[5:].strip() == b"[DONE]":
-                continue
-            for choice in json.loads(raw[5:]).get("choices", []):
-                if choice.get("index", 0) != 0:
-                    continue
-                delta = choice.get("delta", {})
-                messages.append(delta.get("content") or "")
-                for part in delta.get("tool_calls") or []:
-                    tool = calls.setdefault(part["index"], {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
-                    tool["id"] += part.get("id") or ""
-                    fn = part.get("function") or {}
-                    tool["function"]["name"] += fn.get("name") or ""
-                    tool["function"]["arguments"] += fn.get("arguments") or ""
-        row = [calls[index] for index in sorted(calls)]
+        assistant = provider_assistant(lines)
+        row = assistant["tool_calls"]
         if (len(row) != 1 or not row[0]["id"] or row[0]["function"]["name"] != TOOL or
                 json.loads(row[0]["function"]["arguments"]) != {"query": QUERY}):
             raise AssertionError(f"actual model did not issue one exact query for {event}: {row}")
-        self.audit.replies[event] = {"role": "assistant", "content": "".join(messages), "tool_calls": row}
+        self.audit.replies[event] = assistant
         return lines
 
 

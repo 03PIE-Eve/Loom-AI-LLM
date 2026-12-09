@@ -14,9 +14,11 @@
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSaveFile>
+#include <QTextBlock>
+#include <QTextBrowser>
 #include <algorithm>
 #include <loom_ai/agent_presets.hpp>
-#include <loom_ai/workspace_search_tool.hpp>
+#include <loom_ai/workspace_query_tool.hpp>
 
 namespace {
 using namespace loom_ai::ports;
@@ -49,13 +51,13 @@ bool hasScopeLabel(QWidget& panel)
     });
 }
 
-QVector<QJsonObject> receipts(const QDir& trial)
+QVector<QJsonObject> receipts(const QDir& trial, const QStringList& tools = {workspaceSearchToolName})
 {
     const QDir journal(trial.filePath("journal"));
     QVector<QJsonObject> found;
     for (const auto& name : journal.entryList({"*.json"}, QDir::Files)) {
         const auto receipt = QJsonDocument::fromJson(readText(journal, name).toUtf8()).object();
-        if (receipt.value("name") == workspaceSearchToolName) found.append(receipt);
+        if (tools.contains(receipt.value("name").toString())) found.append(receipt);
     }
     return found;
 }
@@ -86,7 +88,7 @@ void chooseSearchPreset(InstalledHost& host)
     scope->setCurrentIndex(1);
 }
 
-void requestApproval(InstalledHost& host, const QString& prompt)
+void requestApproval(InstalledHost& host, const QString& prompt, const QStringList& expected = {query})
 {
     control<QPlainTextEdit>(host, "loomAiPrompt")->setPlainText(prompt);
     auto* send = control<QPushButton>(host, "loomAiSend");
@@ -99,8 +101,10 @@ void requestApproval(InstalledHost& host, const QString& prompt)
     until([&] { return approval->isVisible(); }, "local model did not propose the authorized workspace search", 65000);
     verify(hasScopeLabel(*approval), "tool approval lost its authorized directory or provider");
     const auto detail = approval->findChildren<QLabel*>();
-    verify(std::any_of(detail.cbegin(), detail.cend(), [](const auto* label) { return label->text().contains(query); }),
-           "tool approval did not display the model's literal query");
+    for (const auto& text : expected) {
+        verify(std::any_of(detail.cbegin(), detail.cend(), [&](const auto* label) { return label->text().contains(text); }),
+               "tool approval did not display the expected query details");
+    }
 }
 
 void openResult(InstalledHost& host)
@@ -123,6 +127,78 @@ void expectPreview(InstalledHost& host)
         return preview->isVisible() && preview->textCursor().blockNumber() + 1 == 3 &&
                preview->textCursor().selectedText() == query && preview->toPlainText().contains(code);
     }, "opening the card did not preview the verified line and literal query");
+}
+
+const auto patternPath = QStringLiteral("north/current.report.md");
+const auto globPattern = QStringLiteral("**/*.report.md");
+const auto regexPattern = QStringLiteral("LoomRegex[0-9]+");
+const auto patternCode = QStringLiteral("24789163");
+const QStringList patternTools{workspaceGlobToolName, workspaceRegexToolName};
+
+bool hasQueryReceipt(const QDir& trial, const QString& tool, const QString& status, bool checkedOut)
+{
+    const auto list = receipts(trial, {tool});
+    return std::any_of(list.cbegin(), list.cend(), [&](const auto& receipt) {
+        return receipt.value("status") == status && receipt.value("ownerCheckout").toBool() == checkedOut &&
+               receipt.value("harnessApproved").toBool() == checkedOut && receipt.value("action") == "step-1-action-1" &&
+               !receipt.value("generation").toString().isEmpty() && !receipt.value("wireCallId").toString().isEmpty() &&
+               receipt.value("scopeSha256").toString().size() == 64 && receipt.value("querySha256").toString().size() == 64 &&
+               receipt.value("resultSha256").toString().size() == (checkedOut ? 64 : 0);
+    });
+}
+
+void recordDecision(const QDir& trial, const QString& name)
+{
+    QSaveFile marker(trial.filePath(name));
+    verify(marker.open(QIODevice::WriteOnly) && marker.write("1") == 1 && marker.commit(),
+           "could not record the pattern search decision for the wire audit");
+}
+
+void openPatternResult(InstalledHost& host, WorkspaceQueryKind kind)
+{
+    const bool glob = kind == WorkspaceQueryKind::Glob;
+    auto* chat = host.chat();
+    QPushButton* results = nullptr;
+    for (auto* answer : chat->findChildren<QTextBrowser*>()) {
+        const auto text = answer->toPlainText();
+        if (glob ? (!text.contains(patternPath) || text.contains(patternCode)) : !text.contains(patternCode)) continue;
+        results = answer->parentWidget()->findChild<QPushButton*>("loomAiOpenWorkspaceSearchResults");
+        if (results) break;
+    }
+    verify(results && results->isEnabled(), "the corresponding pattern result card is unavailable");
+    results->click();
+    const auto dialogs = chat->findChildren<QDialog*>("loomAiWorkspaceSearchResults");
+    const auto visible = std::find_if(dialogs.cbegin(), dialogs.cend(), [](const auto* dialog) { return dialog->isVisible(); });
+    verify(visible != dialogs.cend(), "the pattern result card did not open");
+    auto* dialog = *visible;
+    auto* hits = dialog->findChild<QListWidget*>("loomAiWorkspaceSearchResultRows");
+    const auto row = glob ? patternPath : QStringLiteral("%1 · 第 3 行").arg(patternPath);
+    verify(dialog->isVisible() && hits && hits->count() == 1 && hits->item(0)->text() == row,
+           "pattern card did not preserve its single scoped path or match line");
+    const auto labels = dialog->findChildren<QLabel*>();
+    verify(std::any_of(labels.cbegin(), labels.cend(), [&](const auto* label) {
+        const auto text = label->text();
+        return glob ? text.contains(QStringLiteral("路径通配")) && text.contains(globPattern) :
+            text.contains(QStringLiteral("正文正则")) && text.contains(regexPattern) && text.contains(globPattern);
+    }), "pattern card lost its mode, expression or filter");
+    hits->setCurrentRow(0);
+    auto* open = dialog->findChild<QPushButton*>("loomAiOpenWorkspaceSearchMatch");
+    verify(open && open->isEnabled() && open->text() == (glob ? QStringLiteral("打开文件") : QStringLiteral("打开匹配行")),
+           "the result offers the wrong preview action");
+    open->click();
+}
+
+void expectPatternPreview(InstalledHost& host, WorkspaceQueryKind kind)
+{
+    auto* preview = control<QPlainTextEdit>(host, "loomAiFilePreview");
+    until([&] {
+        if (!preview->isVisible() || !preview->toPlainText().contains(patternCode)) return false;
+        const auto cursor = preview->textCursor();
+        if (kind == WorkspaceQueryKind::Glob) return !cursor.hasSelection();
+        const auto target = cursor.block().position() + 3;
+        return cursor.blockNumber() == 2 && cursor.selectionStart() == target && cursor.selectionEnd() == target + 17 &&
+               cursor.selectedText() == QStringLiteral("LoomRegex") + patternCode;
+    }, "the pattern card did not preview the exact path or UTF-16 match");
 }
 }
 
@@ -195,4 +271,83 @@ void exerciseAgentWorkspaceSearch(InstalledHost& host, const QString& path, cons
           "an earlier receipt opened the replacement bytes");
     verify(!control<QPushButton>(host, "loomAiAttachWorkspaceFile")->isEnabled(), "stale search bytes were available to attach");
     host.capture(QDir(evidence).filePath("agent-search-reopen-stale.png"));
+}
+
+void exerciseAgentWorkspaceQuery(InstalledHost& host, const QString& path, const QString& evidence, bool reopen)
+{
+    const QDir trial(path);
+    const QDir screenshots(evidence);
+    const QStringList globDetails{QStringLiteral("路径通配"), globPattern, QStringLiteral("相对文件路径")};
+    const QStringList regexDetails{QStringLiteral("正文正则"), regexPattern, QStringLiteral("路径筛选"), globPattern,
+                                   QStringLiteral("匹配节录")};
+    const auto complete = [&] { return control<QPushButton>(host, "loomAiStop")->isHidden(); };
+    const auto resultCards = [&] { return host.chat()->findChildren<QPushButton*>("loomAiOpenWorkspaceSearchResults").size(); };
+    if (!reopen) {
+        until([&] { return host.published<WorkspaceQueryToolPort>(workspaceQueryToolKey); },
+              "Harness did not publish the workspace query service");
+        openInstalledFilePanel(host);
+        chooseInstalledWorkspaceRoot(host, trial.filePath("records"));
+        chooseSearchPreset(host);
+        requestApproval(host, readText(trial, "deny-prompt.txt"), globDetails);
+        observeQuiet();
+        verify(receipts(trial, patternTools).size() == 1 && hasQueryReceipt(trial, workspaceGlobToolName, "awaiting", false),
+               "the denied glob crossed the approval boundary");
+        control<QPushButton>(host, "loomAiDeny")->click();
+        until([&] { return complete() && hasQueryReceipt(trial, workspaceGlobToolName, "denied", false); },
+              "the glob denial did not settle without a checkout");
+        verify(resultCards() == 0, "denying a glob left a result card");
+
+        chooseSearchPreset(host);
+        requestApproval(host, readText(trial, "glob-prompt.txt"), globDetails);
+        observeQuiet();
+        verify(receipts(trial, patternTools).size() == 2 && hasQueryReceipt(trial, workspaceGlobToolName, "awaiting", false),
+               "the approved glob crossed its decision boundary early");
+        host.capture(screenshots.filePath("agent-query-glob-approval.png"));
+        recordDecision(trial, "glob-pressed");
+        control<QPushButton>(host, "loomAiAllow")->click();
+        until([&] { return complete() && answersWith(host, patternPath) == 1 && resultCards() == 1 &&
+                           hasQueryReceipt(trial, workspaceGlobToolName, "completed", true); },
+              "the approved glob did not complete with the scoped path", 65000);
+        openPatternResult(host, WorkspaceQueryKind::Glob);
+        expectPatternPreview(host, WorkspaceQueryKind::Glob);
+        host.capture(screenshots.filePath("agent-query-glob-preview.png"));
+
+        chooseSearchPreset(host);
+        requestApproval(host, readText(trial, "regex-prompt.txt"), regexDetails);
+        observeQuiet();
+        verify(receipts(trial, patternTools).size() == 3 && hasQueryReceipt(trial, workspaceRegexToolName, "awaiting", false),
+               "the approved regex crossed its decision boundary early");
+        host.capture(screenshots.filePath("agent-query-regex-approval.png"));
+        recordDecision(trial, "regex-pressed");
+        control<QPushButton>(host, "loomAiAllow")->click();
+        until([&] { return complete() && answersWith(host, patternCode) == 1 && resultCards() == 2 &&
+                           hasQueryReceipt(trial, workspaceRegexToolName, "completed", true); },
+              "the approved regex did not complete with the scoped number", 65000);
+        openPatternResult(host, WorkspaceQueryKind::Regex);
+        expectPatternPreview(host, WorkspaceQueryKind::Regex);
+        host.capture(screenshots.filePath("agent-query-regex-utf16.png"));
+        return;
+    }
+
+    auto* sessions = control<QListWidget>(host, "loomAiSessions");
+    selectInstalledWorkspace(host, workspace);
+    until([&] { return sessions->count() == 1; }, "cold reopen did not retain the pattern query conversation");
+    sessions->setCurrentRow(0);
+    until([&] { return answersWith(host, patternPath) >= 1 && answersWith(host, patternCode) == 1 && resultCards() == 2; },
+          "cold reopen lost an approved pattern search result");
+    openPatternResult(host, WorkspaceQueryKind::Glob);
+    expectPatternPreview(host, WorkspaceQueryKind::Glob);
+    openPatternResult(host, WorkspaceQueryKind::Regex);
+    expectPatternPreview(host, WorkspaceQueryKind::Regex);
+    QSaveFile replacement(trial.filePath("records/" + patternPath));
+    const QByteArray changed = "Notebook\nSelected entry\nThe authorized file changed after search.\n";
+    verify(replacement.open(QIODevice::WriteOnly) && replacement.write(changed) == changed.size() && replacement.commit(),
+           "could not replace the isolated pattern fixture after reopening");
+    openPatternResult(host, WorkspaceQueryKind::Regex);
+    auto* preview = control<QPlainTextEdit>(host, "loomAiFilePreview");
+    auto* status = control<QLabel>(host, "loomAiFileStatus");
+    until([&] { return preview->toPlainText().isEmpty() && status->text().contains(QStringLiteral("重新搜索")); },
+          "a persisted regex result opened replacement bytes");
+    verify(!control<QPushButton>(host, "loomAiAttachWorkspaceFile")->isEnabled(), "stale match bytes were available to attach");
+    host.capture(screenshots.filePath("agent-query-reopen-stale.png"));
 }
