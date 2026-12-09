@@ -3,7 +3,7 @@ project(LoomAiInstalledIntegration LANGUAGES CXX)
 
 find_package(WorkbenchHost CONFIG REQUIRED)
 find_package(PluginRuntime CONFIG REQUIRED COMPONENTS Ui)
-find_package(LoomAiContracts 1.19 CONFIG REQUIRED)
+find_package(LoomAiContracts 1.20 CONFIG REQUIRED)
 find_package(Qt5 5.15.2 EXACT CONFIG REQUIRED COMPONENTS Widgets)
 include(CTest)
 
@@ -20,6 +20,8 @@ option(LOOM_AI_TEST_GOAL_ROUNDS "Verify installed Wuwe work rounds and cold reco
 option(LOOM_AI_TEST_AGENT_WORKSPACE_SEARCH "Verify installed Wuwe workspace search and scoped local vLLM tool traffic" OFF)
 option(LOOM_AI_TEST_AGENT_WORKSPACE_QUERY "Verify installed Wuwe path and regex tools and their scoped local vLLM traffic" OFF)
 option(LOOM_AI_TEST_AGENT_WORKSPACE_READ "Verify installed same-Run search and separately approved file reads" OFF)
+option(LOOM_AI_TEST_AGENT_WORKSPACE_ARTIFACT "Verify installed local full results and legacy Harness fallback" OFF)
+set(LOOM_AI_TEST_ARTIFACT_PRIOR_HARNESS "" CACHE FILEPATH "Harness 0.7.0 without the full workspace result service")
 option(LOOM_AI_TEST_WORKSPACE_QUERY "Verify installed glob and regex queries with a legacy Files upgrade" OFF)
 set(LOOM_AI_TEST_QUERY_PRIOR_FILES "" CACHE FILEPATH "Earlier Files package without pattern queries")
 set(LOOM_AI_TEST_LITERAL_SEARCH_FILES "" CACHE FILEPATH "Files package for testing literal-only Agent search")
@@ -50,6 +52,9 @@ target_link_libraries(loom_ai_installed_test PRIVATE
     "${LOOM_AI_MODULE_qt}" "${LOOM_AI_MODULE_native}" "${LOOM_AI_MODULE_requests}" "${LOOM_AI_MODULE_abi}")
 
 if(BUILD_TESTING)
+    if(LOOM_AI_TEST_AGENT_WORKSPACE_ARTIFACT AND NOT LOOM_AI_TEST_LIVE_VLLM)
+        message(FATAL_ERROR "Agent workspace artifact requires LOOM_AI_TEST_LIVE_VLLM")
+    endif()
     if(LOOM_AI_TEST_AGENT_WORKSPACE_READ AND NOT LOOM_AI_TEST_LIVE_VLLM)
         message(FATAL_ERROR "Agent workspace read requires LOOM_AI_TEST_LIVE_VLLM")
     endif()
@@ -194,6 +199,15 @@ if(BUILD_TESTING)
                 "${CMAKE_CURRENT_SOURCE_DIR}/agent_workspace_read_wire.py" "${LOOM_AI_TEST_FILES}"
                 $<TARGET_FILE:loom_ai_installed_test> ${installed_inputs})
             set_tests_properties(ai.installed_agent_workspace_read PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 340)
+        endif()
+        if(LOOM_AI_TEST_AGENT_WORKSPACE_ARTIFACT)
+            if(NOT EXISTS "${LOOM_AI_TEST_FILES}" OR NOT EXISTS "${LOOM_AI_TEST_ARTIFACT_PRIOR_HARNESS}")
+                message(FATAL_ERROR "Agent workspace artifact needs Files and LOOM_AI_TEST_ARTIFACT_PRIOR_HARNESS")
+            endif()
+            add_test(NAME ai.installed_agent_workspace_artifact COMMAND "${Python3_EXECUTABLE}" -B
+                "${CMAKE_CURRENT_SOURCE_DIR}/agent_workspace_artifact_wire.py" "${LOOM_AI_TEST_FILES}"
+                "${LOOM_AI_TEST_ARTIFACT_PRIOR_HARNESS}" $<TARGET_FILE:loom_ai_installed_test> ${installed_inputs})
+            set_tests_properties(ai.installed_agent_workspace_artifact PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 470)
         endif()
         set_tests_properties(ai.installed_llm_vllm ai.installed_llm_vllm_catalog ai.installed_four_packages_vllm_tool
             ai.installed_four_packages_vllm_plan ai.installed_llm_vllm_summary ai.installed_workflow_vllm
