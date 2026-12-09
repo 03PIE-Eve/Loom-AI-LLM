@@ -1,16 +1,15 @@
 #pragma once
 
 #include <loom_ai/workspace_query_tool.hpp>
+#include <loom_ai/workspace_browser.hpp>
 #include <functional>
 #include <optional>
-#include <variant>
 
 class QWidget;
 
 namespace loom::ai::ui {
 
-using WorkspaceSearchHit = std::variant<loom_ai::ports::WorkspaceMatch, loom_ai::ports::WorkspacePathMatch,
-                                        loom_ai::ports::WorkspaceRegexMatch>;
+using WorkspaceSearchHit = loom_ai::ports::WorkspaceBrowserTarget;
 
 struct WorkspaceSearchRecord {
     QString workspaceId, directory, query, include;

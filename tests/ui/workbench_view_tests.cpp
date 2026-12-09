@@ -1,4 +1,5 @@
 #include "workbench_view.hpp"
+#include <loom_ai/workspace_browser.hpp>
 
 #include <QApplication>
 #include <QAction>
@@ -19,6 +20,7 @@
 #include <QMenu>
 #include <QMouseEvent>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QToolButton>
 #include <QTemporaryDir>
@@ -28,6 +30,7 @@
 
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 
 using namespace loom::ai::ui;
 
@@ -565,6 +568,211 @@ void workspaceAgentPatternResults()
     require(preview->toPlainText().isEmpty(), "reopened regex hit accepted stale content");
 }
 
+class BrowserProvider final : public files::WorkspaceBrowserPort {
+public:
+    class Panel final : public files::WorkspaceBrowserPanel {
+    public:
+        Panel(BrowserProvider& owner, files::WorkspaceBrowserCallbacks callbacks)
+            : events(std::move(callbacks)), owner_(owner) {}
+        ~Panel() override { owner_.panel = nullptr; ++owner_.destroyed; }
+        QWidget& widget() noexcept override { return widget_; }
+        void setScope(const files::WorkspaceBrowserScope& next) override { scope = next; }
+        void open(const files::WorkspaceBrowserTarget& target, const QString& literalQuery) override
+        {
+            opened = target;
+            query = literalQuery;
+        }
+
+        files::WorkspaceBrowserCallbacks events;
+        files::WorkspaceBrowserScope scope;
+        std::optional<files::WorkspaceBrowserTarget> opened;
+        QString query;
+    private:
+        BrowserProvider& owner_;
+        QWidget widget_;
+    };
+
+    std::unique_ptr<files::WorkspaceBrowserPanel> create(files::WorkspaceBrowserCallbacks events) override
+    {
+        auto mount = std::make_unique<Panel>(*this, std::move(events));
+        panel = mount.get();
+        return mount;
+    }
+
+    Panel* panel = nullptr;
+    int destroyed = 0;
+};
+
+void contributedBrowserLifecycle()
+{
+    BrowserProvider provider;
+    auto view = std::make_unique<WorkbenchView>();
+    view->show();
+    view->setHistoryRequired(false);
+    view->setModelSettings({QStringLiteral("replay"), {}, {}, false});
+    view->setSessions({{"session", "Project"}}, "session");
+    const files::WorkspaceRoot root{"C:/first", "first-root"};
+    view->setFileScope("workspace", root, true);
+    auto* browse = item<QPushButton>(*view, "loomAiBrowseFiles");
+    QPointer<WorkspaceBrowser> legacy = view->fileBrowser();
+    browse->click();
+    require(!legacy->isHidden(), "Files data-only compatibility panel did not open");
+
+    plugin_runtime::CancellationSource binding;
+    view->attachWorkspaceBrowser(provider, binding.token());
+    require(provider.panel && provider.panel->scope.workspaceId == "workspace" &&
+            provider.panel->scope.root.identity == root.identity && provider.panel->scope.available,
+            "hot-mounted browser did not receive the existing scope");
+    browse->click();
+    QPointer<QWidget> mounted = &provider.panel->widget();
+    require(!mounted->isHidden() && (!legacy || legacy->isHidden()),
+            "opening the contributed browser also opened the compatibility panel");
+
+    QString requested;
+    QObject::connect(view.get(), &WorkbenchView::workspaceRootRequested, view.get(),
+        [&](const QString& workspace, const QString& path) {
+            require(workspace == "workspace", "contributed browser changed a different workspace");
+            requested = path;
+        });
+    const auto previous = provider.panel->scope.revision;
+    const auto oldEvents = provider.panel->events;
+    view->setFileScope("other", {"C:/other", "other-root"}, true);
+    view->setFileScope("workspace", root, true);
+    browse->click();
+    const auto active = provider.panel->scope.revision;
+    require(active != previous, "scope revision was recycled after changing workspace and returning");
+
+    const QByteArray digest(64, 'a');
+    auto* prompt = item<QPlainTextEdit>(*view, "loomAiPrompt");
+    auto* send = item<QPushButton>(*view, "loomAiSend");
+    QString submission;
+    QObject::connect(view.get(), &WorkbenchView::sendRequested, view.get(),
+        [&](const QString&, const QString&, bool, bool, const QString& id, const QString&) { submission = id; });
+    auto submit = [&] {
+        submission.clear();
+        prompt->setPlainText("Read the selected file");
+        send->click();
+        require(!submission.isEmpty(), "browser attachment test could not submit a direct question");
+        const auto choice = view->submittedFile("session", submission);
+        view->rejectSend("session", submission);
+        return choice;
+    };
+    oldEvents.rootRequested(previous, "C:/obsolete");
+    oldEvents.attachmentSelected(previous, "old.txt", digest);
+    require(requested.isEmpty() && submit().digest.isEmpty(), "stale browser callbacks survived an A-B-A scope change");
+
+    provider.panel->events.attachmentSelected(active, "current.txt", digest);
+    const auto choice = submit();
+    require(choice.relative == "current.txt" && choice.digest == digest && choice.workspace == "workspace" &&
+            choice.root.path == root.path && choice.root.identity == root.identity,
+            "contributed file choice was not bound to the current scope and captured digest");
+    provider.panel->events.rootRequested(active, "C:/current");
+    require(requested == "C:/current", "the current panel could not request a root change");
+
+    requested.clear();
+    mounted->hide();
+    browse->click();
+    const auto reopened = provider.panel->scope.revision;
+    oldEvents.rootRequested(active, "C:/before-reopen");
+    require(reopened != active && requested.isEmpty(), "reopening accepted a callback from the previous view");
+    view->setSessions({{"session", "Project"}, {"other", "Other", false, false, false, "workspace"}}, "other");
+    oldEvents.rootRequested(reopened, "C:/previous-conversation");
+    require(provider.panel->scope.revision != reopened && requested.isEmpty(),
+            "switching conversations in one workspace retained an earlier panel grant");
+
+    const auto retired = provider.panel->scope.revision;
+    binding.requestCancel();
+    requested.clear();
+    oldEvents.rootRequested(retired, "C:/after-cancellation");
+    require(requested.isEmpty(), "a cancelled provider could still request a root change");
+    view->detachWorkspaceBrowser();
+    require(mounted.isNull() && !provider.panel && provider.destroyed == 1,
+            "detach returned before destroying the contributed panel");
+    browse->click();
+    require(view->fileBrowser() && !view->fileBrowser()->isHidden(), "retiring the contribution did not restore data-only browsing");
+
+    plugin_runtime::CancellationSource nextBinding;
+    view->attachWorkspaceBrowser(provider, nextBinding.token());
+    require(provider.panel, "browser contribution could not be mounted again");
+    mounted = &provider.panel->widget();
+    view.reset();
+    require(mounted.isNull() && !provider.panel && provider.destroyed == 2,
+            "closing the workbench retained the provider's panel");
+}
+
+void contributedBrowserSearchResults()
+{
+    BrowserProvider provider;
+    WorkbenchView view;
+    view.show();
+    view.setHistoryRequired(false);
+    view.setSessions({{"session", "Project"}}, "session");
+    view.setAgentAvailable(true);
+    view.setPresets({{"workspace-search", "Search", false}}, "workspace-search");
+    const files::WorkspaceRoot root{"C:/workspace", "root-identity"};
+    const files::WorkspaceSearchScope scope{"workspace", root, "chosen"};
+    view.setFileScope("workspace", root, true);
+    view.setWorkspaceSearchScope({"workspace", root, {}});
+    plugin_runtime::CancellationSource binding;
+    view.attachWorkspaceBrowser(provider, binding.token());
+    require(provider.panel, "workspace browser did not mount for history results");
+    item<QPushButton>(view, "loomAiBrowseFiles")->click();
+    item<QComboBox>(view, "loomAiMode")->setCurrentIndex(1);
+    item<QPlainTextEdit>(view, "loomAiPrompt")->setPlainText("find proof");
+    auto* picker = item<QComboBox>(view, "loomAiWorkspaceSearchScope");
+    auto* send = item<QPushButton>(view, "loomAiSend");
+    const auto previous = provider.panel->scope.revision;
+    view.setFileScope("workspace", {root.path, "replacement-root"}, true);
+    view.setFileScope("workspace", root, true);
+    picker->setCurrentIndex(1);
+    provider.panel->events.directorySelected(previous, "obsolete");
+    require(!send->isEnabled(), "an empty contributed directory broadened the workbench search scope");
+    provider.panel->events.directorySelected(provider.panel->scope.revision, "chosen");
+    QString submission;
+    QObject::connect(&view, &WorkbenchView::sendRequested, &view,
+        [&](const QString&, const QString&, bool, bool, const QString& id, const QString&) { submission = id; });
+    send->click();
+    require(!submission.isEmpty() && files::workspaceSearchScopeDigest(view.submittedSearch("session", submission)) ==
+            files::workspaceSearchScopeDigest(scope), "provider directory did not become the approved run scope");
+
+    auto openHit = [&](const QString& metadata) {
+        require(!metadata.isEmpty(), "invalid history fixture");
+        provider.panel->opened.reset();
+        Message report{Message::Kind::Assistant, "result"};
+        report.runId = "run";
+        report.workspaceSearch = metadata;
+        view.setTranscript({report}, {});
+        item<QPushButton>(view, "loomAiOpenWorkspaceSearchResults")->click();
+        auto* dialog = item<QDialog>(view, "loomAiWorkspaceSearchResults");
+        item<QPushButton>(*dialog, "loomAiOpenWorkspaceSearchMatch")->click();
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    };
+    const QByteArray digest(64, 'b');
+    const files::WorkspaceMatch line{"chosen/proof.txt", 2, {}, digest};
+    const auto literal = workspaceSearchMetadata(scope, "proof", {{line}, 0, false});
+    view.setFileScope("workspace", {root.path, "replacement-root"}, true);
+    openHit(literal);
+    require(!provider.panel->opened, "history card opened a target on a different mounted root");
+    view.setFileScope("workspace", root, true);
+    openHit(literal);
+    const auto* match = provider.panel->opened ? std::get_if<files::WorkspaceMatch>(&*provider.panel->opened) : nullptr;
+    require(match && match->sha256 == digest && match->line == line.line && provider.panel->query == "proof",
+            "historical text target lost the digest, line or literal query at the mount boundary");
+
+    files::WorkspaceQueryResult paths;
+    paths.paths.append({line.relativeFile, 1234});
+    openHit(workspaceQueryMetadata(scope, {files::WorkspaceQueryKind::Glob, "*.txt", {}}, paths));
+    const auto* path = provider.panel->opened ? std::get_if<files::WorkspacePathMatch>(&*provider.panel->opened) : nullptr;
+    require(path && path->relativeFile == line.relativeFile, "historical Glob result did not reach the mounted panel as a path");
+
+    files::WorkspaceQueryResult matches;
+    matches.matches.append({line, 2, 5});
+    openHit(workspaceQueryMetadata(scope, {files::WorkspaceQueryKind::Regex, "pr..f", "*.txt"}, matches));
+    const auto* regex = provider.panel->opened ? std::get_if<files::WorkspaceRegexMatch>(&*provider.panel->opened) : nullptr;
+    require(regex && regex->match.relativeFile == line.relativeFile && regex->match.sha256 == digest &&
+            regex->column == 2 && regex->length == 5, "historical Regex target lost its verified range at the mount boundary");
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -586,6 +794,8 @@ int main(int argc, char* argv[])
     historySearchScope(view);
     workspaceAgentSearch();
     workspaceAgentPatternResults();
+    contributedBrowserLifecycle();
+    contributedBrowserSearchResults();
     std::cout << "workbench interactions passed\n";
     return EXIT_SUCCESS;
 }

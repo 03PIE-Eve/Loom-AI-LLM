@@ -117,13 +117,17 @@ std::unique_ptr<QWidget> SessionController::createPage()
     files_.bind(page_->fileBrowser());
     fileSearch_.bind(page_->fileBrowser());
     fileMedia_.bind(page_->fileBrowser());
-    connect(page_->fileBrowser(), &ui::WorkspaceBrowser::rootRequested, this, [this] {
-        if (page_) {
-            fileReview_.invalidate(page_->fileBrowser()->workspace());
-            revokeWorkspaceSearch(page_->fileBrowser()->workspace());
-        }
+    connect(page_, &View::workspaceRootRequested, this, [this](const QString& workspace, const QString& path) {
+        if (workspace.isEmpty() || stopping_) return;
+        files_.requestRoot(workspace, path);
+        fileReview_.invalidate(workspace);
+        revokeWorkspaceSearch(workspace);
         render();
     });
+    connect(page_, &View::workspaceBrowserSelectionInvalidated, this, [this] {
+        if (files_.cancelRootSelection()) QTimer::singleShot(0, this, [this] { render(); });
+    });
+    fileBrowser_.bind(page_);
     connect(page_, &View::workspaceReviewRequested, this, [this](const QString& conversation, const QString& run) {
         if (!page_ || conversation != selected_ || !historyReady_) return;
         for (const auto& message : transcript_) if (message.runId == run && !message.workspaceReview.isEmpty()) {
@@ -911,6 +915,8 @@ ports::Task SessionController::stop()
     stopping_ = true;
     goalAgent_.detach();
     reminders_.stop();
+    if (page_) page_->setFileScope({}, {}, false);
+    fileBrowser_.detach();
     fileReview_.detach();
     fileMedia_.detach();
     fileSearch_.detach();

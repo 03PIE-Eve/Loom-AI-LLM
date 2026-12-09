@@ -11,11 +11,19 @@ bool WorkspaceFilesConnection::available() const { return ref_ && !lifetime_.isC
 
 void WorkspaceFilesConnection::cancelPanel()
 {
-    ++rootRevision_;
-    identifying_ = false;
+    cancelRootSelection();
     previewStop_.requestCancel();
     panelStop_.requestCancel();
     panelStop_ = pr::CancellationSource{};
+}
+
+bool WorkspaceFilesConnection::cancelRootSelection()
+{
+    if (!identifying_) return false;
+    ++rootRevision_;
+    identifying_ = false;
+    rootStop_.requestCancel();
+    return true;
 }
 
 void WorkspaceFilesConnection::cancelReads()
@@ -60,6 +68,27 @@ void WorkspaceFilesConnection::call(pr::CancellationToken token, Invoke operatio
     });
 }
 
+void WorkspaceFilesConnection::requestRoot(const QString& workspace, const QString& path)
+{
+    if (workspace.isEmpty() || workspace != group_.id) return;
+    const auto expected = group_;
+    const auto revision = ++rootRevision_;
+    rootStop_.requestCancel();
+    rootStop_ = pr::CancellationSource{};
+    cancelReads();
+    identifying_ = !path.isEmpty();
+    if (path.isEmpty()) { persist_(expected, {}); return; }
+    const auto token = rootStop_.token();
+    auto out = std::make_shared<ports::WorkspaceRoot>();
+    call(token, [path, token, out](auto& port) { return port.identify(path, token, out); },
+         [this, revision, expected, out](QString error) {
+             if (revision != rootRevision_) return;
+             identifying_ = false;
+             if (error.isEmpty() && (out->path.isEmpty() || out->identity.isEmpty())) error = tr("目录身份无效");
+             if (error.isEmpty()) persist_(expected, *out); else { report_(error); changed_(); }
+         });
+}
+
 void WorkspaceFilesConnection::bind(Browser* panel)
 {
     if (panel_) disconnect(panel_, nullptr, this, nullptr);
@@ -67,23 +96,6 @@ void WorkspaceFilesConnection::bind(Browser* panel)
     panel_ = panel;
     connect(panel, &QObject::destroyed, this, [this] { cancelPanel(); });
     connect(panel, &Browser::panelClosed, this, [this] { cancelPanel(); });
-    connect(panel, &Browser::rootRequested, this, [this](const QString& path) {
-        if (group_.id.isEmpty()) return;
-        const auto expected = group_;
-        const auto revision = ++rootRevision_;
-        cancelReads();
-        identifying_ = !path.isEmpty();
-        if (path.isEmpty()) { persist_(expected, {}); return; }
-        const auto token = panelStop_.token();
-        auto out = std::make_shared<ports::WorkspaceRoot>();
-        call(token, [path, token, out](auto& port) { return port.identify(path, token, out); },
-             [this, revision, expected, out](QString error) {
-                 if (revision != rootRevision_) return;
-                 identifying_ = false;
-                 if (error.isEmpty() && (out->path.isEmpty() || out->identity.isEmpty())) error = tr("目录身份无效");
-                 if (error.isEmpty()) persist_(expected, *out); else { report_(error); changed_(); }
-             });
-    });
     connect(panel, &Browser::listRequested, this, [this](const QString& request, const QString& relative) {
         const auto token = panelStop_.token();
         auto out = std::make_shared<ports::WorkspaceListing>();

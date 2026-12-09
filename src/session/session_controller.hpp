@@ -2,6 +2,7 @@
 #include "history_lane.hpp"
 #include "goal_connection.hpp"
 #include "workspace_files_connection.hpp"
+#include "workspace_browser_connection.hpp"
 #include "workspace_review_connection.hpp"
 #include "workspace_media_connection.hpp"
 #include "workspace_search_connection.hpp"
@@ -28,6 +29,7 @@ public:
     ReminderController& reminders() { return reminders_; }
     WorkspaceReviewConnection& fileReview() { return fileReview_; }
     WorkspaceFilesConnection& files() { return files_; }
+    WorkspaceBrowserConnection& fileBrowser() { return fileBrowser_; }
     WorkspaceMediaConnection& fileMedia() { return fileMedia_; }
     GoalConnection& goalAgent() { return goalAgent_; }
     WorkspaceSearchConnection& fileSearch() { return fileSearch_; }
@@ -97,6 +99,7 @@ private:
     HistoryLane lane_;
     ReminderController reminders_;
     WorkspaceFilesConnection files_;
+    WorkspaceBrowserConnection fileBrowser_;
     WorkspaceSearchConnection fileSearch_;
     WorkspaceMediaConnection fileMedia_;
     WorkspaceReviewConnection fileReview_;

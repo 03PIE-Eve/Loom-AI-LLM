@@ -117,7 +117,7 @@ void WorkbenchView::buildPage()
         "QPushButton#loomAiSend:enabled { background: palette(highlight);"
         " color: palette(highlighted-text); border: 1px solid palette(highlight); border-radius: 5px; padding: 4px 12px; }"));
 
-    auto* split = new QHBoxLayout(this);
+    auto* split = pageLayout_ = new QHBoxLayout(this);
     split->setContentsMargins(0, 0, 0, 0);
     split->setSpacing(0);
 
@@ -252,15 +252,9 @@ void WorkbenchView::buildPage()
     reviewPane_ = new WorkspaceReviewPane(this);
     split->addWidget(reviewPane_, 1);
     connect(browseFiles_, &QPushButton::clicked, reviewPane_, &QWidget::hide);
-    connect(fileBrowser_, &WorkspaceBrowser::attachRequested, this, [this](const WorkspaceFileDraft& file) {
-        auto& draft = drafts_[activeId_];
-        draft.file = file;
-        draft.excerpt = {};
-        draft.excerptPreview.clear();
-        draft.materialPath.clear();
-        draft.upload = false;
-        ++draft.revision;
-        updateControls();
+    connect(fileBrowser_, &WorkspaceBrowser::attachRequested, this, &WorkbenchView::selectWorkspaceAttachment);
+    connect(fileBrowser_, &WorkspaceBrowser::rootRequested, this, [this](const QString& path) {
+        if (!contributedBrowser_) emit workspaceRootRequested(fileScope_.workspaceId, path);
     });
 
     connect(toggle, &QPushButton::toggled, sidebar, &QFrame::setVisible);
@@ -507,6 +501,7 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
 {
     const bool changed = activeId_ != activeId;
     activeId_ = activeId;
+    if (changed) invalidateWorkspaceBrowserSelection();
     const QSignalBlocker sidebarBlocker(sessions_);
     while (sessions_->count() > sessions.size()) delete sessions_->takeItem(sessions_->count() - 1);
     while (sessions_->count() < sessions.size()) new QListWidgetItem(sessions_);
@@ -696,8 +691,7 @@ void WorkbenchView::updateControls()
     const bool skill = enhanced && loom_ai::ports::isSkillPreset(selectedPreset) && preset_->currentData(Qt::UserRole + 1).toBool();
     const bool routing = enhanced && selectedPreset == "skill-routing";
     const bool workspaceSearch = enhanced && selectedPreset == loom_ai::ports::workspaceSearchPreset;
-    const auto directory = fileBrowser_ && fileBrowser_->workspace() == workspaceSearchRoot_.workspaceId
-        ? fileBrowser_->selectedDirectory() : QString{};
+    const auto directory = selectedFileDirectory(workspaceSearchRoot_);
     workspaceSearchScope_->setVisible(workspaceSearch);
     workspaceSearchScope_->setEnabled(!running_ && !historyLoading_ && !workspaceSearchRoot_.workspaceId.isEmpty());
     workspaceSearchScope_->setItemText(1, directory.isEmpty() ? tr("请先在文件树中选定子目录") : tr("检索子目录 · %1").arg(directory));
@@ -830,7 +824,16 @@ void WorkbenchView::appendReminderDraft(const QString& session, const QString& t
 void WorkbenchView::setFileScope(const QString& workspace, const files::WorkspaceRoot& root, bool available)
 {
     browseFiles_->setVisible(!workspace.isEmpty() && (available || !root.identity.isEmpty()));
-    fileBrowser_->setScope(workspace, root, available);
+    if (fileScope_.workspaceId == workspace && fileScope_.root.path == root.path &&
+        fileScope_.root.identity == root.identity && fileScope_.available == available) return;
+    fileScope_ = {workspace, root, available, fileScope_.revision + 1};
+    contributedDirectory_.clear();
+    if (!contributedBrowser_) fileBrowser_->setScope(workspace, root, available);
+    else if (!contributedBrowserLifetime_.isCancellationRequested()) {
+        contributedBrowser_->setScope(fileScope_);
+        if (workspace.isEmpty()) contributedBrowser_->widget().hide();
+    }
+    updateControls();
 }
 
 void WorkbenchView::setReviewScope(WorkspaceReviewScope scope)
@@ -866,7 +869,7 @@ QVector<loom_ai::ports::AgentPreset> WorkbenchView::submittedSkills(const QStrin
 }
 void WorkbenchView::openWorkspaceReview(const QString& metadata, std::shared_ptr<const ReviewReport> report)
 {
-    fileBrowser_->hide();
+    hideFiles();
     reviewPane_->present(metadata, std::move(report));
 }
 
@@ -897,7 +900,7 @@ void WorkbenchView::submit()
     auto search = enhanced && preset_->currentData() == loom_ai::ports::workspaceSearchPreset
         ? workspaceSearchRoot_ : loom_ai::ports::WorkspaceSearchScope{};
     if (!search.workspaceId.isEmpty() && workspaceSearchScope_->currentIndex() == 1)
-        search.relativeDirectory = fileBrowser_->selectedDirectory();
+        search.relativeDirectory = selectedFileDirectory(search);
     submissions_.insert(activeId_, {token, draft.revision, onlyMessages && draft.hasMaterial(),
                                     onlyMessages ? HistoryExcerpt{} : draft.excerpt, onlyMessages ? WorkspaceFileDraft{} : draft.file,
                                     reviewTurn_->isChecked() ? reviewRoot_ : WorkspaceReviewScope{},
@@ -1054,16 +1057,13 @@ TranscriptEntry WorkbenchView::addMessage(const Message& message, int index)
                 auto scope = workspaceSearchRoot_;
                 scope.relativeDirectory = record.directory;
                 if (conversation != activeId_ || historyLoading_ || scope.workspaceId != record.workspaceId ||
-                    fileBrowser_->workspace() != scope.workspaceId || fileBrowser_->root().identity != scope.root.identity ||
-                    fileBrowser_->root().path != scope.root.path ||
+                    fileScope_.workspaceId != scope.workspaceId || fileScope_.root.identity != scope.root.identity ||
+                    fileScope_.root.path != scope.root.path ||
                     loom_ai::ports::workspaceSearchScopeDigest(scope) != record.scopeSha256) {
                     showStatus(tr("原工作区目录已变化，请重新检索"));
                     return;
                 }
-                reviewPane_->hide();
-                if (const auto* path = std::get_if<files::WorkspacePathMatch>(&hit)) fileBrowser_->openPathMatch(path->relativeFile);
-                else if (const auto* regex = std::get_if<files::WorkspaceRegexMatch>(&hit)) fileBrowser_->openRegexMatch(*regex);
-                else fileBrowser_->openMatch(std::get<files::WorkspaceMatch>(hit), record.query);
+                openFileHit(hit, record.query);
             });
         });
         parts->addWidget(search);

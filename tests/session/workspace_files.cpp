@@ -38,14 +38,18 @@ public:
     QByteArray bytes = "confirmed local contents\r\n";
     QStringList listed;
     int previews = 0, snapshots = 0;
+    int identified = 0;
+    bool holdIdentity = false;
     bool hold = false, corrupt = false;
-    pr::Promise<void> gate;
-    pr::CancellationToken lastToken;
-    Task identify(QString path, pr::CancellationToken, std::shared_ptr<WorkspaceRoot> out) override
+    pr::Promise<void> gate, identityGate;
+    pr::CancellationToken lastToken, lastRootToken;
+    Task identify(QString path, pr::CancellationToken token, std::shared_ptr<WorkspaceRoot> out) override
     {
         check(path == root, "wrong root query");
+        ++identified;
+        lastRootToken = token;
         *out = {path, "volume:file-id"};
-        return pr::completedTask();
+        return holdIdentity ? identityGate.task() : pr::completedTask();
     }
     Task list(WorkspaceRoot selected, QString path, pr::CancellationToken, std::shared_ptr<WorkspaceListing> out) override
     {
@@ -68,6 +72,34 @@ public:
         lastToken = token;
         return hold && !expected.isEmpty() ? gate.task() : pr::completedTask();
     }
+};
+
+class ContributedBrowser final : public WorkspaceBrowserPort {
+public:
+    class Pane final : public WorkspaceBrowserPanel {
+    public:
+        explicit Pane(WorkspaceBrowserCallbacks actions) : actions(std::move(actions)) {}
+        QWidget& widget() noexcept override { return panel; }
+        void setScope(const WorkspaceBrowserScope& next) override { scope = next; }
+        void open(const WorkspaceBrowserTarget&, const QString&) override {}
+        WorkspaceBrowserCallbacks actions;
+        WorkspaceBrowserScope scope;
+    private:
+        QWidget panel;
+    };
+
+    std::unique_ptr<WorkspaceBrowserPanel> create(WorkspaceBrowserCallbacks actions) override
+    {
+        auto pane = std::make_unique<Pane>(std::move(actions));
+        last = pane.get();
+        widget = &pane->widget();
+        ++created;
+        return pane;
+    }
+
+    QPointer<QWidget> widget;
+    Pane* last = nullptr;
+    int created = 0;
 };
 
 void run()
@@ -198,10 +230,97 @@ void run()
     check(material.content == original && material.name == "notes/test.md" && material.allowModelSend &&
           material.approvedEndpoint == defaultVllmEndpoint().toString(), "snapshot or endpoint permission changed on reopen");
 }
+
+void runWithContributedBrowser()
+{
+    QTemporaryDir directory;
+    QString workspace;
+    {
+        HistoryStore db(directory.path());
+        workspace = db.createWorkspace("contributed browser");
+    }
+    QSettings(directory.filePath("models.ini"), QSettings::IniFormat).setValue("catalog/workspace", workspace);
+    auto scheduler = std::make_shared<pr::qt::QtScheduler>();
+    pr::Kernel kernel(scheduler);
+    auto registry = kernel.services();
+    auto files = std::make_shared<FakeFiles>();
+    auto browser = std::make_shared<ContributedBrowser>();
+    auto filePublication = registry.stage<WorkspaceFilesPort>({workspaceFilesKey}, files).value();
+    auto browserPublication = registry.stage<WorkspaceBrowserPort>({workspaceBrowserKey}, browser).value();
+    check(filePublication.publish().hasValue() && browserPublication.publish().hasValue(), "file panel test publications");
+    QVector<ModelRequest> requests;
+    auto model = std::make_shared<ModelDispatch>([&](const ModelRequest& request, const Cancelled&, const TextDelta&) {
+        requests.append(request);
+        return ModelResult{ModelStatus::Completed, {}, "accepted", {}};
+    }, nullptr);
+
+    SessionController session(directory.path(), model);
+    session.bindTo({});
+    session.files().attach(registry.find<WorkspaceFilesPort>({workspaceFilesKey}).value(), {});
+    pr::CancellationSource browserLife;
+    session.fileBrowser().attach(registry.find<WorkspaceBrowserPort>({workspaceBrowserKey}).value(), browserLife.token());
+    check(browser->created == 0, "browser provider mounted before a page requested it");
+    auto page = session.createPage();
+    page->show();
+    auto* browse = control<QPushButton>(page.get(), "loomAiBrowseFiles");
+    wait([&] { return !browse->isHidden() && browser->last->scope.workspaceId == workspace; },
+         "initial workspace did not reach the contributed browser");
+    browse->click();
+    check(browser->widget && browser->widget->isVisible(), "the contributed browser is not visible");
+    files->holdIdentity = true;
+    browser->last->actions.rootRequested(browser->last->scope.revision, files->root);
+    wait([&] { return files->identified == 1; }, "contributed root verification did not enter Files");
+    browser->widget->hide();
+    check(files->lastRootToken.isCancellationRequested(), "hiding a contribution left a root lookup in flight");
+    files->identityGate.resolve();
+    wait([&] { return browser->last->scope.available; }, "cancelling root lookup left the browser disabled");
+    check(browser->last->scope.root.identity.isEmpty(), "a cancelled root lookup became the active directory");
+    files->holdIdentity = false;
+    browse->click();
+    browser->last->actions.rootRequested(browser->last->scope.revision, files->root);
+    wait([&] { return browser->last->scope.available && browser->last->scope.root.identity == "volume:file-id"; },
+         "browser root was not identified and persisted");
+    check(files->listed.isEmpty(), "hidden legacy browser read the directory beside the contributed panel");
+
+    auto* prompt = control<QPlainTextEdit>(page.get(), "loomAiPrompt");
+    auto* consent = control<QCheckBox>(page.get(), "loomAiAllowMaterialUpload");
+    auto* send = control<QPushButton>(page.get(), "loomAiSend");
+    prompt->setPlainText("summarize the attachment");
+    browser->last->actions.attachmentSelected(browser->last->scope.revision, "notes/test.md",
+                                              QCryptographicHash::hash(files->bytes, QCryptographicHash::Sha256).toHex());
+    check(!send->isEnabled() && !consent->isHidden() && files->snapshots == 0 && requests.isEmpty(),
+          "contributed attachment bypassed the existing consent and snapshot checks");
+    consent->click();
+    send->click();
+    wait([&] { return page->findChild<QPushButton*>("loomAiReport"); }, "contributed attachment was not committed");
+    check(files->snapshots == 1 && requests.size() == 1 && requests.front().materials.size() == 1 &&
+          requests.front().materials.front().content.toUtf8() == files->bytes, "wrong contributed snapshot");
+
+    page.reset();
+    check(browser->widget.isNull(), "closing the page left a supplier widget alive");
+    page = session.createPage();
+    page->show();
+    check(browser->created == 2 && browser->widget, "reopening the page did not bind a fresh panel");
+    browserLife.requestCancel();
+    session.fileBrowser().detach();
+    check(browser->widget.isNull(), "retirement did not destroy the supplier widget synchronously");
+    browse = control<QPushButton>(page.get(), "loomAiBrowseFiles");
+    wait([&] { return !browse->isHidden(); }, "compatible file service did not return after panel retirement");
+    browse->click();
+    wait([&] { return !files->listed.isEmpty(); }, "legacy panel could not read through the retained file binding");
+    pr::CancellationSource anotherBrowserLife;
+    session.fileBrowser().attach(registry.find<WorkspaceBrowserPort>({workspaceBrowserKey}).value(), anotherBrowserLife.token());
+    browse->click();
+    const auto directoryReads = files->listed.size();
+    auto closed = session.stop();
+    wait([&] { return closed.isReady(); }, "session with contributed browser did not drain");
+    check(closed.tryResult()->hasValue() && browser->widget.isNull() && files->listed.size() == directoryReads,
+          "session shutdown failed or restarted legacy directory reads");
+}
 }
 int main(int argc, char** argv)
 {
     QApplication app(argc, argv);
-    try { run(); return 0; }
+    try { run(); runWithContributedBrowser(); return 0; }
     catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }
 }

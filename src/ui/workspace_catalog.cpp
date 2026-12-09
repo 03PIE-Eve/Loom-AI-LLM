@@ -41,7 +41,7 @@ void WorkbenchView::buildWorkspaceSelector(QVBoxLayout& layout, QWidget* sidebar
     browseFiles_->setObjectName("loomAiBrowseFiles");
     browseFiles_->hide();
     layout.addWidget(browseFiles_);
-    connect(browseFiles_, &QPushButton::clicked, this, [this] { fileBrowser_->showPanel(); });
+    connect(browseFiles_, &QPushButton::clicked, this, &WorkbenchView::showFiles);
     historySearch_ = new QPushButton(tr("搜索会话内容"), sidebar);
     historySearch_->setObjectName("loomAiHistorySearch");
     layout.addWidget(historySearch_);

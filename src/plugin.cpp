@@ -117,6 +117,8 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
 
     const auto files = mountConnection<WorkspaceFilesPort>(root, session, workspaceFilesKey, &SessionController::files);
     if (!files.hasValue()) return files;
+    const auto browser = mountConnection<WorkspaceBrowserPort>(root, session, workspaceBrowserKey, &SessionController::fileBrowser);
+    if (!browser.hasValue()) return browser;
     const auto search = mountConnection<WorkspaceSearchPort>(root, session, workspaceSearchKey, &SessionController::fileSearch);
     if (!search.hasValue()) return search;
     const auto query = mountConnection<WorkspaceQueryPort>(root, session, workspaceQueryKey, &SessionController::fileSearch,

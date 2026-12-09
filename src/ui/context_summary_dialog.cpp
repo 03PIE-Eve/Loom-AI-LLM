@@ -145,6 +145,7 @@ void ContextSummaryDialog::receive(const QString& preview, const QString& error)
 
 WorkbenchView::~WorkbenchView()
 {
+    removeWorkspaceBrowser();
     disconnect(fileBrowser_, &WorkspaceBrowser::directorySelectionChanged, this, &WorkbenchView::updateControls);
     retireContextSummary();
 }

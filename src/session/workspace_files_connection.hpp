@@ -19,6 +19,8 @@ public:
     void detach();
     void bind(Browser* panel);
     void setWorkspace(const HistoryWorkspace& group);
+    void requestRoot(const QString& workspace, const QString& path);
+    bool cancelRootSelection();
     void snapshot(const File& file, plugin_runtime::CancellationSource stop, Read done);
     bool available() const;
     plugin_runtime::CancellationToken lifetime() const { return lifetime_; }
@@ -37,7 +39,7 @@ private:
     std::shared_ptr<plugin_runtime::qt::QtScheduler> scheduler_;
     std::optional<plugin_runtime::ServiceRef<ports::WorkspaceFilesPort>> ref_;
     plugin_runtime::CancellationToken lifetime_;
-    plugin_runtime::CancellationSource panelStop_, previewStop_;
+    plugin_runtime::CancellationSource panelStop_, previewStop_, rootStop_;
     QHash<quint64, plugin_runtime::CancellationSource> reads_;
     quint64 nextRead_ = 0;
     bool identifying_ = false;

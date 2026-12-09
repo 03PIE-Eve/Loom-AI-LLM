@@ -16,6 +16,7 @@
 class QCheckBox;
 class QComboBox;
 class QFrame;
+class QHBoxLayout;
 class QDialog;
 class QLabel;
 class QLineEdit;
@@ -138,6 +139,8 @@ public:
     void appendReminderDraft(const QString& session, const QString& text);
     WorkspaceBrowser* fileBrowser() const { return fileBrowser_; }
     void setFileScope(const QString& workspace, const files::WorkspaceRoot& root, bool available);
+    void attachWorkspaceBrowser(files::WorkspaceBrowserPort&, plugin_runtime::CancellationToken);
+    void detachWorkspaceBrowser();
     void setReviewScope(WorkspaceReviewScope scope);
     void setWorkspaceSearchScope(loom_ai::ports::WorkspaceSearchScope scope);
     loom_ai::ports::WorkspaceSearchScope submittedSearch(const QString& session, const QString& submission) const;
@@ -180,7 +183,12 @@ Q_SIGNALS:
     void branchRequested(const QString& runId);
     void remindersRequested();
     void workspaceReviewRequested(const QString& conversation, const QString& run);
+    void workspaceRootRequested(const QString& workspace, const QString& path);
+    void workspaceBrowserSelectionInvalidated();
     void retryRequested(const QString& taskId);
+
+protected:
+    bool eventFilter(QObject* object, QEvent* event) override;
 
 private:
     struct ComposerDraft {
@@ -216,12 +224,25 @@ private:
     void followEndAfterLayout();
     void showReference(const Reference& reference);
     void showReport(const Message& message);
+    void removeWorkspaceBrowser();
+    void invalidateWorkspaceBrowserSelection();
+    void showFiles();
+    void hideFiles();
+    void openFileHit(const WorkspaceSearchHit&, const QString& literalQuery);
+    void selectWorkspaceAttachment(const WorkspaceFileDraft&);
+    QString selectedFileDirectory(const files::WorkspaceSearchScope&) const;
 
     QListWidget* sessions_ = nullptr;
     QLineEdit* sessionSearch_ = nullptr;
     QCheckBox* archivedSessions_ = nullptr;
     QComboBox* workspaceSelector_ = nullptr;
     WorkspaceBrowser* fileBrowser_ = nullptr;
+    QHBoxLayout* pageLayout_ = nullptr;
+    std::unique_ptr<files::WorkspaceBrowserPanel> contributedBrowser_;
+    plugin_runtime::CancellationToken contributedBrowserLifetime_;
+    files::WorkspaceBrowserScope fileScope_;
+    QString contributedDirectory_;
+    quint64 browserEpoch_ = 0;
     WorkspaceReviewPane* reviewPane_ = nullptr;
     QCheckBox* reviewTurn_ = nullptr;
     WorkspaceReviewScope reviewRoot_;
