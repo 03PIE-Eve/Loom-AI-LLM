@@ -140,6 +140,7 @@ public:
     void setRemindersVisible(bool value);
     void setScheduledWorkflowAvailable(bool available);
     void setScheduledWorkflowAccess(bool manage, bool create);
+    void setScheduledWorkflowAccess(bool manage, bool once, bool recurring);
     void showScheduledWorkflows(const QString& conversation, const QVector<ScheduledWorkflowRow>& rows);
     void showScheduledWorkflowReview(const QString& conversation, const ScheduledWorkflowReview& review);
     void showScheduledWorkflowError(const QString& conversation, const QString& requestId, const QString& text);
@@ -236,7 +237,7 @@ private:
     void openScheduledWorkflows();
     void updateScheduledWorkflowAction();
     void retireScheduledWorkflowReview();
-    bool mayCreateScheduledWorkflow() const;
+    bool mayCreateScheduledWorkflow(bool recurring) const;
     bool scheduledWorkflowCurrent(const QString& conversation) const;
     void updateControls();
     void submit();
@@ -293,7 +294,8 @@ private:
     QPointer<ScheduledWorkflowDialog> scheduledWorkflowDialog_;
     QPointer<QDialog> scheduledWorkflowReview_;
     bool scheduledWorkflowManage_ = false;
-    bool scheduledWorkflowCreate_ = false;
+    bool scheduledWorkflowCreateOnce_ = false;
+    bool scheduledWorkflowCreateRecurring_ = false;
     bool scheduledWorkflowOwnerArchived_ = false;
     QPointer<ContextSummaryDialog> summaryDialog_;
     bool summaryCanGenerate_ = false;

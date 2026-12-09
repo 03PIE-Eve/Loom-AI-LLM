@@ -11,6 +11,7 @@
 #include <loom_ai/workspace_read_tool.hpp>
 #include <loom_ai/workspace_search_artifact.hpp>
 #include <QApplication>
+#include <QAbstractItemModel>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCryptographicHash>
@@ -36,6 +37,7 @@
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSettings>
+#include <QSpinBox>
 #include <QStandardPaths>
 #include <QTemporaryDir>
 #include <QTextBrowser>
@@ -672,6 +674,134 @@ void exerciseScheduledWorkflow(const Inputs& input, const QString& root, const Q
     host.close();
 }
 
+void exerciseRecurringWorkflow(const Inputs& input, const QString& root, const QString& phase)
+{
+    const QDir trial(root);
+    const QString name = QStringLiteral("scheduled-proof.md");
+    const QString prompt = QStringLiteral("Respond with only the verification code from the scheduled document.");
+    const QByteArray bytes = QStringLiteral("Sample label: 榆树.\nVerification code: 91468253071.\n").toUtf8();
+    const auto model = qEnvironmentVariable("LOOM_AI_VLLM_MODEL", "qwen35-4b");
+    InstalledHost host(input.runtime, trial.absoluteFilePath("workspace"));
+    verify(!host.chat(), "recurring workflow host opened the AI view before the test requested it");
+    if (phase == "recurring-create") {
+        host.showChat();
+        auto* sessions = control<QListWidget>(host, "loomAiSessions");
+        auto* open = control<QPushButton>(host, "loomAiScheduledWorkflows");
+        until([&] { return sessions->count() == 1 && open->isVisible() && open->isEnabled(); },
+              "recurring appointment manager did not become available");
+        verify(sessions->item(0)->data(Qt::UserRole).toString() == "scheduled-proof-conversation",
+               "recurring appointment manager opened in a different conversation");
+        open->click();
+        auto* dialog = control<QDialog>(host, "loomAiScheduledWorkflowDialog");
+        auto* kind = control<QComboBox>(host, "loomAiScheduledWorkflowKind");
+        auto* choose = control<QPushButton>(host, "loomAiScheduledWorkflowChoose");
+        const int cron = kind->findData("cron");
+        verify(cron >= 0, "recurring appointment did not offer Cron");
+        until([&] {
+            return dialog->isVisible() && choose->isEnabled() &&
+                kind->model()->flags(kind->model()->index(cron, 0)).testFlag(Qt::ItemIsEnabled);
+        }, "installed calendar and workflow providers did not enable Cron creation");
+        kind->setCurrentIndex(cron);
+        control<QLineEdit>(host, "loomAiScheduledWorkflowCron")->setText("* * * * *");
+        control<QComboBox>(host, "loomAiScheduledWorkflowZone")->setCurrentText("UTC");
+        control<QSpinBox>(host, "loomAiScheduledWorkflowMaxRuns")->setValue(2);
+        control<QPlainTextEdit>(host, "loomAiScheduledWorkflowPrompt")->setPlainText(prompt);
+        const auto path = writeFixtureFile(trial, name, bytes);
+        choose->click();
+        QFileDialog* picker = nullptr;
+        until([&] {
+            picker = dialog->findChild<QFileDialog*>("loomAiScheduledWorkflowPicker");
+            return picker && picker->isVisible();
+        }, "recurring workflow did not open its file picker");
+        verify(QMetaObject::invokeMethod(picker, "fileSelected", Qt::DirectConnection, Q_ARG(QString, path)),
+               "recurring fixture could not select the original text");
+        picker->reject();
+        // Leave enough of the current minute for provider registration and host shutdown.
+        until([] { return QDateTime::currentMSecsSinceEpoch() % 60000 < 45000; },
+              "could not obtain a usable UTC minute for appointment creation", 17000);
+        const auto expires = QDateTime::fromSecsSinceEpoch(QDateTime::currentSecsSinceEpoch() + 300);
+        control<QDateTimeEdit>(host, "loomAiScheduledWorkflowExpires")->setDateTime(expires);
+        auto* review = control<QPushButton>(host, "loomAiScheduledWorkflowReviewButton");
+        until([&] { return review->isEnabled(); }, "recurring workflow review was not enabled");
+        review->click();
+        until([&] {
+            const auto* approval = host.chat()->findChild<QDialog*>("loomAiScheduledWorkflowReviewDialog");
+            return approval && approval->isVisible();
+        }, "recurring workflow did not require explicit permission");
+        auto* approval = control<QDialog>(host, "loomAiScheduledWorkflowReviewDialog");
+        const auto hash = QString::fromLatin1(QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex());
+        verify(control<QLabel>(host, "loomAiScheduledWorkflowReviewMaterial")->text() == name &&
+               control<QLabel>(host, "loomAiScheduledWorkflowReviewSha256")->text() == hash &&
+               control<QLabel>(host, "loomAiScheduledWorkflowReviewModel")->text() == model &&
+               control<QLabel>(host, "loomAiScheduledWorkflowReviewEndpoint")->text() == qEnvironmentVariable("LOOM_AI_VLLM_ENDPOINT") &&
+               control<QPlainTextEdit>(host, "loomAiScheduledWorkflowReviewPrompt")->toPlainText() == prompt &&
+               control<QPlainTextEdit>(host, "loomAiScheduledWorkflowReviewPreview")->toPlainText() == QString::fromUtf8(bytes),
+               "recurring permission did not show the precise snapshot, instruction and model");
+        verify(control<QLabel>(host, "loomAiScheduledWorkflowReviewRule")->text() == "Cron * * * * *" &&
+               control<QLabel>(host, "loomAiScheduledWorkflowReviewZone")->text() == "UTC" &&
+               control<QLabel>(host, "loomAiScheduledWorkflowReviewMaxRuns")->text() == "2" &&
+               control<QLabel>(host, "loomAiScheduledWorkflowReviewExpires")->text().contains(
+                   expires.toUTC().toString(Qt::ISODateWithMs)),
+               "recurring permission did not show the approved rule, UTC zone, count and expiry");
+        verify(approval->grab().save(QDir(input.evidence).filePath("recurring-workflow-approval.png")),
+               "could not capture recurring permission");
+        control<QPushButton>(host, "loomAiScheduledWorkflowConfirm")->click();
+        auto* rows = control<QListWidget>(host, "loomAiScheduledWorkflowRows");
+        until([&] {
+            const auto matching = rows->findItems(name, Qt::MatchStartsWith);
+            return matching.size() == 1 && matching.front()->text().contains(QStringLiteral("已预约")) &&
+                   matching.front()->text().contains(QStringLiteral("0/2 次"));
+        }, "approved UTC Cron workflow did not become armed");
+    } else {
+        const bool first = phase == "recurring-first";
+        const bool second = phase == "recurring-second";
+        verify(first || second || phase == "recurring-reopen", "unknown recurring workflow phase");
+        if (first || second) {
+            until([&] { return QFileInfo::exists(trial.filePath(phase + "-headless-replied")); },
+                  "due recurring workflow never completed a model call with its view closed", 80000);
+        } else {
+            QElapsedTimer idle;
+            idle.start();
+            until([&] { return idle.elapsed() >= 2100; }, "terminal recurring host did not finish a polling interval");
+        }
+        verify(!host.chat(), "recurring workflow opened the AI view during headless settlement");
+        host.showChat();
+        const int expected = first ? 1 : 2;
+        until([&] {
+            return answersWith(host, "91468253071") == expected &&
+                control<QPushButton>(host, "loomAiStop")->isHidden() &&
+                toolEvents(host, QStringLiteral("资料读取完成")) == expected &&
+                toolEvents(host, QStringLiteral("工作流 · 摘要完成")) == expected;
+        }, "recurring workflow did not restore the exact completed answers and timeline");
+        verify(toolEvents(host, QStringLiteral("资料读取申请")) == expected &&
+               toolEvents(host, QStringLiteral("用户允许本次读取")) == expected, "recurring Run approval count changed");
+        if (!first) {
+            auto* open = control<QPushButton>(host, "loomAiScheduledWorkflows");
+            until([&] { return open->isVisible() && open->isEnabled(); }, "exhausted recurring workflow was not visible");
+            open->click();
+            auto* rows = control<QListWidget>(host, "loomAiScheduledWorkflowRows");
+            until([&] {
+                const auto matching = rows->findItems(name, Qt::MatchStartsWith);
+                return matching.size() == 1 && matching.front()->text().contains(QStringLiteral("次数已用完")) &&
+                       matching.front()->text().contains(QStringLiteral("2/2 次"));
+            }, "the recurring workflow did not display its exhausted cap");
+            if (second) {
+                until([&] {
+                    QFile timing(trial.filePath("journal/workflow-recurring-schedules/schedules.json"));
+                    if (!timing.open(QIODevice::ReadOnly)) return false;
+                    const auto entries = QJsonDocument::fromJson(timing.readAll()).object().value("entries").toArray();
+                    return entries.size() == 1 && entries.first().toObject().value("cancelled").toBool();
+                }, "Harness did not retire future timing after the final ACK");
+            }
+        }
+        auto* report = reportForAnswer(host, "91468253071");
+        verify(report != nullptr, "recurring result left no report");
+        control<QScrollArea>(host, "loomAiTranscriptScroll")->ensureWidgetVisible(report, 0, 10);
+        host.capture(QDir(input.evidence).filePath(phase + ".png"));
+    }
+    host.close();
+}
+
 void exerciseWorkflow(const Inputs& input, const QString& root, const QString& phase)
 {
     const QDir trial(root);
@@ -965,6 +1095,7 @@ void child(const QStringList& original, const QString& phase, const QString& dir
         return;
     }
     const bool liveModel = phase.startsWith("live") || phase == "workflow-retry" || phase == "scheduled-deliver" ||
+                           phase.startsWith("recurring-") ||
                            phase == "run-media-preview";
     const auto timeout = phase == "live-agent-workspace-query" ? 415000 :
         (phase == "live-agent-workspace-search" || phase == "live-agent-workspace-read" ||
@@ -1016,7 +1147,8 @@ int main(int argc, char** argv)
         if (arguments.size() <= 7) {
             const auto live = arguments.size() == 7 ? arguments.takeLast() : QString{};
             const QStringList workflowPhases{"live-workflow","workflow-deny","workflow-crash","workflow-unknown","workflow-retry"};
-            const QStringList scheduledPhases{"scheduled-init", "scheduled-create", "scheduled-deliver", "scheduled-reopen"};
+            const QStringList scheduledPhases{"scheduled-init", "scheduled-create", "scheduled-deliver", "scheduled-reopen",
+                                              "recurring-create", "recurring-first", "recurring-second", "recurring-reopen"};
             const QStringList goalPhases{"goal-legacy", "goal-complete", "goal-crash", "goal-inspect", "goal-resume"};
             const QStringList reminderPhases{"reminder-init", "reminder-init-other", "reminder-create", "reminder-check-other",
                                             "reminder-deliver", "reminder-reopen", "calendar-old", "calendar-create",
@@ -1343,6 +1475,7 @@ int main(int argc, char** argv)
             host.close();
         }
         else if (phase.startsWith("scheduled-")) exerciseScheduledWorkflow(input, root, phase);
+        else if (phase.startsWith("recurring-")) exerciseRecurringWorkflow(input, root, phase);
         else if (phase == "live-workflow" || phase == "reopen-workflow" || phase.startsWith("workflow-"))
             exerciseWorkflow(input, root, phase);
         else if (phase == QStringLiteral("live-plan")) exerciseLivePlan(input, root);

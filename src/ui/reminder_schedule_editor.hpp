@@ -15,13 +15,21 @@ class QTimeEdit;
 
 namespace loom::ai::ui {
 
+struct CalendarLabel {
+    QString summary, zone;
+    bool operator==(const CalendarLabel& other) const { return summary == other.summary && zone == other.zone; }
+};
+CalendarLabel calendarLabel(const loom_ai::ports::ReminderCalendarRule& rule);
+
 class ReminderScheduleEditor final : public QWidget {
     Q_OBJECT
 public:
-    explicit ReminderScheduleEditor(QWidget* parent);
+    enum class Mode { Reminder, Workflow };
+    explicit ReminderScheduleEditor(QWidget* parent, Mode mode = Mode::Reminder);
     void setCalendarAvailable(bool available);
+    void setFixedAvailable(bool available);
     bool isFixed() const;
-    bool canSubmitMode() const { return isFixed() || calendarAvailable_; }
+    bool canSubmitMode() const { return isFixed() ? fixedAvailable_ : calendarAvailable_; }
     loom_ai::ports::ReminderCalendarRule rule() const;
     qint64 firstAtUtcMs() const;
     qint64 intervalMs() const;
@@ -31,6 +39,7 @@ Q_SIGNALS:
 private:
     void showFields();
     void showRow(QWidget* field, bool visible);
+    const Mode mode_;
     QFormLayout* fields_;
     QComboBox* kind_;
     QDateTimeEdit* first_;
@@ -41,6 +50,7 @@ private:
     QLineEdit* cron_;
     QComboBox* zone_;
     QLabel* policy_;
+    bool fixedAvailable_ = true;
     bool calendarAvailable_ = false;
 };
 

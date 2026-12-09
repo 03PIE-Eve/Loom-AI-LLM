@@ -14,30 +14,48 @@
 
 namespace loom::ai::ui {
 
-ReminderScheduleEditor::ReminderScheduleEditor(QWidget* parent) : QWidget(parent)
+CalendarLabel calendarLabel(const loom_ai::ports::ReminderCalendarRule& rule)
 {
+    using loom_ai::ports::ReminderCalendarKind;
+    if (rule.kind == ReminderCalendarKind::Cron) return {QObject::tr("Cron %1").arg(rule.expression), rule.timeZone};
+    const auto clock = QTime(rule.hour, rule.minute).toString("HH:mm");
+    if (rule.kind == ReminderCalendarKind::Daily) return {QObject::tr("每日 %1").arg(clock), rule.timeZone};
+    const QStringList labels{QObject::tr("周一"), QObject::tr("周二"), QObject::tr("周三"), QObject::tr("周四"),
+        QObject::tr("周五"), QObject::tr("周六"), QObject::tr("周日")};
+    QStringList days;
+    for (int i = 0; i < labels.size(); ++i)
+        if (rule.weekdays & (1u << i)) days.append(labels[i]);
+    return {QObject::tr("每周 %1 %2").arg(days.join(QObject::tr("、")), clock), rule.timeZone};
+}
+
+ReminderScheduleEditor::ReminderScheduleEditor(QWidget* parent, Mode mode) : QWidget(parent), mode_(mode)
+{
+    const bool workflow = mode_ == Mode::Workflow;
+    const auto name = [workflow](const QString& suffix) {
+        return (workflow ? QStringLiteral("loomAiScheduledWorkflow") : QStringLiteral("loomAiReminder")) + suffix;
+    };
     fields_ = new QFormLayout(this);
     fields_->setContentsMargins(0, 0, 0, 0);
     kind_ = new QComboBox(this);
-    kind_->setObjectName("loomAiReminderKind");
-    kind_->addItem(tr("一次或固定间隔"), "fixed");
+    kind_->setObjectName(name("Kind"));
+    kind_->addItem(workflow ? tr("一次") : tr("一次或固定间隔"), "fixed");
     kind_->addItem(tr("每日"), "daily");
     kind_->addItem(tr("每周"), "weekly");
     kind_->addItem(tr("Cron 表达式"), "cron");
     fields_->addRow(tr("安排方式"), kind_);
     first_ = new QDateTimeEdit(QDateTime::currentDateTime().addSecs(300), this);
-    first_->setObjectName("loomAiReminderFirst");
+    first_->setObjectName(name(workflow ? "Due" : "First"));
     first_->setCalendarPopup(true);
     first_->setDisplayFormat("yyyy-MM-dd HH:mm:ss");
-    fields_->addRow(tr("首次本地时间"), first_);
+    fields_->addRow(workflow ? tr("执行时间（本机时间）") : tr("首次本地时间"), first_);
     interval_ = new QSpinBox(this);
-    interval_->setObjectName("loomAiReminderInterval");
+    interval_->setObjectName(name("Interval"));
     interval_->setRange(0, std::numeric_limits<int>::max());
     interval_->setSpecialValueText(tr("仅一次"));
     interval_->setSuffix(tr(" 分钟"));
     fields_->addRow(tr("重复间隔"), interval_);
     clock_ = new QTimeEdit(QTime(9, 0), this);
-    clock_->setObjectName("loomAiReminderClock");
+    clock_->setObjectName(name("Clock"));
     clock_->setDisplayFormat("HH:mm");
     fields_->addRow(tr("当地时刻"), clock_);
 
@@ -47,7 +65,7 @@ ReminderScheduleEditor::ReminderScheduleEditor(QWidget* parent) : QWidget(parent
     const QStringList names{tr("周一"), tr("周二"), tr("周三"), tr("周四"), tr("周五"), tr("周六"), tr("周日")};
     for (int day = 0; day < 7; ++day) {
         auto* check = new QCheckBox(names.at(day), days_);
-        check->setObjectName(QString("loomAiReminderDay%1").arg(day + 1));
+        check->setObjectName(name(QString("Day%1").arg(day + 1)));
         connect(check, &QCheckBox::toggled, this, &ReminderScheduleEditor::changed);
         weekdays_[day] = check;
         daysLayout->addWidget(check);
@@ -55,12 +73,12 @@ ReminderScheduleEditor::ReminderScheduleEditor(QWidget* parent) : QWidget(parent
     daysLayout->addStretch();
     fields_->addRow(tr("重复日"), days_);
     cron_ = new QLineEdit(this);
-    cron_->setObjectName("loomAiReminderCron");
+    cron_->setObjectName(name("Cron"));
     cron_->setPlaceholderText(tr("分 时 日 月 星期，例如 0 9 * * 1-5"));
     cron_->setToolTip(tr("使用数字、星号、列表、范围或步长；周日为 0 或 7。日期与星期同时指定时，满足一项即匹配。"));
     fields_->addRow(tr("五字段 Cron"), cron_);
     zone_ = new QComboBox(this);
-    zone_->setObjectName("loomAiReminderZone");
+    zone_->setObjectName(name("Zone"));
     zone_->setEditable(true);
     zone_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
     zone_->setMinimumContentsLength(23);
@@ -70,7 +88,7 @@ ReminderScheduleEditor::ReminderScheduleEditor(QWidget* parent) : QWidget(parent
     zone_->setCurrentText(local.isEmpty() ? QStringLiteral("UTC") : QString::fromLatin1(local));
     fields_->addRow(tr("IANA 时区"), zone_);
     policy_ = new QLabel(this);
-    policy_->setObjectName("loomAiReminderPolicy");
+    policy_->setObjectName(name("Policy"));
     policy_->setWordWrap(true);
     fields_->addRow(policy_);
     connect(kind_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this] { showFields(); emit changed(); });
@@ -90,6 +108,13 @@ void ReminderScheduleEditor::setCalendarAvailable(bool available)
     showFields();
 }
 
+void ReminderScheduleEditor::setFixedAvailable(bool available)
+{
+    fixedAvailable_ = available;
+    auto* model = static_cast<QStandardItemModel*>(kind_->model());
+    model->item(0)->setEnabled(available);
+}
+
 void ReminderScheduleEditor::showRow(QWidget* field, bool visible)
 {
     field->setVisible(visible);
@@ -100,13 +125,21 @@ void ReminderScheduleEditor::showFields()
 {
     const auto mode = kind_->currentData().toString();
     const bool fixed = isFixed();
-    showRow(kind_, calendarAvailable_ || !fixed);
+    const bool workflow = mode_ == Mode::Workflow;
+    showRow(kind_, workflow || calendarAvailable_ || !fixed);
     showRow(first_, fixed);
-    showRow(interval_, fixed);
+    showRow(interval_, fixed && !workflow);
     showRow(clock_, mode == "daily" || mode == "weekly");
     showRow(days_, mode == "weekly");
     showRow(cron_, mode == "cron");
     showRow(zone_, !fixed);
+    if (workflow) {
+        policy_->setVisible(!fixed);
+        policy_->setText(calendarAvailable_
+            ? tr("离线错过多个时刻时，只补最近一次。夏令时跳过不存在的当地时刻，时钟回拨后使用较早的一次。")
+            : tr("周期调度服务已停用。"));
+        return;
+    }
     policy_->setVisible(calendarAvailable_ || !fixed);
     policy_->setText(calendarAvailable_
         ? tr("日历提醒错过多个时刻时，只补最近一次。夏令时跳过不存在的当地时刻，时钟回拨后只提醒较早的一次。")
@@ -138,8 +171,10 @@ loom_ai::ports::ReminderCalendarRule ReminderScheduleEditor::rule() const
 
 QString ReminderScheduleEditor::validationError() const
 {
-    if (isFixed())
+    if (isFixed()) {
+        if (!fixedAvailable_) return tr("一次性调度服务已停用");
         return firstAtUtcMs() <= QDateTime::currentMSecsSinceEpoch() ? tr("请选择未来的本地时间") : QString{};
+    }
     if (!calendarAvailable_) return tr("日历服务已停用");
     const auto definition = rule();
     if (definition.timeZone.isEmpty()) return tr("请填写 IANA 时区");

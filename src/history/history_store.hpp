@@ -2,6 +2,7 @@
 #include "../model_usage.hpp"
 #include <loom_ai/conversation_goal.hpp>
 #include <loom_ai/scheduled_workflow.hpp>
+#include <loom_ai/scheduled_workflow_calendar.hpp>
 #include <loom_ai/workspace_search_artifact.hpp>
 
 #include <QByteArray>
@@ -130,6 +131,36 @@ struct HistoryScheduledWorkflowAdmission {
     HistorySubmission input;
 };
 
+enum class HistoryRecurringWorkflowState { Arming, Armed, Cancelled, Expired, RouteChanged, Exhausted, InvalidRule };
+
+struct HistoryRecurringWorkflowGrant {
+    ports::RecurringWorkflowDefinition definition;
+    QString title, prompt;
+    HistoryScheduledRoute route;
+    QString materialName;
+    QByteArray materialBytes;
+    qint64 expiresAtUtcMs = 0;
+    int approvedRuns = 0;
+};
+
+struct HistoryRecurringWorkflow {
+    ports::RecurringWorkflowDefinition definition;
+    QString title, prompt;
+    HistoryScheduledRoute route;
+    QString materialName;
+    QByteArray materialSha256;
+    qint64 expiresAtUtcMs = 0;
+    int approvedRuns = 0, admittedRuns = 0;
+    HistoryRecurringWorkflowState state = HistoryRecurringWorkflowState::Arming;
+    QString runId;
+};
+
+struct RecurringResolution {
+    enum class Decision { Wait, AckSkipped, AckExisting, AckThenDispatch };
+    Decision decision = Decision::Wait;
+    std::optional<HistoryScheduledWorkflowAdmission> launch;
+};
+
 enum class HistoryGoalStatus { Paused, Ready, Running, Completed, Blocked };
 
 struct HistoryGoal {
@@ -208,6 +239,15 @@ public:
     bool canDispatchScheduledWorkflow(const HistoryAdmission&, const HistoryScheduledRoute&, qint64 nowUtcMs) const;
     bool recordScheduledWorkflowRead(const HistoryAdmission&, const HistoryScheduledRoute&, const QString& materialId,
                                      const QByteArray& materialSha256, const QString& approvalText, qint64 nowUtcMs);
+    QString recurringWorkflowScope() const;
+    HistoryRecurringWorkflow saveRecurringWorkflow(const HistoryRecurringWorkflowGrant&, qint64 nowUtcMs);
+    QVector<HistoryRecurringWorkflow> recurringWorkflows(const QString& conversationId = {}) const;
+    bool markRecurringWorkflowArmed(const ports::RecurringWorkflowDefinition&);
+    bool markRecurringWorkflowInvalidRule(const ports::RecurringWorkflowDefinition&);
+    void expireRecurringWorkflows(qint64 nowUtcMs);
+    std::optional<QString> cancelRecurringWorkflow(const QString& conversationId, const QString& id);
+    RecurringResolution resolveRecurringWorkflow(const ports::RecurringWorkflowEntry&, const HistoryScheduledRoute&,
+                                                bool mayAdmit, qint64 nowUtcMs);
     std::optional<HistoryGoal> goal(const QString& conversationId) const;
     HistoryGoal createGoal(const QString& conversationId, const QString& objective, int roundLimit,
                            const QString& workspaceId = {});

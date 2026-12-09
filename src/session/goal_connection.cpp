@@ -76,7 +76,7 @@ void GoalConnection::render()
     const bool active = busyFor(owner_.selected_);
     const bool visible = owner_.open_ && !owner_.stopping_ && (available() || record_ || active);
     const bool idle = !owner_.runs_.contains(owner_.selected_) && !owner_.admitting_.contains(owner_.selected_) &&
-                      !owner_.summaries_.busy();
+                      !owner_.schedules_.busyFor(owner_.selected_) && !owner_.summaries_.busy();
     const bool ready = visible && owner_.historyReady_ && !owner_.filter_.archived && !mutations_;
     const bool canRun = ready && idle && !flight_ && available() && validRoute(owner_.settings_);
     ui::GoalPanelState state;
@@ -124,7 +124,8 @@ void GoalConnection::request(const QString& conversation, const QString& goalId,
         });
         return;
     }
-    if (!available() || flight_ || owner_.runs_.contains(conversation) || owner_.admitting_.contains(conversation) || owner_.summaries_.busy() ||
+    if (!available() || flight_ || owner_.runs_.contains(conversation) || owner_.admitting_.contains(conversation) ||
+        owner_.schedules_.busyFor(conversation) || owner_.summaries_.busy() ||
         !sameRoute(owner_.settings_, settings) || !validRoute(settings)) return;
     if (action == ui::GoalAction::Resume && !record_) return;
     if (action == ui::GoalAction::SaveAndRun &&
