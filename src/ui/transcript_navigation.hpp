@@ -27,6 +27,7 @@ public:
     void resetConversation();
     void focusQuery();
     void reveal(const QString& id);
+    bool scrollToEntry(const QString& id, bool keepVisiblePosition = false);
     void clearHighlight();
     bool holdingPosition() const;
 

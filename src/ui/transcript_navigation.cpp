@@ -60,9 +60,25 @@ void TranscriptNavigation::reveal(const QString& id)
     const int index = outline_->findData(id);
     if (index < 0 || !entries_[index].body) return;
     query_->clear();
+    scrollToEntry(id);
+}
+
+bool TranscriptNavigation::scrollToEntry(const QString& id, bool keepVisiblePosition)
+{
+    const int index = outline_->findData(id);
+    if (index < 0 || !entries_[index].body) return false;
     outline_->setCurrentIndex(index);
     anchored_ = id;
-    jump(entries_[index].body, 0);
+    auto* body = entries_[index].body.data();
+    if (keepVisiblePosition) {
+        const int top = body->mapTo(scroll_->widget(), QPoint()).y() - scroll_->verticalScrollBar()->value();
+        if (top < scroll_->viewport()->height() && top + body->height() > 0) {
+            jumped_();
+            return true;
+        }
+    }
+    jump(body, 0);
+    return true;
 }
 
 void TranscriptNavigation::focusQuery()
