@@ -167,9 +167,12 @@ def test(args, root):
         start("deliver", timeout=115)
         assert events == ["scheduled-deliver"], events
         first = checked_receipt(root, approved, revoked, endpoint, due)
+        deliverable = json.loads((root / "scheduled-deliver-deliverable.json").read_bytes())
+        assert deliverable["run"] == first[0] and "91468253071" in deliverable["markdown"], deliverable
         start("reopen")
-        assert events == ["scheduled-deliver"], f"cold reopen or a revoked grant made another model request: {events}"
+        assert events == ["scheduled-deliver"], f"cold reopen, catalog navigation, or a revoked grant made another model request: {events}"
         assert checked_receipt(root, approved, revoked, endpoint, due) == first, "cold reopen changed the admitted facts"
+        assert json.loads((root / "scheduled-reopen-deliverable.json").read_bytes()) == deliverable
 
 
 if __name__ == "__main__":
@@ -177,4 +180,4 @@ if __name__ == "__main__":
         raise RuntimeError("Scheduled workflow acceptance needs Python assertions enabled")
     with tempfile.TemporaryDirectory(prefix="loom-scheduled-") as temp:
         test(sys.argv[1:], Path(temp))
-    print("One headless local vLLM request, one exact approved snapshot, one Run and receipt, one timing ACK, and zero calls for revocation or reopen.")
+    print("One headless local vLLM request, one exact approved snapshot, one Run and receipt, one timing ACK, and zero calls for catalog navigation, revocation, or reopen.")

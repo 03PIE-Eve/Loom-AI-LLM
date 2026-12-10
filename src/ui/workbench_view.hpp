@@ -70,6 +70,8 @@ struct PlanStep {
     bool operator==(const PlanStep& other) const { return id == other.id && text == other.text && checked == other.checked; }
 };
 
+enum class DeliverableKind { None, Plan, MaterialSummary };
+
 struct Message {
     enum class Kind { User, Assistant, Tool, System };
 
@@ -85,6 +87,7 @@ struct Message {
     bool hasWorkspaceSearchArtifact = false;
     QString imageName;
     QString delegatedReviewChildId;
+    DeliverableKind deliverable = DeliverableKind::None;
 };
 
 struct Approval {
@@ -125,6 +128,7 @@ public:
     void showDelegatedReview(const QString& conversation, const QString& run, const QString& childId,
                              const QString& prompt, const QString& report, const QString& model, bool copied);
     void closeDelegatedReview();
+    void closeDeliverables();
     void setStreamingDraft(const QString& draft);
     void setRunState(bool running, bool stopping = false);
     void setModelSettings(const ModelSettings& settings);
@@ -272,8 +276,10 @@ private:
     TranscriptEntry addMessage(const Message& message, int index);
     void followEndAfterLayout();
     void showReference(const Reference& reference);
-    void showReport(const Message& message);
+    void showReport(const Message& message, QWidget* owner = nullptr);
     void showMarkdownReport(QString markdown, QWidget* owner);
+    void openDeliverables();
+    void updateDeliverables();
     void openDelegatedReviewCatalog();
     void updateDelegatedReviewActions();
     void requestDelegatedReview(const QString& conversation, const QString& run, const QString& childId, QWidget* origin);
@@ -318,6 +324,8 @@ private:
     QLabel* title_ = nullptr;
     QScrollArea* scroll_ = nullptr;
     QPushButton* delegatedReviewsButton_ = nullptr;
+    QPushButton* deliverablesButton_ = nullptr;
+    QPointer<QDialog> deliverablesDialog_;
     QMenu* delegatedReviewsMenu_ = nullptr;
     struct DelegatedReviewSelection {
         QString conversation, run, childId;

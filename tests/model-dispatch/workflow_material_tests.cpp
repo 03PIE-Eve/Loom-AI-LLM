@@ -71,6 +71,51 @@ void workflowTimeline()
               "persisted workflow label missing");
 }
 
+void deliverableProjection()
+{
+    using loom::ai::ui::DeliverableKind;
+    using loom::ai::ui::Message;
+    struct Case {
+        const char* runId;
+        const char* status;
+        const char* mode;
+        const char* preset;
+        const char* body;
+        DeliverableKind expected;
+    };
+    const Case cases[] = {
+        {"plan", "completed", "agent", "plan", "- [ ] Draft report", DeliverableKind::Plan},
+        {"summary", "completed", "agent", "material-workflow", "# Summary\n\nResult", DeliverableKind::MaterialSummary},
+        {"plain-summary", "completed", "agent", "material-workflow", "One sentence", DeliverableKind::MaterialSummary},
+        {"direct", "completed", "direct", "", "# Summary\n\nResult", DeliverableKind::None},
+        {"non-agent", "completed", "direct", "plan", "- [ ] Draft report", DeliverableKind::None},
+        {"other-preset", "completed", "agent", "delegated-review", "# Plan", DeliverableKind::None},
+        {"legacy", "completed", "agent", "", "# Summary", DeliverableKind::None},
+        {"failed", "failed", "agent", "plan", "Partial plan", DeliverableKind::None},
+        {"cancelled", "cancelled", "agent", "material-workflow", "Partial summary", DeliverableKind::None},
+        {"running", "running", "agent", "material-workflow", "Draft summary", DeliverableKind::None},
+        {"blank", "completed", "agent", "material-workflow", " \n\t", DeliverableKind::None},
+        {"", "completed", "agent", "plan", "# Plan", DeliverableKind::None},
+    };
+    for (const auto& entry : cases) {
+        HistoryTurn turn;
+        turn.runId = entry.runId;
+        turn.status = entry.status;
+        turn.mode = entry.mode;
+        turn.presetId = entry.preset;
+        turn.text = entry.body;
+        const auto projected = projectTranscript({turn}, {});
+        int deliverables = 0;
+        for (const auto& message : projected) {
+            if (message.deliverable == DeliverableKind::None) continue;
+            ++deliverables;
+            check(message.deliverable == entry.expected && message.kind == Message::Kind::Assistant &&
+                  message.runId == turn.runId && message.text == turn.text, "incorrect deliverable projection");
+        }
+        check(deliverables == (entry.expected == DeliverableKind::None ? 0 : 1), "wrong number of deliverables");
+    }
+}
+
 void boundaries(bool live)
 {
     Fixture f;
@@ -176,7 +221,7 @@ void boundaries(bool live)
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
-    try { workflowTimeline(); boundaries(app.arguments().contains("live")); }
+    try { workflowTimeline(); deliverableProjection(); boundaries(app.arguments().contains("live")); }
     catch (const std::exception& error) { std::fprintf(stderr, "%s\n", error.what()); return 1; }
     return 0;
 }

@@ -15,8 +15,18 @@
 #include <QTimer>
 #include <QUuid>
 #include <QVBoxLayout>
+#include <algorithm>
 
 namespace loom::ai::ui {
+namespace {
+
+bool isDeliverable(const Message& message)
+{
+    return message.kind == Message::Kind::Assistant && message.deliverable != DeliverableKind::None &&
+           !message.runId.isEmpty() && !message.text.trimmed().isEmpty();
+}
+
+}
 
 void WorkbenchView::buildWorkspaceSelector(QVBoxLayout& layout, QWidget* sidebar)
 {
@@ -53,6 +63,7 @@ void WorkbenchView::setCatalogFilter(const QString& title, bool archived)
     if (archivedSessions_->isChecked() != archived) {
         closeHistorySearch();
         closeDelegatedReview();
+        closeDeliverables();
     }
     const QSignalBlocker a(archivedSessions_), b(sessionSearch_);
     archivedSessions_->setChecked(archived);
@@ -64,6 +75,7 @@ void WorkbenchView::setWorkspaces(const QVector<WorkspaceSummary>& groups, const
     if (selectedWorkspace_ != id || allWorkspaces_ != all) {
         closeHistorySearch();
         closeDelegatedReview();
+        closeDeliverables();
     }
     allWorkspaces_ = all;
     selectedWorkspace_ = id;
@@ -225,6 +237,101 @@ void WorkbenchView::revealHistoryHit(const QString& session, const QString& run,
     if (activeId_ != session || transcriptSession_ != session) return;
     auto* find = findChild<QPushButton*>("loomAiFindToggle");
     find->setChecked(true);
+    navigation_->parentWidget()->layout()->activate();
     navigation_->reveal(answer ? run : QStringLiteral("question-") + run);
+}
+
+void WorkbenchView::closeDeliverables()
+{
+    if (!deliverablesDialog_) return;
+    const auto dialog = deliverablesDialog_;
+    deliverablesDialog_.clear();
+    dialog->reject();
+}
+
+void WorkbenchView::updateDeliverables()
+{
+    const bool current = !historyRequired_ && !activeId_.isEmpty() && transcriptSession_ == activeId_;
+    const bool available = current && std::any_of(messages_.cbegin(), messages_.cend(), isDeliverable);
+    deliverablesButton_->setVisible(available);
+    deliverablesButton_->setEnabled(available && !historyLoading_);
+    if (!available) closeDeliverables();
+    if (!deliverablesDialog_) return;
+
+    auto* list = deliverablesDialog_->findChild<QListWidget*>("loomAiDeliverableList");
+    auto* preview = deliverablesDialog_->findChild<QPushButton*>("loomAiPreviewDeliverable");
+    auto* reveal = deliverablesDialog_->findChild<QPushButton*>("loomAiRevealDeliverable");
+    list->setEnabled(!historyLoading_);
+    preview->setEnabled(!historyLoading_);
+    reveal->setEnabled(!historyLoading_);
+    if (historyLoading_) return;
+
+    const auto selected = list->currentItem() ? list->currentItem()->data(Qt::UserRole).toString() : QString{};
+    QListWidgetItem* selection = nullptr;
+    list->clear();
+    for (const auto& message : messages_) {
+        if (!isDeliverable(message)) continue;
+        const auto title = message.deliverable == DeliverableKind::Plan ? tr("计划") : tr("资料摘要");
+        const auto snippet = list->fontMetrics().elidedText(message.text.simplified(), Qt::ElideRight, 420);
+        auto* row = new QListWidgetItem(tr("%1\n%2").arg(title, snippet), list);
+        row->setData(Qt::UserRole, message.runId);
+        if (message.runId == selected) selection = row;
+    }
+    if (!selection && !selected.isEmpty()) {
+        if (auto* report = deliverablesDialog_->findChild<QDialog*>("loomAiReportPreview")) report->reject();
+    }
+    list->setCurrentItem(selection ? selection : list->item(0));
+}
+
+void WorkbenchView::openDeliverables()
+{
+    if (deliverablesDialog_ || !deliverablesButton_->isVisible() || !deliverablesButton_->isEnabled()) return;
+    const auto session = activeId_;
+    auto* dialog = new QDialog(this);
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName(QStringLiteral("loomAiDeliverablesDialog"));
+    dialog->setWindowTitle(tr("会话交付物"));
+    dialog->resize(540, 380);
+    deliverablesDialog_ = dialog;
+    auto* layout = new QVBoxLayout(dialog);
+    auto* list = new QListWidget(dialog);
+    list->setObjectName(QStringLiteral("loomAiDeliverableList"));
+    list->setAccessibleName(tr("会话交付物"));
+    layout->addWidget(list, 1);
+    auto* actions = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
+    auto* preview = actions->addButton(tr("预览或导出 Markdown…"), QDialogButtonBox::ActionRole);
+    preview->setObjectName(QStringLiteral("loomAiPreviewDeliverable"));
+    auto* reveal = actions->addButton(tr("定位原轮次"), QDialogButtonBox::ActionRole);
+    reveal->setObjectName(QStringLiteral("loomAiRevealDeliverable"));
+    layout->addWidget(actions);
+
+    auto currentSelection = [this, dialog, list, session]() -> const Message* {
+        if (deliverablesDialog_ != dialog || !dialog->isVisible() || historyLoading_ || historyRequired_ ||
+            session != activeId_ || session != transcriptSession_ || !list->currentItem()) return nullptr;
+        const auto run = list->currentItem()->data(Qt::UserRole).toString();
+        const auto message = std::find_if(messages_.cbegin(), messages_.cend(), [&](const Message& item) {
+            return item.runId == run && isDeliverable(item);
+        });
+        return message == messages_.cend() ? nullptr : &*message;
+    };
+    auto openReport = [this, dialog, currentSelection] {
+        if (const auto* message = currentSelection()) showReport(*message, dialog);
+    };
+    connect(preview, &QPushButton::clicked, dialog, openReport);
+    connect(list, &QListWidget::itemActivated, dialog, openReport);
+    connect(reveal, &QPushButton::clicked, dialog, [this, dialog, session, currentSelection] {
+        const auto* message = currentSelection();
+        if (!message) return;
+        const auto run = message->runId;
+        dialog->accept();
+        revealHistoryHit(session, run, true);
+    });
+    connect(actions, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    connect(dialog, &QDialog::finished, this, [this, dialog] {
+        if (deliverablesDialog_ == dialog) deliverablesDialog_.clear();
+    });
+    updateDeliverables();
+    dialog->open();
+    list->setFocus();
 }
 }
