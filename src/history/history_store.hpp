@@ -140,10 +140,12 @@ struct HistorySummaryUpdate {
     HistorySummary replacement;
     std::optional<HistorySummary> expected;
     QByteArray contextDigest;
+    bool allowAttachedHistoryText = false;
 };
 
-// Automatic summaries may only replace a plain-text prefix from the same approved model route.
-std::optional<QVector<ContextSummaryTurn>> plainContextTurns(const QVector<HistoryTurn>&, const HistorySubmission&);
+// Automatic summaries use only the question and answer from each eligible turn.
+std::optional<QVector<ContextSummaryTurn>> contextTextTurns(const QVector<HistoryTurn>&, const HistorySubmission&,
+                                                            bool allowAttachedHistoryText = false);
 
 struct HistoryReminder {
     QString id, conversationId, title, prompt;

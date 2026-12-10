@@ -1,5 +1,6 @@
 """Exercise installed direct chat against a scoped 4K loopback tokenizer and model."""
 
+import base64
 import contextlib
 import hashlib
 import http.client
@@ -23,8 +24,13 @@ SUMMARY_SCHEMA = {"type": "json_schema", "json_schema": {"name": "loom_context_s
                "properties": {"summary": {"type": "string"}}}}}
 REPLIES = dict(first="COMPACT_FIRST_73", second="COMPACT_SECOND_18", below="COMPACT_BELOW_42",
                over="COMPACT_OVER_56", follow="COMPACT_REUSED_94", incremental="COMPACT_INCREMENTAL_65")
-SEED_REQUESTS = ["first", "second", "measure-below", "below", "measure-over-raw", "measure-over-floor",
-                 "measure-prefix-1", "measure-prefix-2", "summary", "measure-over-summary", "over"]
+OVER_REQUESTS = ["measure-over-raw", "measure-over-floor", "measure-prefix-1", "measure-prefix-2",
+                 "summary", "measure-over-summary", "over"]
+SEED_REQUESTS = ["first", "second", "measure-below", "below", *OVER_REQUESTS]
+IMAGE_NAME = "synthetic-existing-image.png"
+IMAGE = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pLYAAAAASUVORK5CYII=")
+MATERIAL_NAME = "synthetic-private-record.txt"
+MATERIAL = b"DEMO_MATERIAL_BYTES_MUST_STAY_LOCAL_19"
 
 
 def message(role, content):
@@ -33,6 +39,18 @@ def message(role, content):
 
 def over_budget(name):
     return [f"measure-{name}-{part}" for part in ("raw", "floor", "prefix-1", "prefix-2")] + [f"summary-{name}"]
+
+
+def open_history(root, mode):
+    uri = (root / "history" / "history.sqlite3").as_uri() + "?mode=" + mode
+    return contextlib.closing(sqlite3.connect(uri, uri=True))
+
+
+def history_digest(conversation, turns):
+    digest = hashlib.sha256()
+    for fields in [("loom.context-summary.v1", conversation)] + [(row[0], row[2], row[3]) for row in turns]:
+        digest.update((json.dumps(fields, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
+    return digest.hexdigest().encode()
 
 
 class Fixture:
@@ -170,8 +188,7 @@ class Fixture:
         return response
 
     def verify_history(self, *names, covered=2):
-        uri = (self.root / "history" / "history.sqlite3").as_uri() + "?mode=ro"
-        with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
+        with open_history(self.root, "ro") as db:
             turns = db.execute("""SELECT r.id,t.conversation,t.prompt,r.text,r.status,t.model,t.endpoint,t.provider,t.mode
                 FROM runs r JOIN tasks t ON t.id=r.task ORDER BY r.rowid""").fetchall()
             assert len(turns) == len(names), "extra model work became a public run"
@@ -182,11 +199,64 @@ class Fixture:
             stored = db.execute("SELECT conversation,end_run,text,model,endpoint,digest FROM conversation_summaries").fetchall()
             assert len(stored) == 1 and stored[0][:5] == (
                 conversation, turns[covered - 1][0], self.summary, self.model, self.endpoint), "saved summary covered the wrong turns or route"
-            digest = hashlib.sha256()
-            for fields in [("loom.context-summary.v1", conversation)] + [(row[0], row[2], row[3]) for row in turns[:covered]]:
-                digest.update((json.dumps(fields, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
-            assert stored[0][5] == digest.hexdigest().encode(), "saved summary digest differs from the exact preserved prefix"
+            assert stored[0][5] == history_digest(conversation, turns[:covered]), (
+                "saved summary digest differs from the exact preserved prefix")
             return turns, stored
+
+
+class AttachedHistoryFixture(Fixture):
+    def __init__(self, root):
+        super().__init__(root, upstream=None)
+        self.prompts["covered"] = "Oversized current draft. " + "cedar " * 3300 + "End of fixture."
+        (root / "covered.txt").write_text(self.prompts["covered"], encoding="utf-8")
+
+    def check_messages(self, operation, messages):
+        if operation == "below":
+            assert messages == [self.user("below")], "current-only consent allowed prior messages"
+        elif operation == "measure-covered-raw":
+            assert messages == [self.compacted(), self.user("covered")], "fully covered history exposed raw turns"
+        else:
+            super().check_messages(operation, messages)
+
+    def admit(self, path, packet):
+        wire = json.dumps(packet)
+        for attachment in (IMAGE_NAME, MATERIAL_NAME, MATERIAL.decode(), base64.b64encode(IMAGE).decode(), "data:image/"):
+            assert attachment not in wire, "an attachment entered the compaction wire"
+        return super().admit(path, packet)
+
+    def seed_attachments(self):
+        # Keep the package-generated tasks and Run identities. Supply synthetic snapshots to their existing history rows.
+        with open_history(self.root, "rw") as db:
+            db.execute("PRAGMA foreign_keys = ON")
+            tasks = db.execute("SELECT task FROM runs ORDER BY rowid").fetchall()
+            assert len(tasks) == 2 and tasks[0] != tasks[1]
+            db.execute("INSERT INTO task_image_snapshots_v1(task,name,content,mime_type,sha256) VALUES(?,?,?,?,?)",
+                       (tasks[0][0], IMAGE_NAME, IMAGE, "image/png", hashlib.sha256(IMAGE).hexdigest().encode()))
+            db.execute("""INSERT INTO materials(task,id,name,content,sha256,allow_send,approved_endpoint)
+                       VALUES(?,?,?,?,?,1,?)""",
+                       (tasks[1][0], "fixture-text-material", MATERIAL_NAME, MATERIAL,
+                        hashlib.sha256(MATERIAL).hexdigest().encode(), self.endpoint))
+            db.commit()
+
+    def verify_attachments(self):
+        with open_history(self.root, "ro") as db:
+            assert db.execute("""SELECT t.prompt,i.name,i.content,i.mime_type,i.sha256
+                         FROM task_image_snapshots_v1 i JOIN tasks t ON t.id=i.task""").fetchall() == [
+                             (self.prompts["first"], IMAGE_NAME, IMAGE, "image/png",
+                              hashlib.sha256(IMAGE).hexdigest().encode())]
+            assert db.execute("""SELECT t.prompt,m.name,m.content,m.sha256,m.allow_send,m.approved_endpoint
+                         FROM materials m JOIN tasks t ON t.id=m.task""").fetchall() == [
+                             (self.prompts["second"], MATERIAL_NAME, MATERIAL,
+                              hashlib.sha256(MATERIAL).hexdigest().encode(), 1, self.endpoint)]
+
+    def fully_cover(self, turns):
+        conversation = turns[0][1]
+        self.summary = "Cabinet RAVEN207. Shelf FALCON308. Later records acknowledged."
+        with open_history(self.root, "rw") as db:
+            updated = db.execute("UPDATE conversation_summaries SET end_run=?,text=?,digest=? WHERE conversation=?",
+                                 (turns[-1][0], self.summary, history_digest(conversation, turns), conversation))
+            assert updated.rowcount == 1
+            db.commit()
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -232,15 +302,17 @@ class Handler(BaseHTTPRequestHandler):
             client.close()
 
 
-def run(root, args, upstream):
-    fixture = Fixture(root, upstream)
+@contextlib.contextmanager
+def installed_phases(fixture, args, **variant):
     with ThreadingHTTPServer(("127.0.0.1", 0), Handler) as server:
         server.fixture = fixture
         fixture.endpoint = f"http://127.0.0.1:{server.server_port}{CHAT}"
         worker = threading.Thread(target=server.serve_forever, daemon=True)
         worker.start()
-        env = dict(os.environ, LOOM_AI_AUTO_COMPACTION_TRIAL=str(root), LOOM_AI_VLLM_ENDPOINT=fixture.endpoint,
+        env = dict(os.environ, LOOM_AI_AUTO_COMPACTION_TRIAL=str(fixture.root), LOOM_AI_VLLM_ENDPOINT=fixture.endpoint,
                    LOOM_AI_VLLM_MODEL=fixture.model)
+        env.pop("LOOM_AI_AUTHORIZED_HISTORY_TRIAL", None)
+        env.update(variant)
 
         def phase(name, expected):
             fixture.expected = list(expected)
@@ -250,26 +322,51 @@ def run(root, args, upstream):
                 name, fixture.events[start:], fixture.expected, fixture.errors)
 
         try:
-            phase("seed", SEED_REQUESTS)
-            original = ("first", "second", "below", "over")
-            before = fixture.verify_history(*original)
-            phase("reopen", [])
-            assert fixture.verify_history(*original) == before, "cold reopen modified the summary or history"
-            phase("reuse", ["measure-follow", "follow"])
-            turns, stored = fixture.verify_history(*original, "follow")
-            assert (turns[:-1], stored) == before, "resuming with the summary modified existing history"
-            if not upstream:
-                phase("cancel", over_budget("cancel"))
-                fixture.release_cancel.set()
-                assert fixture.verify_history(*original, "follow") == (turns, stored), (
-                    "cancelling an in-flight summary changed durable history")
-            phase("incremental", over_budget("incremental") + ["measure-incremental-summary", "incremental"])
-            expanded, replacement = fixture.verify_history(*original, "follow", "incremental", covered=4)
-            assert expanded[:-1] == turns and replacement != stored, "incremental compaction rewrote prior turns or kept the old summary"
+            yield phase
         finally:
             fixture.release_cancel.set()
             server.shutdown()
             worker.join()
+
+
+def run(root, args, upstream):
+    fixture = Fixture(root, upstream)
+    with installed_phases(fixture, args) as phase:
+        phase("seed", SEED_REQUESTS)
+        original = ("first", "second", "below", "over")
+        before = fixture.verify_history(*original)
+        phase("reopen", [])
+        assert fixture.verify_history(*original) == before, "cold reopen modified the summary or history"
+        phase("reuse", ["measure-follow", "follow"])
+        turns, stored = fixture.verify_history(*original, "follow")
+        assert (turns[:-1], stored) == before, "resuming with the summary modified existing history"
+        if not upstream:
+            phase("cancel", over_budget("cancel"))
+            fixture.release_cancel.set()
+            assert fixture.verify_history(*original, "follow") == (turns, stored), (
+                "cancelling an in-flight summary changed durable history")
+        phase("incremental", over_budget("incremental") + ["measure-incremental-summary", "incremental"])
+        expanded, replacement = fixture.verify_history(*original, "follow", "incremental", covered=4)
+        assert expanded[:-1] == turns and replacement != stored, "incremental compaction rewrote prior turns or kept the old summary"
+
+
+def run_attached_history(root, args):
+    fixture = AttachedHistoryFixture(root)
+    with installed_phases(fixture, args, LOOM_AI_AUTHORIZED_HISTORY_TRIAL="1") as phase:
+        phase("seed", ["first", "second"])
+        fixture.seed_attachments()
+        phase("reuse", ["below", *OVER_REQUESTS])
+        original = ("first", "second", "below", "over")
+        before = fixture.verify_history(*original)
+        phase("reopen", [])
+        assert fixture.verify_history(*original) == before, "cold reopen changed the authorized summary or raw history"
+        fixture.verify_attachments()
+        fixture.fully_cover(before[0])
+        covered = fixture.verify_history(*original, covered=len(original))
+        phase("incremental", ["measure-covered-raw"])
+        assert fixture.verify_history(*original, covered=len(original)) == covered, (
+            "over-budget fully covered history changed the saved summary or admitted the draft")
+        fixture.verify_attachments()
 
 
 if __name__ == "__main__":
@@ -285,4 +382,7 @@ if __name__ == "__main__":
         run(Path(temp), sys.argv[1:], upstream)
     print("Installed automatic compaction measured the 4K budget, retained raw turns, and advanced the exact incremental prefix after a silent reopen.")
     if not upstream:
+        with tempfile.TemporaryDirectory(prefix="loom-attached-compaction-wire-") as temp:
+            run_attached_history(Path(temp), sys.argv[1:])
         print("Offline acceptance also preserved the draft and prior snapshot on cancel.")
+        print("Attached history required consent, kept all source bytes local and used one summary-only budget check when fully covered.")
