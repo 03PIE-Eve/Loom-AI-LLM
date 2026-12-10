@@ -1592,17 +1592,18 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
     return branch;
 }
 
-std::optional<QVector<ContextSummaryTurn>> plainContextTurns(const QVector<HistoryTurn>& history,
-                                                           const HistorySubmission& input)
+std::optional<QVector<ContextSummaryTurn>> contextTextTurns(const QVector<HistoryTurn>& history,
+                                                           const HistorySubmission& input, bool allowAttachedHistoryText)
 {
     if (input.mode != "direct" || !localModelRouteValid({input.provider, input.model, input.endpoint}) ||
-        input.image || !input.materials.isEmpty())
+        input.image || !input.materials.isEmpty() || input.reviewFiles)
         return {};
     QVector<ContextSummaryTurn> turns;
     for (const auto& turn : history) {
         if (turn.status != "completed" || turn.mode == "goal") continue;
         if (turn.mode != "direct" || turn.provider != input.provider || turn.model != input.model ||
-            turn.endpoint != input.endpoint || turn.image || !turn.materials.isEmpty() ||
+            turn.endpoint != input.endpoint ||
+            (!allowAttachedHistoryText && (turn.image || !turn.materials.isEmpty())) ||
             turn.prompt.trimmed().isEmpty() || turn.text.trimmed().isEmpty())
             return {};
         turns.append({turn.runId, turn.prompt, turn.text});
@@ -1646,7 +1647,7 @@ HistoryAdmission HistoryStore::submit(const HistorySubmission& input, const std:
     const auto admitted = submitInConversation(db, input, conversation, hash);
     if (!admitted.replayed && summary) {
         const auto& replacement = summary->replacement;
-        const auto turns = plainContextTurns(this->turns(conversation), input);
+        const auto turns = contextTextTurns(this->turns(conversation), input, summary->allowAttachedHistoryText);
         require(input.conversationId == conversation && replacement.conversationId == conversation &&
                 replacement.model == input.model && replacement.endpoint == input.endpoint &&
                 activeSummary(conversation) == summary->expected && turns &&

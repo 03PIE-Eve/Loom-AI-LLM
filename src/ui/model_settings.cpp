@@ -52,8 +52,8 @@ void WorkbenchView::openModelSettings()
     autoCompact->setObjectName(QStringLiteral("loomAiAutoCompactContext"));
     autoCompact->setChecked(modelSettings_.autoCompactContext && modelSettings_.provider == QStringLiteral("vllm") &&
         endpoint->text() == modelSettings_.endpoint && modelId->text() == modelSettings_.model);
-    auto* compactionHelp = new QLabel(tr("适用于始终使用同一模型和地址的纯文本直接问答。对话文本会发送给当前本机 vLLM 计算 Token 数。"
-        "接近模型上限时，同一模型会将早期对话压缩成摘要。"), dialog);
+    auto* compactionHelp = new QLabel(tr("适用于同一本机模型和地址的直接问答。发送纯文本追问时，本机 vLLM 会为获准的历史文字计算 Token 数，"
+        "接近上限时摘要较早的问答。历史含图片或资料时，需要在本轮明确选择包含历史。"), dialog);
     compactionHelp->setWordWrap(true);
     autoCompact->setAccessibleDescription(compactionHelp->text());
     fields->addRow(tr("提供方"), provider);

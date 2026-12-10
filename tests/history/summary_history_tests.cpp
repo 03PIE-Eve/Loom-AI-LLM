@@ -91,6 +91,13 @@ ContextSummaryTurn complete(HistoryStore& db, const HistorySubmission& input, co
     return {admission.runId, input.prompt, answer};
 }
 
+HistoryImage fixtureImage()
+{
+    return {QStringLiteral("fixture.png"),
+            QByteArray::fromBase64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pLYAAAAASUVORK5CYII="),
+            QStringLiteral("image/png"), {}};
+}
+
 void verifyRejectedSubmission(HistoryStore& db, const HistorySubmission& input, const HistorySummaryUpdate& update,
                               const std::function<bool()>& cancelled = {})
 {
@@ -150,7 +157,7 @@ void atomicCompaction()
         });
         check(pendingAdmissionObserved, "cancellation must roll back the prepared summary and run before commit");
 
-        const auto eligible = plainContextTurns(db.turns(id), input);
+        const auto eligible = contextTextTurns(db.turns(id), input);
         check(eligible && contextSummaryDigest(id, *eligible) == update.contextDigest, "plain completed text must be eligible");
         admitted = db.submit(input, update);
         const auto admittedTurns = db.turns(id);
@@ -184,11 +191,8 @@ void compactionRejectsMixedContext()
     const auto id = db.createConversation("Eligibility fixture");
     const auto input = localText(id, "mixed-request", "Continue the conversation.");
     const auto first = complete(db, localText(id, "text", "Where is the report?"), "In the notebook.");
-    const auto image = HistoryImage{QStringLiteral("fixture.png"),
-        QByteArray::fromBase64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pLYAAAAASUVORK5CYII="),
-        QStringLiteral("image/png"), {}};
     auto withImage = input;
-    withImage.image = image;
+    withImage.image = fixtureImage();
     auto withMaterial = input;
     withMaterial.materials.append({QStringLiteral("fixture.txt"), QByteArrayLiteral("private material")});
     auto withMode = input;
@@ -201,8 +205,8 @@ void compactionRejectsMixedContext()
     withProvider.provider = "replay";
     const auto prefix = contextSummaryDigest(id, {first});
     for (const auto& other : {withImage, withMaterial, withMode, withModel, withEndpoint, withProvider}) {
-        check(!plainContextTurns(db.turns(id), other), "an ineligible submission produced a plain text prefix");
-        const HistorySummaryUpdate update{{id, first.runId, "Report in notebook.", other.endpoint, other.model, prefix}, {}, prefix};
+        check(!contextTextTurns(db.turns(id), other, true), "historical attachment consent allowed an ineligible new submission");
+        const HistorySummaryUpdate update{{id, first.runId, "Report in notebook.", other.endpoint, other.model, prefix}, {}, prefix, true};
         verifyRejectedSubmission(db, other, update);
 
         const auto mixedId = db.createConversation("Mixed history fixture");
@@ -211,10 +215,13 @@ void compactionRejectsMixedContext()
         mixedInput.conversationId = mixedId;
         const auto mixed = complete(db, mixedInput, "This context is not plain text on the requested route.");
         const auto next = localText(mixedId, "after-mixed", "Continue with the report.");
-        check(!plainContextTurns(db.turns(mixedId), next), "an ineligible history turn produced a plain text prefix");
+        check(!contextTextTurns(db.turns(mixedId), next), "an ineligible history turn produced a plain text prefix");
+        const bool routeOrModeMismatch = !other.image && other.materials.isEmpty();
+        if (routeOrModeMismatch)
+            check(!contextTextTurns(db.turns(mixedId), next, true), "attachment consent bypassed mode or model route checks");
         const HistorySummaryUpdate mixedUpdate{
             {mixedId, mixedBase.runId, "Report in notebook.", next.endpoint, next.model, contextSummaryDigest(mixedId, {mixedBase})},
-            {}, contextSummaryDigest(mixedId, {mixedBase, mixed})};
+            {}, contextSummaryDigest(mixedId, {mixedBase, mixed}), routeOrModeMismatch};
         verifyRejectedSubmission(db, next, mixedUpdate);
     }
 
@@ -224,9 +231,74 @@ void compactionRejectsMixedContext()
     const auto remoteTurn = complete(db, remote, "No network is involved in this fixture.");
     remote.requestKey = "remote-next";
     const auto remoteDigest = contextSummaryDigest(remoteId, {remoteTurn});
-    check(!plainContextTurns(db.turns(remoteId), remote), "matching nonlocal routes cannot authorize automatic compaction");
+    check(!contextTextTurns(db.turns(remoteId), remote, true), "matching nonlocal routes cannot authorize automatic compaction");
     verifyRejectedSubmission(db, remote, {{remoteId, remoteTurn.runId, "Short.", remote.endpoint, remote.model, remoteDigest},
                                           {}, remoteDigest});
+}
+
+void authorizedAttachedHistoryCompaction()
+{
+    QTemporaryDir root;
+    check(root.isValid(), "temporary history root");
+    HistoryStore db(root.path());
+    const auto id = db.createConversation("Attached history fixture");
+    const auto input = localText(id, "next-text", "Continue with the project.");
+    auto imageInput = localText(id, "old-image", "What did the old picture show?");
+    imageInput.image = fixtureImage();
+    auto materialInput = localText(id, "old-material", "Which report should we finish?");
+    const auto privateBytes = QByteArrayLiteral("private material snapshot");
+    materialInput.materials.append({QStringLiteral("private-note.txt"), privateBytes, true, input.endpoint});
+    QVector<ContextSummaryTurn> turns{
+        complete(db, imageInput, "The front entrance."),
+        complete(db, materialInput, "Review the inspection report."),
+        complete(db, localText(id, "recent-turn", "Who will review it?"), "The site manager.")
+    };
+    const auto exactScope = contextSummaryDigest(id, turns);
+    check(!contextTextTurns(db.turns(id), input), "history attachment presence requires explicit text consent");
+    const auto projection = contextTextTurns(db.turns(id), input, true);
+    check(projection && projection->size() == turns.size() && contextSummaryDigest(id, *projection) == exactScope,
+          "authorized mixed history must project only the original ordered questions and answers");
+
+    HistorySummary prior{id, turns.first().runId, "The photo showed the entrance.", input.endpoint, input.model,
+                         contextSummaryDigest(id, turns.mid(0, 1))};
+    db.applySummary(prior);
+    const HistorySummary replacement{id, turns.at(1).runId, "Review the entrance inspection.", input.endpoint, input.model,
+                                     contextSummaryDigest(id, turns.mid(0, 2))};
+    HistorySummaryUpdate update{replacement, prior, exactScope, true};
+    auto denied = update;
+    denied.allowAttachedHistoryText = false;
+    verifyRejectedSubmission(db, input, denied);
+
+    auto changedRoute = input;
+    changedRoute.endpoint = "http://127.0.0.1:8001/v1/chat/completions";
+    auto wrongRoute = update;
+    wrongRoute.replacement.endpoint = changedRoute.endpoint;
+    verifyRejectedSubmission(db, changedRoute, wrongRoute);
+
+    auto forged = update;
+    forged.replacement.conversationId = db.createConversation("Unrelated conversation");
+    verifyRejectedSubmission(db, input, forged);
+    forged = update;
+    forged.replacement.digest = contextSummaryDigest(id, turns.mid(1, 1));
+    verifyRejectedSubmission(db, input, forged);
+
+    prior.text = "A different approved stored summary.";
+    db.applySummary(prior);
+    verifyRejectedSubmission(db, input, update);
+    update.expected = prior;
+
+    turns.append(complete(db, localText(id, "more-text", "When is the review?"), "Tomorrow."));
+    verifyRejectedSubmission(db, input, update);
+    update.contextDigest = contextSummaryDigest(id, turns);
+    verifyRejectedSubmission(db, input, update, [] { return true; });
+
+    const auto admitted = db.submit(input, update);
+    const auto history = db.turns(id);
+    const auto snapshot = db.imageForPreview(id, turns.first().runId, false, std::nullopt);
+    check(admitted.runId == history.last().runId && db.activeSummary(id) == replacement &&
+              snapshot && snapshot->content == imageInput.image->content &&
+              history.at(1).materials.size() == 1 && history.at(1).materials.first().content == privateBytes,
+          "authorized summary admission should preserve the original attachment snapshots");
 }
 }
 
@@ -236,6 +308,7 @@ int main(int argc, char** argv) {
         exercise();
         atomicCompaction();
         compactionRejectsMixedContext();
+        authorizedAttachedHistoryCompaction();
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return 0;
 }

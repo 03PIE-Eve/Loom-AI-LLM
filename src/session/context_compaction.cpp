@@ -47,12 +47,20 @@ QVector<ModelMessage> summaryContextMessages(const QVector<ContextSummaryTurn>& 
 }
 
 ContextCompactionResult compactContext(const HistorySubmission& input, const QVector<ContextSummaryTurn>& turns,
-                                       const std::optional<HistorySummary>& expected, const Cancelled& stop)
+                                       const std::optional<HistorySummary>& expected, const QVector<ModelMessage>& approvedPrevious,
+                                       bool allowAttachedHistoryText, const Cancelled& stop)
 {
     const ModelConfig config{ModelProvider::Vllm, input.model, QUrl(input.endpoint)};
     int covered = coveredTurns(input, turns, expected);
     QString summary = covered ? expected->text : QString{};
     auto previous = summaryContextMessages(turns, covered, summary);
+    const bool approved = std::equal(previous.cbegin(), previous.cend(), approvedPrevious.cbegin(), approvedPrevious.cend(),
+        [](const ModelMessage& left, const ModelMessage& right) {
+            return left.role == right.role && left.content == right.content &&
+                left.toolCallId == right.toolCallId && left.toolCalls == right.toolCalls;
+        });
+    if (!approved)
+        return {{}, {}, QObject::tr("待发送的历史已变化。草稿已保留，请重新确认发送范围。")};
     const auto initial = measure(config, previous, input.prompt, stop);
     if (stop()) return {};
     if (!initial)
@@ -69,6 +77,7 @@ ContextCompactionResult compactContext(const HistorySubmission& input, const QVe
     const auto invalidBudget = [] {
         return ContextCompactionResult{{}, {}, QObject::tr("无法再次核验本机模型的上下文预算。草稿已保留。")};
     };
+    if (turns.size() - covered <= 1) return tooLong();
     const auto last = turns.mid(turns.size() - 1);
     const auto irreducible = measure(config, summaryContextMessages(last, 0), input.prompt, stop);
     if (stop()) return {};
@@ -129,7 +138,7 @@ ContextCompactionResult compactContext(const HistorySubmission& input, const QVe
             HistorySummary replacement{input.conversationId, turns.at(covered - 1).runId, std::move(summary),
                                        input.endpoint, input.model, digest};
             return {std::move(previous), HistorySummaryUpdate{std::move(replacement), expected,
-                    contextSummaryDigest(input.conversationId, turns)}, {}, usage};
+                    contextSummaryDigest(input.conversationId, turns), allowAttachedHistoryText}, {}, usage};
         }
     }
     return stop() ? ContextCompactionResult{} : tooLong();

@@ -136,6 +136,7 @@ struct SessionController::Run {
     bool scheduledRecurring = false;
     bool acceptsMaterials = true;
     bool attachesImage = false;
+    bool includeHistoryConfirmed = false;
     QByteArray imageSourceSha256;
     QVector<ModelMessage> previous;
     std::optional<std::future<ContextCompactionResult>> compaction;
@@ -654,8 +655,12 @@ void SessionController::submit(const QString& text, const QString& path, bool up
         return turn.status == "completed" && (!turn.materials.isEmpty() || turn.image || turn.endpoint != settings_.endpoint);
     })) {
         const auto historyText = summaries_.usesStoredSummary() ? tr("已应用的会话摘要及后续问答") : tr("本会话以前已完成的问答文字");
-        ui::askSendScope(page_, this, ui::SendScope::ConversationHistory,
-            tr("本轮是否将%1发送到 %2？").arg(historyText, run->settings.endpoint),
+        auto description = tr("本轮是否将%1发送到 %2？").arg(historyText, run->settings.endpoint);
+        if (run->settings.autoCompactContext && run->input.mode == "direct" && !run->attachesImage &&
+            path.isEmpty() && run->file.digest.isEmpty()) {
+            description += tr("\n符合条件时，本机模型会计量获准的历史文字，并按需生成摘要。已有图片和资料留在原历史。");
+        }
+        ui::askSendScope(page_, this, ui::SendScope::ConversationHistory, description,
             [this, page = page_, run, path, upload, before, submissionId, epoch = refresh_](std::optional<bool> consent) {
                 if (!consent || stopping_ || !page || page != page_ || selected_ != before || epoch != refresh_ ||
                     !historyReady_ || runs_.contains(before) || admitting_.contains(before) ||
@@ -664,6 +669,7 @@ void SessionController::submit(const QString& text, const QString& path, bool up
                     if (page) page->rejectSend(before, submissionId);
                     return;
                 }
+                run->includeHistoryConfirmed = *consent;
                 if (!*consent) run->previous.clear();
                 admit(run, path, upload);
             });
@@ -743,14 +749,17 @@ void SessionController::admit(std::shared_ptr<Run> run, const QString& path, boo
     admitting_.insert(before, run);
     lastError_.clear();
     run->originFilter = filter_;
-    if (run->settings.autoCompactContext && retryTask.isEmpty() && !before.isEmpty() && before == selected_ &&
-        !run->previous.isEmpty() && path.isEmpty() && run->file.digest.isEmpty() && !run->attachesImage && !run->review) {
-        if (auto turns = plainContextTurns(turns_, run->input); turns && !turns->isEmpty()) {
+    if (run->settings.autoCompactContext && settings_.autoCompactContext && retryTask.isEmpty() &&
+        !before.isEmpty() && before == selected_ && !run->previous.isEmpty() && path.isEmpty() &&
+        run->file.digest.isEmpty() && !run->attachesImage && !run->input.reviewFiles) {
+        if (auto turns = contextTextTurns(turns_, run->input, run->includeHistoryConfirmed); turns && !turns->isEmpty()) {
             try {
                 run->compaction.emplace(std::async(std::launch::async,
                     [input = run->input, turns = std::move(*turns), expected = summaries_.storedSummary(),
+                     approvedPrevious = run->previous, allowAttachedHistoryText = run->includeHistoryConfirmed,
                      token = run->stop.token()] {
-                        return compactContext(input, turns, expected, [&] { return token.isCancellationRequested(); });
+                        return compactContext(input, turns, expected, approvedPrevious, allowAttachedHistoryText,
+                                              [&] { return token.isCancellationRequested(); });
                     }));
             } catch (const std::exception& error) {
                 rejectAdmission(before, run->input.requestKey, QString::fromUtf8(error.what()));
