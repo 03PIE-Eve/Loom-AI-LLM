@@ -1,5 +1,6 @@
 #include "workbench_view.hpp"
 #include "local_markdown_browser.hpp"
+#include "../history/history_store.hpp"
 #include "../image_input_limits.hpp"
 #include "../model/model_gateway.hpp"
 #include "../skill_scope.hpp"
@@ -18,6 +19,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QFormLayout>
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QInputDialog>
@@ -159,6 +161,7 @@ void WorkbenchView::buildPage()
         closeHistorySearch();
         closeDelegatedReview();
         closeDeliverables();
+        closeConversationStatistics();
         filter();
     });
     sessions_ = new QListWidget(sidebar);
@@ -229,6 +232,11 @@ void WorkbenchView::buildPage()
     deliverablesButton_->hide();
     header->addWidget(deliverablesButton_);
     connect(deliverablesButton_, &QPushButton::clicked, this, &WorkbenchView::openDeliverables);
+    statisticsButton_ = new QPushButton(tr("会话统计"), main);
+    statisticsButton_->setObjectName(QStringLiteral("loomAiConversationStatistics"));
+    statisticsButton_->hide();
+    header->addWidget(statisticsButton_);
+    buildConversationStatistics();
     auto* find = new QPushButton(tr("目录与查找"), main);
     find->setObjectName("loomAiFindToggle");
     find->setCheckable(true);
@@ -578,6 +586,7 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
         dismissWorkspaceSearchArtifact();
         closeDelegatedReview();
         closeDeliverables();
+        closeConversationStatistics();
         updateDelegatedReviewActions();
         updateDeliverables();
         if (goalDialog_) goalDialog_->close();
@@ -653,6 +662,7 @@ void WorkbenchView::setHistoryRequired(bool required, bool canChoose)
     }
     historyRequired_ = required;
     historyChoiceAllowed_ = canChoose;
+    if (required) closeConversationStatistics();
     updateDelegatedReviewActions();
     if (changed) updateDeliverables();
     updateControls();
@@ -758,10 +768,79 @@ void WorkbenchView::setHistoryLoading(bool loading)
         delegatedReviewsMenu_->close();
     }
     historyLoading_ = loading;
+    setConversationStatistics({}, {});
     updateDelegatedReviewActions();
     updateDeliverables();
     composerMenu_->refreshIfOpen();
     updateControls();
+}
+
+void WorkbenchView::buildConversationStatistics()
+{
+    statisticsDialog_ = new QDialog(this);
+    statisticsDialog_->setObjectName(QStringLiteral("loomAiConversationStatisticsDialog"));
+    statisticsDialog_->setWindowTitle(tr("会话统计"));
+    statisticsDialog_->resize(340, 300);
+    auto* layout = new QVBoxLayout(statisticsDialog_);
+    auto* status = plainLabel({}, statisticsDialog_);
+    status->setObjectName(QStringLiteral("loomAiStatisticsStatus"));
+    status->hide();
+    layout->addWidget(status);
+    auto* form = new QFormLayout;
+    const auto addMetric = [&](const QString& name, const char* objectName) {
+        auto* value = plainLabel(tr("—"), statisticsDialog_);
+        value->setObjectName(QString::fromLatin1(objectName));
+        form->addRow(name, value);
+    };
+    addMetric(tr("任务数"), "loomAiStatisticsTasks");
+    addMetric(tr("运行次数"), "loomAiStatisticsRuns");
+    addMetric(tr("已完成运行"), "loomAiStatisticsCompletedRuns");
+    addMetric(tr("已完成模型调用"), "loomAiStatisticsCalls");
+    addMetric(tr("报告用量的调用"), "loomAiStatisticsReportedCalls");
+    addMetric(tr("输入 Token"), "loomAiStatisticsInputTokens");
+    addMetric(tr("输出 Token"), "loomAiStatisticsOutputTokens");
+    addMetric(tr("总 Token"), "loomAiStatisticsTotalTokens");
+    layout->addLayout(form);
+    layout->addWidget(plainLabel(tr("任务和运行包含分支继承的记录。模型调用和 Token 只统计本会话发生的调用。"),
+                                 statisticsDialog_));
+    auto* actions = new QDialogButtonBox(QDialogButtonBox::Close, statisticsDialog_);
+    layout->addWidget(actions);
+    connect(actions, &QDialogButtonBox::rejected, statisticsDialog_, &QDialog::reject);
+    connect(statisticsButton_, &QPushButton::clicked, statisticsDialog_, &QDialog::open);
+}
+
+void WorkbenchView::setConversationStatistics(const QString& conversation, const loom_ai::ConversationStatistics& statistics)
+{
+    if (!conversation.isEmpty() && conversation != activeId_) return;
+    const bool hasSession = !historyRequired_ && !activeId_.isEmpty();
+    const bool available = hasSession && !historyLoading_ && !conversation.isEmpty();
+    statisticsButton_->setVisible(hasSession);
+    statisticsButton_->setEnabled(available);
+
+    auto* status = statisticsDialog_->findChild<QLabel*>("loomAiStatisticsStatus");
+    status->setText(historyLoading_ ? tr("正在加载会话统计…") : tr("会话统计暂不可用"));
+    status->setVisible(!available);
+    const auto setMetric = [this, available, &statistics](const char* objectName, qint64 value, bool tokenUsage = false) {
+        auto* label = statisticsDialog_->findChild<QLabel*>(objectName);
+        if (!available) label->setText(tr("—"));
+        else if (tokenUsage && !statistics.usage.reportedCalls) label->setText(tr("未报告"));
+        else label->setText(QString::number(value));
+    };
+    setMetric("loomAiStatisticsTasks", statistics.tasks);
+    setMetric("loomAiStatisticsRuns", statistics.runs);
+    setMetric("loomAiStatisticsCompletedRuns", statistics.completedRuns);
+    setMetric("loomAiStatisticsCalls", statistics.usage.completedCalls);
+    setMetric("loomAiStatisticsReportedCalls", statistics.usage.reportedCalls);
+    setMetric("loomAiStatisticsInputTokens", statistics.usage.inputTokens, true);
+    setMetric("loomAiStatisticsOutputTokens", statistics.usage.outputTokens, true);
+    setMetric("loomAiStatisticsTotalTokens", statistics.usage.totalTokens, true);
+}
+
+void WorkbenchView::closeConversationStatistics()
+{
+    if (!statisticsDialog_) return;
+    setConversationStatistics({}, {});
+    if (statisticsDialog_->isVisible()) statisticsDialog_->reject();
 }
 
 bool WorkbenchView::canSendImage() const
@@ -1362,6 +1441,7 @@ void WorkbenchView::showReference(const Reference& reference)
 {
     auto* dialog = new QDialog(this);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName(QStringLiteral("loomAiReferencePreview"));
     dialog->setWindowTitle(reference.label);
     dialog->resize(570, 330);
     auto* box = new QVBoxLayout(dialog);

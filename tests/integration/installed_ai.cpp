@@ -369,6 +369,44 @@ void exerciseImages(const Inputs& input, const QString& root, bool reopen)
     host.close();
 }
 
+QJsonArray inspectConversationStatistics(InstalledHost& host)
+{
+    auto* button = control<QPushButton>(host, "loomAiConversationStatistics");
+    until([&] { return button->isVisible() && button->isEnabled(); }, "the saved conversation did not expose its statistics");
+    button->click();
+    auto* dialog = control<QDialog>(host, "loomAiConversationStatisticsDialog");
+    verify(dialog->isVisible(), "the conversation statistics dialog did not open");
+    const auto read = [&](const char* name) {
+        const auto* value = dialog->findChild<QLabel*>(name);
+        verify(value && value->isVisible(), "the conversation statistics dialog did not display each counter");
+        return value->text();
+    };
+    for (const auto* name : {"loomAiStatisticsTasks", "loomAiStatisticsRuns", "loomAiStatisticsCompletedRuns",
+                             "loomAiStatisticsCalls"}) {
+        verify(read(name) == QStringLiteral("1"), "one completed answer did not record one Task, Run and model call");
+    }
+    const auto reported = read("loomAiStatisticsReportedCalls");
+    const auto input = read("loomAiStatisticsInputTokens");
+    const auto output = read("loomAiStatisticsOutputTokens");
+    const auto total = read("loomAiStatisticsTotalTokens");
+    verify(reported == QStringLiteral("0") || reported == QStringLiteral("1"), "reported usage was counted more than once");
+    if (reported == QStringLiteral("1")) {
+        bool inputValid = false, outputValid = false, totalValid = false;
+        const auto inputTokens = input.toLongLong(&inputValid);
+        const auto outputTokens = output.toLongLong(&outputValid);
+        const auto totalTokens = total.toLongLong(&totalValid);
+        verify(inputValid && outputValid && totalValid && inputTokens >= 0 && outputTokens >= 0
+                   && totalTokens >= inputTokens && totalTokens - inputTokens == outputTokens,
+               "reported token statistics did not add up");
+    } else {
+        const auto unavailable = QStringLiteral("未报告");
+        verify(input == unavailable && output == unavailable && total == unavailable,
+               "the dialog showed token totals that the model did not report");
+    }
+    dialog->reject();
+    return {reported, input, output, total};
+}
+
 void exerciseLiveCatalog(const Inputs& input, const QString& root, bool reopen)
 {
     const QDir trial(root);
@@ -404,6 +442,8 @@ void exerciseLiveCatalog(const Inputs& input, const QString& root, bool reopen)
           "workspace or membership did not survive admission/reopen");
     control<QPushButton>(host, "loomAiNew")->click();
     until([&] { return answersWith(host, "quartz") == 0; }, "scratch conversation did not clear the transcript");
+    verify(!control<QPushButton>(host, "loomAiConversationStatistics")->isVisible(),
+           "an unsaved draft exposed another conversation's statistics");
     control<QPushButton>(host, "loomAiHistorySearch")->click();
     control<QLineEdit>(host, "loomAiHistoryQuery")->setText("quartz");
     auto* hits = control<QListWidget>(host, "loomAiHistoryHits");
@@ -416,14 +456,23 @@ void exerciseLiveCatalog(const Inputs& input, const QString& root, bool reopen)
     until([&] { return answersWith(host, "quartz") == 1 &&
                        control<QComboBox>(host, "loomAiOutline")->currentData() == answerId; },
           "history search did not navigate to the original model answer");
+    const auto statistics = inspectConversationStatistics(host);
+    const auto statisticsFile = QStringLiteral("catalog-statistics.json");
     if (reopen) {
+        QFile checkpoint(trial.filePath(statisticsFile));
+        verify(checkpoint.open(QIODevice::ReadOnly) && QJsonDocument::fromJson(checkpoint.readAll()).array() == statistics,
+               "cold reopen changed the conversation's reported call or token statistics");
         workspace->setCurrentIndex(1);
         QMetaObject::invokeMethod(workspace, "activated", Q_ARG(int, 1));
         until([&] { return control<QListWidget>(host, "loomAiSessions")->count() == 0; }, "workspace filter leaked a conversation");
+        verify(!control<QPushButton>(host, "loomAiConversationStatistics")->isVisible(),
+               "an unrelated workspace exposed another conversation's statistics");
         control<QPushButton>(host, "loomAiHistorySearch")->click();
         control<QLineEdit>(host, "loomAiHistoryQuery")->setText("quartz");
         until([&] { return control<QLabel>(host, "loomAiHistorySearchStatus")->text() == QStringLiteral("没有匹配的消息"); },
               "search included messages outside the selected workspace");
+    } else {
+        writeFixtureFile(trial, statisticsFile, QJsonDocument(statistics).toJson(QJsonDocument::Compact));
     }
     host.close();
 }

@@ -439,7 +439,11 @@ void SessionController::load(const QString& id)
                 page_->revealHistoryHit(id, hit.run, hit.answer);
             }
         };
-    }, [this, generation](const QString& reason) { if (generation == refresh_) showError(reason); });
+    }, [this, generation](const QString& reason) {
+        if (stopping_ || generation != refresh_) return;
+        if (page_) page_->closeConversationStatistics();
+        showError(reason);
+    });
 }
 
 void SessionController::render()
@@ -480,6 +484,8 @@ void SessionController::render()
     goalAgent_.render();
     page_->setHistoryRequired(!open_, !historyChoice_.isEmpty());
     page_->setHistoryLoading(opening_ || (open_ && !historyReady_));
+    const bool statisticsReady = open_ && historyReady_ && !stopping_ && !selected_.isEmpty();
+    page_->setConversationStatistics(statisticsReady ? selected_ : QString{}, statistics_);
     page_->setAgentAvailable(agent_.has_value() && !agentLifetime_.isCancellationRequested());
     QVector<ui::PresetChoice> choices;
     for (const auto& preset : presets_->choices()) {
@@ -499,7 +505,7 @@ void SessionController::render()
     QString status = lastError_;
     if (status.isEmpty() && admitting && admitting->compaction && admitting->compaction->valid())
         status = tr("正在检查上下文预算，必要时压缩较早的问答…");
-    if (status.isEmpty() && statistics_.usage.completedCalls) {
+    if (status.isEmpty() && statisticsReady && statistics_.usage.completedCalls) {
         const auto& u = statistics_.usage;
         status = tr("模型调用 %1 次，%2 次返回用量").arg(u.completedCalls).arg(u.reportedCalls);
         if (u.reportedCalls) status += tr(" · 输入 %1 / 输出 %2 Token").arg(u.inputTokens).arg(u.outputTokens);
@@ -1268,6 +1274,7 @@ ports::Task SessionController::stop()
     if (page_) {
         page_->closeDelegatedReview();
         page_->closeDeliverables();
+        page_->closeConversationStatistics();
         page_->setFileScope({}, {}, false);
     }
     fileBrowser_.detach();

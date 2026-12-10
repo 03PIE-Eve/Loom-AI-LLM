@@ -64,6 +64,7 @@ void WorkbenchView::setCatalogFilter(const QString& title, bool archived)
         closeHistorySearch();
         closeDelegatedReview();
         closeDeliverables();
+        closeConversationStatistics();
     }
     const QSignalBlocker a(archivedSessions_), b(sessionSearch_);
     archivedSessions_->setChecked(archived);
@@ -76,6 +77,7 @@ void WorkbenchView::setWorkspaces(const QVector<WorkspaceSummary>& groups, const
         closeHistorySearch();
         closeDelegatedReview();
         closeDeliverables();
+        closeConversationStatistics();
     }
     allWorkspaces_ = all;
     selectedWorkspace_ = id;
