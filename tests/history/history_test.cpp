@@ -250,12 +250,34 @@ void checkImages(const QString& directory)
         verify(!store.imageForRetry(conversation, turn.taskId, "changed-model", endpoint) &&
                !store.imageForRetry(conversation, turn.taskId, model, "http://127.0.0.1:8001/v1/chat/completions") &&
                !store.imageForRetry("other", turn.taskId, model, endpoint), "Image was released for the wrong owner or route");
+        const auto preview = store.imageForPreview(conversation, admitted.runId, false, QString{});
+        verify(preview && preview->name == turn.image->name && preview->content == png && preview->sha256 == sha,
+               "Local preview did not restore the saved image by Run");
+        const auto otherConversation = store.createConversation("Unrelated conversation");
+        verify(!store.imageForPreview(otherConversation, admitted.runId, false, {}) &&
+               !store.imageForPreview(conversation, turn.taskId, false, {}),
+               "Local preview released an image without the matching conversation and Run");
+        const auto workspace = store.createWorkspace("Photo conversation workspace");
+        const auto otherWorkspace = store.createWorkspace("Unrelated workspace");
+        store.moveConversation(conversation, workspace);
+        verify(!store.imageForPreview(conversation, admitted.runId, false, QString{}) &&
+               !store.imageForPreview(conversation, admitted.runId, false, otherWorkspace) &&
+               store.imageForPreview(conversation, admitted.runId, false, workspace) &&
+               store.imageForPreview(conversation, admitted.runId, false, {}),
+               "Local preview did not verify the workspace as currently persisted");
+        store.setArchived(conversation, true);
+        verify(!store.imageForPreview(conversation, admitted.runId, false, workspace) &&
+               store.imageForPreview(conversation, admitted.runId, true, workspace),
+               "Local preview ignored the archive scope");
+        store.setArchived(conversation, false);
         expectFailure([&] { store.retry(turn.taskId, "retry"); });
         expectFailure([&] { store.retry(turn.taskId, "retry", QByteArray(64, '0')); });
         const auto retry = store.retry(turn.taskId, "retry", sha);
         verify(retry.runId != admitted.runId && retry.taskId == admitted.taskId && store.retry(turn.taskId, "retry", sha).replayed,
                "Approved image retry did not create a distinct, idempotent attempt");
         verify(store.finish(retry.runId, retry.attemptId, HistoryOutcome::Cancelled, "stopped"), "Image retry did not settle");
+        const auto retryPreview = store.imageForPreview(conversation, retry.runId, false, workspace);
+        verify(retryPreview && retryPreview->content == png, "Retry lost the locally stored image preview");
 
         const auto branch = store.branchFrom(admitted.runId);
         const auto copied = store.turns(branch).front();
@@ -265,6 +287,11 @@ void checkImages(const QString& directory)
         const auto branchImage = store.imageForRetry(branch, copied.taskId, model, endpoint);
         verify(branchImage && branchImage->content == png && !store.imageForRetry(branch, turn.taskId, model, endpoint),
                "Branch retry did not validate the copied task's own scope");
+        const auto branchPreview = store.imageForPreview(branch, copied.runId, false, workspace);
+        verify(branchPreview && branchPreview->content == png && branchPreview->sha256 == sha &&
+               !store.imageForPreview(branch, admitted.runId, false, workspace) &&
+               !store.imageForPreview(conversation, copied.runId, false, workspace),
+               "Branch preview did not use the copied Run's own scope");
     }
     {
         sqlite3* raw = nullptr;
@@ -284,6 +311,8 @@ void checkImages(const QString& directory)
     HistoryStore reopened(directory);
     verify(!reopened.imageForRetry(admitted.conversationId, admitted.taskId, model, endpoint),
            "Corrupted image was available for retry");
+    verify(!reopened.imageForPreview(admitted.conversationId, admitted.runId, false, {}),
+           "Corrupted image was available for preview");
     expectFailure([&] { reopened.retry(admitted.taskId, "after-corruption", sha); });
     verify(reopened.turns(admitted.conversationId).size() == 2, "Corrupted image retry added a Run");
 }

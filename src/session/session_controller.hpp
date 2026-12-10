@@ -56,6 +56,7 @@ private:
     void openSearchHit(const QString& conversation, const QString& run, bool answer);
     void openWorkspaceSearchArtifact(const QString& conversation, const QString& run);
     void openDelegatedReview(const QString& conversation, const QString& run, const QString& child);
+    void openHistoryImage(const QString& conversation, const QString& run);
     void retry(const QString& taskId);
     void render();
     void showError(const QString& message);
@@ -101,6 +102,7 @@ private:
     bool closingLane_ = false;
     quint64 refresh_ = 0;
     quint64 searchGeneration_ = 0;
+    quint64 imagePreviewGeneration_ = 0;
     std::optional<SearchJump> jump_;
     QPointer<View> page_;
     QVector<HistoryWorkspace> workspaces_;

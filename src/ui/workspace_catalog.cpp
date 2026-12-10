@@ -44,6 +44,7 @@ void WorkbenchView::buildWorkspaceSelector(QVBoxLayout& layout, QWidget* sidebar
     setWorkspaces({}, {}, true);
     connect(workspaceSelector_, QOverload<int>::of(&QComboBox::activated), this, [this](int index) {
         closeHistorySearch();
+        closeHistoryImage();
         emit workspaceRequested(workspaceSelector_->itemData(index).toString(), index == 0);
     });
     connect(workspaceActions_, &QPushButton::clicked, this, &WorkbenchView::showWorkspaceActions);
@@ -62,6 +63,7 @@ void WorkbenchView::setCatalogFilter(const QString& title, bool archived)
 {
     if (archivedSessions_->isChecked() != archived) {
         closeHistorySearch();
+        closeHistoryImage();
         closeDelegatedReview();
         closeDeliverables();
         closeConversationStatistics();
@@ -75,6 +77,7 @@ void WorkbenchView::setWorkspaces(const QVector<WorkspaceSummary>& groups, const
 {
     if (selectedWorkspace_ != id || allWorkspaces_ != all) {
         closeHistorySearch();
+        closeHistoryImage();
         closeDelegatedReview();
         closeDeliverables();
         closeConversationStatistics();

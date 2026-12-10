@@ -140,6 +140,14 @@ bool validImageBytes(const HistoryImage& image)
            image.content.endsWith(QByteArrayLiteral("\xff\xd9"));
 }
 
+std::optional<HistoryImage> readImageSnapshot(Statement& snapshot)
+{
+    if (!snapshot.next()) return {};
+    HistoryImage image{snapshot.string(0), snapshot.bytes(1), snapshot.string(2), snapshot.bytes(3)};
+    if (!validImageMetadata(image) || !validImageBytes(image) || image.sha256 != digest(image.content)) return {};
+    return image;
+}
+
 QByteArray fingerprint(const HistorySubmission& input)
 {
     QByteArray data;
@@ -1675,6 +1683,22 @@ HistoryAdmission HistoryStore::retry(const QString& taskId, const QString& reque
     return admitted;
 }
 
+std::optional<HistoryImage> HistoryStore::imageForPreview(const QString& conversationId, const QString& runId,
+                                                          bool archived, const std::optional<QString>& workspace) const
+{
+    Statement snapshot(database_->handle, R"sql(SELECT i.name,i.content,i.mime_type,i.sha256
+        FROM runs r JOIN tasks t ON t.id=r.task AND t.conversation=r.conversation
+        JOIN conversations c ON c.id=r.conversation JOIN task_image_snapshots_v1 i ON i.task=t.id
+        WHERE r.id=?1 AND r.conversation=?2 AND c.archived=?3 AND (?4 IS NULL OR ifnull(c.workspace,'')=?4)
+        AND typeof(i.content)='blob' AND length(i.content) BETWEEN 1 AND ?5)sql");
+    snapshot.bind(1, runId);
+    snapshot.bind(2, conversationId);
+    snapshot.bind(3, qint64(archived));
+    bindWorkspaceFilter(snapshot, 4, workspace);
+    snapshot.bind(5, maxModelImageBytes);
+    return readImageSnapshot(snapshot);
+}
+
 std::optional<HistoryImage> HistoryStore::imageForRetry(const QString& conversationId, const QString& taskId,
                                                         const QString& model, const QString& endpoint) const
 {
@@ -1686,10 +1710,7 @@ std::optional<HistoryImage> HistoryStore::imageForRetry(const QString& conversat
     snapshot.bind(2, conversationId);
     snapshot.bind(3, model);
     snapshot.bind(4, endpoint);
-    if (!snapshot.next()) return {};
-    HistoryImage image{snapshot.string(0), snapshot.bytes(1), snapshot.string(2), snapshot.bytes(3)};
-    if (!validImageMetadata(image) || !validImageBytes(image) || image.sha256 != digest(image.content)) return {};
-    return image;
+    return readImageSnapshot(snapshot);
 }
 
 bool HistoryStore::requestCancel(const QString& runId)
