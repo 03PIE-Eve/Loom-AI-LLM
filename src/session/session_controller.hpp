@@ -9,6 +9,7 @@
 #include "reminder_controller.hpp"
 #include "scheduled_workflow_connection.hpp"
 #include "catalog.hpp"
+#include "catalog_order.hpp"
 #include "model_dispatch.hpp"
 #include "preset_connection.hpp"
 #include "summary_controller.hpp"
@@ -54,6 +55,9 @@ private:
     void catalog(const CatalogCommand& command);
     void bindCatalog(View* page);
     void setSessionCatalogLayout(const QString& mode, QStringList collapsed);
+    void requestSessionOrder(const QString& mode);
+    void reorderSession(const QString& source, const QString& target, bool before);
+    bool saveCatalogOrder(SessionCatalogOrder order);
     void selectWorkspace(std::optional<QString> workspace);
     void searchHistory(const QString& request, const QString& text);
     void cancelHistorySearch();
@@ -105,6 +109,9 @@ private:
     CatalogFilter filter_;
     QString sessionCatalogMode_ = QStringLiteral("flat");
     QStringList collapsedWorkspaces_;
+    SessionCatalogOrder catalogOrder_;
+    quint64 catalogOrderRequest_ = 0;
+    quint64 catalogOrderScope_ = 0;
     QString draftPreset_;
     QString selectedPreset_;
     QString selectedTitle_, selectedWorkspaceId_;

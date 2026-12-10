@@ -363,7 +363,31 @@ void bindWorkspaceFilter(Statement& statement, int index, const std::optional<QS
 HistoryConversation conversationRecord(const Statement& row)
 {
     return {row.string(0), row.string(1), row.number(2) != 0, row.number(3) != 0,
-            row.string(4), row.string(5), row.string(6)};
+            row.string(4), row.string(5), row.string(6), row.string(7)};
+}
+
+constexpr auto conversationProjection = R"sql(SELECT c.id,c.title,c.pinned,c.archived,c.source_run,
+    c.preferred_preset,c.workspace,source.conversation FROM conversations c
+    LEFT JOIN runs source ON source.id=c.source_run)sql";
+
+// A task row marks the original admission. Inspect its first Run for provenance
+// so retries, copied branch turns and automatic workflow launches cannot take its place.
+constexpr auto conversationRecentOrder = R"sql( ORDER BY c.pinned DESC,coalesce((
+    SELECT max(t.rowid) FROM runs r JOIN tasks t ON t.id=r.task
+    WHERE r.conversation=c.id AND t.mode IN ('direct','agent')
+      AND r.rowid=(SELECT min(first.rowid) FROM runs first WHERE first.task=r.task)
+      AND NOT EXISTS(SELECT 1 FROM events e WHERE e.run=r.id AND e.kind='branch_origin' AND e.update_id IS NULL)
+      AND NOT EXISTS(SELECT 1 FROM scheduled_workflow_run_authority_v1 s WHERE s.run=r.id)
+    ),0) DESC,c.rowid DESC)sql";
+
+QVector<HistoryConversation> readConversationCatalog(Statement& query, const QString& needle = {})
+{
+    QVector<HistoryConversation> result;
+    while (query.next()) {
+        if (needle.isEmpty() || query.string(1).contains(needle, Qt::CaseInsensitive))
+            result.push_back(conversationRecord(query));
+    }
+    return result;
 }
 
 QString matchSnippet(QString text, const QString& needle)
@@ -1594,28 +1618,28 @@ QVector<HistoryConversation> HistoryStore::conversations() const
 
 std::optional<HistoryConversation> HistoryStore::conversation(const QString& id) const
 {
-    Statement query(database_->handle, "SELECT id,title,pinned,archived,source_run,preferred_preset,workspace"
-                                       " FROM conversations WHERE id=?");
+    const auto sql = QByteArray(conversationProjection) + " WHERE c.id=?";
+    Statement query(database_->handle, sql.constData());
     query.bind(1, id);
     return query.next() ? std::optional<HistoryConversation>{conversationRecord(query)} : std::nullopt;
+}
+
+QVector<HistoryConversation> HistoryStore::catalogConversations() const
+{
+    const auto sql = QByteArray(conversationProjection) + conversationRecentOrder;
+    Statement query(database_->handle, sql.constData());
+    return readConversationCatalog(query);
 }
 
 QVector<HistoryConversation> HistoryStore::searchConversations(const QString& title, bool archived,
                                                                std::optional<QString> workspace) const
 {
-    QVector<HistoryConversation> result;
-    Statement query(database_->handle, R"sql(SELECT id,title,pinned,archived,source_run,preferred_preset,workspace
-        FROM conversations WHERE archived=?1 AND (?2 IS NULL OR ifnull(workspace, '')=?2)
-        ORDER BY pinned DESC,rowid DESC)sql");
+    const auto sql = QByteArray(conversationProjection) +
+        " WHERE c.archived=?1 AND (?2 IS NULL OR ifnull(c.workspace, '')=?2)" + conversationRecentOrder;
+    Statement query(database_->handle, sql.constData());
     query.bind(1, qint64(archived));
     bindWorkspaceFilter(query, 2, workspace);
-    const auto needle = title.trimmed();
-    while (query.next()) {
-        const auto label = query.string(1);
-        if (needle.isEmpty() || label.contains(needle, Qt::CaseInsensitive))
-            result.push_back(conversationRecord(query));
-    }
-    return result;
+    return readConversationCatalog(query, title.trimmed());
 }
 
 QVector<HistorySearchHit> HistoryStore::searchMessages(const QString& literal, bool archived,

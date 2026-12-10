@@ -145,6 +145,9 @@ void exerciseScheduledWorkflow()
         check(!store.admitScheduledWorkflow(due, route, first), "scheduled grant displaced an active Run");
         check(store.finish(manual.runId, manual.attemptId, HistoryOutcome::Completed, "Manual result"),
               "could not clear busy conversation");
+        const auto newer = store.submit({neighbor, "newer prompt", "Outside question", "replay", "replay", "local:replay"});
+        check(store.finish(newer.runId, newer.attemptId, HistoryOutcome::Completed, "Outside result"),
+              "could not settle neighbor question");
         check(!store.admitScheduledWorkflow(due, changedRoute, first), "changed model consumed grant");
         const auto accepted = store.admitScheduledWorkflow(due, route, first);
         check(accepted && !accepted->admission.replayed && accepted->input.materials.size() == 1 &&
@@ -152,6 +155,7 @@ void exerciseScheduledWorkflow()
               accepted->input.endpoint == route.endpoint && accepted->input.presetId == "material-workflow",
               "accepted Run did not carry the fixed submission");
         admitted = accepted->admission;
+        check(store.conversations().front().id == neighbor, "Scheduled launch displaced the latest user question");
         check(store.conversation(owner)->preferredPreset == "analysis", "scheduled launch altered the composer default");
         check(store.markScheduledWorkflowDue(due, first), "committed occurrence could not be acknowledged again");
         const auto replay = store.admitScheduledWorkflow(due, route, first);
@@ -324,10 +328,14 @@ void exerciseRecurringWorkflow()
               store.resolveRecurringWorkflow(following, route, false, first + minute).decision == Decision::Wait,
               "recurring admission bypassed owner readiness");
         check(store.finish(ordinary.runId, ordinary.attemptId, HistoryOutcome::Completed, "Prior"), "could not release owner");
+        const auto newer = store.submit({neighbor, "newer prompt", "Outside question", "replay", "replay", "local:replay"});
+        check(store.finish(newer.runId, newer.attemptId, HistoryOutcome::Completed, "Outside result"),
+              "could not settle neighbor question");
         const auto launched = store.resolveRecurringWorkflow(following, route, true, first + minute);
         check(launched.decision == Decision::AckThenDispatch && launched.launch &&
               launched.launch->input.materials.front().content == bytes, "next valid timing did not admit immutable material");
         firstRun = launched.launch->admission;
+        check(store.conversations().front().id == neighbor, "Recurring launch displaced the latest user question");
         check(store.resolveRecurringWorkflow(following, route, true, first + minute).decision == Decision::AckExisting &&
               store.canDispatchScheduledWorkflow(firstRun, route, first + minute), "recurring receipt was not exact-once");
         const auto material = launched.launch->input.materials.front();

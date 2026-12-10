@@ -1,11 +1,14 @@
 #include "session_controller.hpp"
 #include <QApplication>
+#include <QComboBox>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QLineEdit>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSettings>
 #include <QTemporaryDir>
+#include <QTreeWidget>
 #include <iostream>
 #include <stdexcept>
 
@@ -26,6 +29,53 @@ template<class Predicate> static void until(Predicate predicate, const char* why
         QThread::msleep(1);
     }
     check(predicate(), why);
+}
+
+static void catalogOrderRaces()
+{
+    QTemporaryDir history;
+    check(history.isValid(), "ordering fixture directory");
+    QString first, hidden, last;
+    {
+        HistoryStore db(history.path());
+        first = db.createConversation("Visible A");
+        hidden = db.createConversation("Hidden");
+        last = db.createConversation("Visible B");
+    }
+    SessionController controller(history.path());
+    controller.bindTo({});
+    auto page = controller.createPage();
+    auto& view = *static_cast<View*>(page.get());
+    auto* catalog = view.findChild<QTreeWidget*>("loomAiSessions");
+    auto* sort = view.findChild<QComboBox*>("loomAiSessionOrderMode");
+    auto* search = view.findChild<QLineEdit*>("loomAiCatalogSearch");
+    check(catalog && sort && search, "ordering controls");
+    const auto rows = [&] {
+        QStringList result;
+        for (int row = 0; row < catalog->topLevelItemCount(); ++row)
+            result.append(catalog->topLevelItem(row)->data(0, Qt::UserRole).toString());
+        return result;
+    };
+    until([&] { return sort->isEnabled() && rows() == QStringList{last, hidden, first}; }, "initial recent fallback order");
+
+    view.sessionOrderModeRequested("manual");
+    view.sessionOrderModeRequested("recent");
+    // The filter's reply is posted after the Manual request on the same history lane.
+    search->setText("Visible");
+    until([&] { return sort->isEnabled() && rows() == QStringList{last, first}; }, "pending mode and filter replies");
+    QSettings prefs(history.filePath("models.ini"), QSettings::IniFormat);
+    check(sort->currentData() == "recent" && !prefs.contains("catalog/sessionOrdering"),
+          "latest explicit Recent cancels pending Manual without saving a snapshot");
+
+    // The rename takes effect in storage before the move, while the user still sees only A and B.
+    view.renameSessionRequested(hidden, "Visible hidden");
+    view.sessionReorderRequested(first, last, true);
+    until([&] { return sort->isEnabled() && sort->currentData() == "manual" && rows().size() == 3; },
+          "rename and reorder both settle");
+    check(rows() == QStringList{first, hidden, last}, "only rows in the rendered filter swap their prior slots");
+    auto closed = controller.stop();
+    until([&] { return closed.isReady(); }, "ordering fixture retirement");
+    check(closed.tryResult()->hasValue(), "ordering fixture retirement result");
 }
 
 int main(int argc, char** argv)
@@ -88,6 +138,7 @@ int main(int argc, char** argv)
                 if (e.kind == "reference" && e.runId == turns[1].runId) reference = true;
             check(reference, "direct reply references its accepted snapshot");
         }
+        catalogOrderRaces();
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

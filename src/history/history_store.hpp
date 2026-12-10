@@ -24,6 +24,7 @@ struct HistoryConversation {
     QString sourceRunId;
     QString preferredPreset;
     QString workspaceId;
+    QString sourceConversationId;
 };
 
 struct HistoryWorkspace {
@@ -257,6 +258,8 @@ public:
     QString createConversation(const QString& title, const QString& workspaceId = {});
     std::optional<HistoryConversation> conversation(const QString& id) const;
     QVector<HistoryConversation> conversations() const;
+    // Includes archived and unassigned conversations for the complete catalog order.
+    QVector<HistoryConversation> catalogConversations() const;
     // Nullopt selects every workspace; an empty ID selects unassigned conversations.
     QVector<HistoryConversation> searchConversations(const QString& title, bool archived = false,
                                                      std::optional<QString> workspace = {}) const;

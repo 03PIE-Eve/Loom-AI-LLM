@@ -7,26 +7,150 @@
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDrag>
+#include <QDragEnterEvent>
 #include <QGuiApplication>
+#include <QHBoxLayout>
 #include <QHeaderView>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
+#include <QMimeData>
+#include <QPersistentModelIndex>
 #include <QPushButton>
 #include <QScrollBar>
+#include <QShortcut>
 #include <QSignalBlocker>
 #include <QTimer>
 #include <QTreeWidget>
 #include <QUuid>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <functional>
 
 namespace loom::ai::ui {
 namespace {
 
 constexpr int workspaceHeaderRole = Qt::UserRole + 5;
+const auto sessionOrderMime = QStringLiteral("application/x-loom-session-order");
+
+QString sessionId(const QTreeWidgetItem* item)
+{
+    return item ? item->data(0, Qt::UserRole).toString() : QString{};
+}
+
+bool canReorder(const QTreeWidgetItem* source, const QTreeWidgetItem* target)
+{
+    return !sessionId(source).isEmpty() && !sessionId(target).isEmpty() && source != target &&
+        source->parent() == target->parent() && source->data(0, Qt::UserRole + 2).toBool() == target->data(0, Qt::UserRole + 2).toBool();
+}
+
+QTreeWidgetItem* adjacentSession(QTreeWidget* tree, QTreeWidgetItem* source, bool before)
+{
+    if (!source) return nullptr;
+    auto* parent = source->parent() ? source->parent() : tree->invisibleRootItem();
+    auto* neighbor = parent->child(parent->indexOfChild(source) + (before ? -1 : 1));
+    return canReorder(source, neighbor) ? neighbor : nullptr;
+}
+
+class SessionCatalogTree final : public QTreeWidget {
+public:
+    using Reorder = std::function<void(const QString&, const QString&, bool)>;
+
+    SessionCatalogTree(QWidget* parent, Reorder reorder) : QTreeWidget(parent), reorder_(std::move(reorder))
+    {
+        setDragDropMode(QAbstractItemView::InternalMove);
+        setDragDropOverwriteMode(false);
+        setDropIndicatorShown(false);
+    }
+
+protected:
+    QStringList mimeTypes() const override { return {sessionOrderMime}; }
+
+    void startDrag(Qt::DropActions) override
+    {
+        auto* source = currentItem();
+        if (sessionId(source).isEmpty() || !source->isSelected()) return;
+        dragged_ = indexFromItem(source);
+        auto* data = new QMimeData;
+        // The originating tree owns the row identity. The MIME payload never carries session data.
+        data->setData(sessionOrderMime, {});
+        auto* drag = new QDrag(this);
+        drag->setMimeData(data);
+        const QPointer<SessionCatalogTree> alive(this);
+        // The controller commits the move. Qt's default item-view drag would remove the source row.
+        drag->exec(Qt::MoveAction);
+        if (!alive) return;
+        dragged_ = QPersistentModelIndex{};
+        finishDrag();
+    }
+
+    void dragEnterEvent(QDragEnterEvent* event) override
+    {
+        if (ownsDrag(event)) QTreeWidget::dragEnterEvent(event);
+        else event->ignore();
+    }
+
+    void dragMoveEvent(QDragMoveEvent* event) override
+    {
+        if (!ownsDrag(event)) {
+            finishDrag();
+            event->ignore();
+            return;
+        }
+        const bool valid = dropTarget(event->pos());
+        setDropIndicatorShown(valid);
+        QTreeWidget::dragMoveEvent(event);
+        if (!valid) event->ignore();
+        viewport()->update();
+    }
+
+    void dragLeaveEvent(QDragLeaveEvent* event) override
+    {
+        setDropIndicatorShown(false);
+        QTreeWidget::dragLeaveEvent(event);
+    }
+
+    void dropEvent(QDropEvent* event) override
+    {
+        const auto* target = ownsDrag(event) ? dropTarget(event->pos()) : nullptr;
+        finishDrag();
+        if (!target) { event->ignore(); return; }
+
+        const auto source = sessionId(itemFromIndex(dragged_));
+        const auto destination = sessionId(target);
+        const bool before = event->pos().y() < visualItemRect(target).center().y();
+        event->setDropAction(Qt::MoveAction);
+        event->accept();
+        reorder_(source, destination, before);
+    }
+
+private:
+    bool ownsDrag(const QDropEvent* event) const
+    {
+        return dragEnabled() && dragged_.isValid() && event->source() == this &&
+            event->possibleActions().testFlag(Qt::MoveAction) && event->mimeData()->hasFormat(sessionOrderMime);
+    }
+
+    const QTreeWidgetItem* dropTarget(const QPoint& pos) const
+    {
+        const auto* target = itemAt(pos);
+        return canReorder(itemFromIndex(dragged_), target) && visualItemRect(target).contains(pos) ? target : nullptr;
+    }
+
+    void finishDrag()
+    {
+        stopAutoScroll();
+        setState(NoState);
+        setDropIndicatorShown(false);
+        viewport()->update();
+    }
+
+    Reorder reorder_;
+    QPersistentModelIndex dragged_;
+};
 
 bool isDeliverable(const Message& message)
 {
@@ -76,9 +200,28 @@ void WorkbenchView::buildSessionCatalog(QVBoxLayout& layout, QWidget* sidebar)
     sessionCatalogMode_->addItem(tr("平铺"), QStringLiteral("flat"));
     sessionCatalogMode_->addItem(tr("按工作区"), QStringLiteral("workspace"));
     sessionCatalogMode_->addItem(tr("按工作区树"), QStringLiteral("tree"));
-    layout.addWidget(sessionCatalogMode_);
+    sessionOrderMode_ = new QComboBox(sidebar);
+    sessionOrderMode_->setObjectName(QStringLiteral("loomAiSessionOrderMode"));
+    sessionOrderMode_->setAccessibleName(tr("会话排序"));
+    sessionOrderMode_->setToolTip(tr("切回最近提问会重置手动顺序"));
+    sessionOrderMode_->addItem(tr("最近提问"), QStringLiteral("recent"));
+    sessionOrderMode_->addItem(tr("手动排序"), QStringLiteral("manual"));
+    auto* controls = new QHBoxLayout;
+    controls->addWidget(sessionCatalogMode_, 1);
+    controls->addWidget(sessionOrderMode_, 1);
+    layout.addLayout(controls);
+    connect(sessionOrderMode_, QOverload<int>::of(&QComboBox::activated), this, [this](int index) {
+        const auto mode = sessionOrderMode_->itemData(index).toString();
+        {
+            const QSignalBlocker block(sessionOrderMode_);
+            sessionOrderMode_->setCurrentIndex(confirmedSessionOrderIndex_);
+        }
+        if (!mode.isEmpty() && !historyRequired_ && !historyLoading_) emit sessionOrderModeRequested(mode);
+    });
 
-    sessions_ = new QTreeWidget(sidebar);
+    sessions_ = new SessionCatalogTree(sidebar, [this](const QString& source, const QString& target, bool before) {
+        requestSessionReorder(source, target, before);
+    });
     sessions_->setObjectName(QStringLiteral("loomAiSessions"));
     sessions_->setAccessibleName(tr("会话历史"));
     sessions_->setHeaderHidden(true);
@@ -95,6 +238,25 @@ void WorkbenchView::buildSessionCatalog(QVBoxLayout& layout, QWidget* sidebar)
         const auto id = item->data(0, Qt::UserRole).toString();
         if (!id.isEmpty()) emit sessionRequested(id);
     });
+    for (const bool before : {true, false}) {
+        auto* shortcut = new QShortcut(QKeySequence(before ? Qt::ALT | Qt::Key_Up : Qt::ALT | Qt::Key_Down), sessions_);
+        shortcut->setContext(Qt::WidgetShortcut);
+        connect(shortcut, &QShortcut::activated, this, [this, before] {
+            auto* source = sessions_->currentItem();
+            requestSessionReorder(sessionId(source), sessionId(adjacentSession(sessions_, source, before)), before);
+        });
+    }
+    for (const auto key : {QKeySequence(Qt::Key_Menu), QKeySequence(Qt::SHIFT | Qt::Key_F10)}) {
+        auto* shortcut = new QShortcut(key, sessions_);
+        shortcut->setContext(Qt::WidgetShortcut);
+        connect(shortcut, &QShortcut::activated, this, [this] {
+            auto* current = sessions_->currentItem();
+            if (!current) return;
+            sessions_->scrollToItem(current);
+            const auto rect = sessions_->visualItemRect(current);
+            if (rect.isValid()) sessionMenu(rect.center());
+        });
+    }
     connect(sessions_, &QTreeWidget::itemCollapsed, this, [this](QTreeWidgetItem* item) {
         const auto workspace = item->data(0, workspaceHeaderRole);
         if (!workspace.isValid()) return;
@@ -123,6 +285,22 @@ void WorkbenchView::buildSessionCatalog(QVBoxLayout& layout, QWidget* sidebar)
         revealCatalogSession(id);
         emit sessionRequested(id);
     });
+}
+
+void WorkbenchView::setSessionOrderMode(const QString& mode)
+{
+    confirmedSessionOrderIndex_ = qMax(0, sessionOrderMode_->findData(mode));
+    const QSignalBlocker block(sessionOrderMode_);
+    sessionOrderMode_->setCurrentIndex(confirmedSessionOrderIndex_);
+}
+
+void WorkbenchView::requestSessionReorder(const QString& sourceId, const QString& targetId, bool before)
+{
+    if (historyRequired_ || historyLoading_ || sessionCatalogDirty_) return;
+    const auto* source = sessionItems_.value(sourceId);
+    const auto* target = sessionItems_.value(targetId);
+    if (canReorder(source, target) && sessions_->visualItemRect(source).isValid() && sessions_->visualItemRect(target).isValid())
+        emit sessionReorderRequested(sourceId, targetId, before);
 }
 
 void WorkbenchView::setSessionCatalogLayout(const QString& mode, const QStringList& collapsedWorkspaceIds)
@@ -178,6 +356,7 @@ void WorkbenchView::rebuildSessionCatalog()
         }
         const auto addWorkspace = [&](const QString& id, const QString& title) {
             auto* item = new QTreeWidgetItem;
+            item->setFlags(item->flags() & ~Qt::ItemIsDragEnabled);
             item->setData(0, workspaceHeaderRole, id);
             item->setText(0, title);
             item->setToolTip(0, QStringLiteral("<qt>%1</qt>").arg(title.toHtmlEscaped()));
@@ -201,6 +380,7 @@ void WorkbenchView::rebuildSessionCatalog()
     }
     for (const auto& session : catalogSessions_) {
         auto* item = new QTreeWidgetItem;
+        item->setFlags(item->flags() & ~Qt::ItemIsDropEnabled);
         auto* group = workspaceItems.value(session.workspaceId, workspaceItems.value(QString{}));
         if (group) group->addChild(item);
         else sessions_->addTopLevelItem(item);
@@ -294,6 +474,15 @@ void WorkbenchView::sessionMenu(const QPoint& point)
     menu->addAction(archived ? tr("从归档恢复") : tr("归档"), this, [this, id, archived] {
         emit archiveSessionRequested(id, !archived);
     })->setObjectName("loomAiArchive");
+    for (const bool before : {true, false}) {
+        const auto target = sessionId(adjacentSession(sessions_, item, before));
+        auto* action = menu->addAction(before ? tr("上移") : tr("下移"), this, [this, id, target, before] {
+            if (sessionId(adjacentSession(sessions_, sessionItems_.value(id), before)) == target)
+                requestSessionReorder(id, target, before);
+        });
+        action->setObjectName(before ? QStringLiteral("loomAiMoveSessionUp") : QStringLiteral("loomAiMoveSessionDown"));
+        action->setEnabled(!target.isEmpty() && !historyRequired_ && !historyLoading_);
+    }
     appendWorkspaceMoves(*menu, id, item->data(0, Qt::UserRole + 4).toString());
     menu->addAction(tr("复制会话 ID"), this, [this, id] {
         QGuiApplication::clipboard()->setText(id);

@@ -61,12 +61,18 @@ void roundTransactionsAndIsolation()
     check(store.turns(goal.conversationId).size() == 1 && store.goal(goal.conversationId)->admittedRounds == 0,
           "Rejected admission left a run or charge");
     store.finish(normal.runId, normal.attemptId, HistoryOutcome::Completed, "Ordinary reply");
+    const auto neighbor = store.createConversation("Outside goal conversation", workspace);
+    const auto neighborQuestion = ordinary(store, neighbor, "newer prompt");
+    check(store.finish(neighborQuestion.runId, neighborQuestion.attemptId, HistoryOutcome::Completed, "Outside reply"),
+          "Could not settle neighbor question");
 
     auto substitutedObjective = goal;
     substitutedObjective.objective = "Unexpected text for the same revision";
     rejected([&] { run(store, substitutedObjective, true); }, "Admission accepted an altered objective");
 
     const auto first = run(store, goal, true);
+    check(store.searchConversations({}, false, workspace).front().id == neighbor,
+          "Goal round displaced the latest user question");
     check(first.round.runId == first.admission.runId && first.round.number == 1 && first.round.goalId == goal.id &&
           first.previousReports.isEmpty() && store.goal(goal.conversationId)->activeRunId == first.round.runId,
           "First work round did not acquire its own durable identity");

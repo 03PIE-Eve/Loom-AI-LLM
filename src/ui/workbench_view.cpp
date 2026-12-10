@@ -864,7 +864,10 @@ bool WorkbenchView::canSendImage() const
 
 void WorkbenchView::updateControls()
 {
-    sessionCatalogMode_->setEnabled(!historyRequired_ && !historyLoading_);
+    const bool catalogReady = !historyRequired_ && !historyLoading_;
+    sessionCatalogMode_->setEnabled(catalogReady);
+    sessionOrderMode_->setEnabled(catalogReady);
+    sessions_->setDragEnabled(catalogReady);
     updateScheduledWorkflowAction();
     const auto draft = drafts_.value(activeId_);
     const bool attached = draft.hasMaterial();

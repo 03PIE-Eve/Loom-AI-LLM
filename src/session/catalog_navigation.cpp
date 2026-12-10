@@ -32,6 +32,7 @@ void SessionController::bindCatalog(View* page)
     connect(page, &View::newSessionRequested, this, [this] {
         jump_.reset();
         if (filter_.archived) {
+            ++catalogOrderScope_;
             filter_.archived = false;
             cancelHistorySearch();
             page_->setCatalogFilter(filter_.title, false);
@@ -64,6 +65,7 @@ void SessionController::bindCatalog(View* page)
     });
     connect(page, &View::branchRequested, this, [this](const QString& run) { catalog({CatalogAction::Branch, run}); });
     connect(page, &View::catalogFilterRequested, this, [this](const QString& title, bool archived) {
+        if (filter_.archived != archived || filter_.title != title) ++catalogOrderScope_;
         if (filter_.archived != archived) {
             goalAgent_.revoke(selected_);
             revokeWorkspaceSearch();
@@ -81,6 +83,12 @@ void SessionController::bindCatalog(View* page)
     connect(page, &View::sessionCatalogLayoutRequested, this, [this, page](const QString& mode, const QStringList& collapsed) {
         if (page_ == page) setSessionCatalogLayout(mode, collapsed);
     });
+    connect(page, &View::sessionOrderModeRequested, this, [this, page](const QString& mode) {
+        if (page_ == page) requestSessionOrder(mode);
+    });
+    connect(page, &View::sessionReorderRequested, this, [this, page](const QString& source, const QString& target, bool before) {
+        if (page_ == page) reorderSession(source, target, before);
+    });
 }
 
 void SessionController::setSessionCatalogLayout(const QString& mode, QStringList collapsed)
@@ -88,7 +96,9 @@ void SessionController::setSessionCatalogLayout(const QString& mode, QStringList
     if (!open_ || stopping_ || (mode != "flat" && mode != "workspace" && mode != "tree")) return;
     collapsed.removeDuplicates();
     collapsed.sort();
-    if (mode == sessionCatalogMode_ && collapsed == collapsedWorkspaces_) return;
+    const bool groupingChanged = mode != sessionCatalogMode_;
+    if (!groupingChanged && collapsed == collapsedWorkspaces_) return;
+    ++catalogOrderScope_;
     sessionCatalogMode_ = mode;
     collapsedWorkspaces_ = std::move(collapsed);
     if (page_) page_->setSessionCatalogLayout(sessionCatalogMode_, collapsedWorkspaces_);
@@ -97,11 +107,88 @@ void SessionController::setSessionCatalogLayout(const QString& mode, QStringList
     prefs.setValue("catalog/collapsedWorkspaces", collapsedWorkspaces_);
     prefs.sync();
     if (prefs.status() != QSettings::NoError) showError(tr("无法保存会话视图设置。"));
+    if (groupingChanged && catalogOrder_.manual()) render();
+}
+
+bool SessionController::saveCatalogOrder(SessionCatalogOrder order)
+{
+    QSettings prefs(QDir(directory_).filePath("models.ini"), QSettings::IniFormat);
+    if (order.manual()) prefs.setValue("catalog/sessionOrdering", order.settings());
+    else prefs.remove("catalog/sessionOrdering");
+    prefs.sync();
+    if (prefs.status() != QSettings::NoError) {
+        showError(tr("无法保存会话排序。"));
+        return false;
+    }
+    catalogOrder_ = std::move(order);
+    if (page_) page_->setSessionOrderMode(catalogOrder_.mode());
+    return true;
+}
+
+void SessionController::requestSessionOrder(const QString& mode)
+{
+    if (!open_ || stopping_ || (mode != "recent" && mode != "manual")) return;
+    const auto request = ++catalogOrderRequest_;
+    if (mode == QStringLiteral("recent")) {
+        if (catalogOrder_.manual() && saveCatalogOrder({})) render();
+        return;
+    }
+    if (catalogOrder_.manual()) return;
+    lane_.post([this, request](HistoryLane::Storage& db) -> HistoryLane::Delivered {
+        if (!db) return {};
+        const auto catalog = db->catalogConversations();
+        return [this, request, catalog] {
+            if (!open_ || stopping_ || request != catalogOrderRequest_) return;
+            SessionCatalogOrder order;
+            order.startManual(catalog);
+            if (saveCatalogOrder(std::move(order))) render();
+        };
+    }, [this, request](const QString& error) {
+        if (!stopping_ && request == catalogOrderRequest_) showError(error);
+    });
+}
+
+void SessionController::reorderSession(const QString& source, const QString& target, bool before)
+{
+    if (!open_ || !historyReady_ || stopping_ || source.isEmpty() || target.isEmpty() || source == target) return;
+    const auto from = std::find_if(conversations_.cbegin(), conversations_.cend(), [&](const auto& item) { return item.id == source; });
+    if (from == conversations_.cend()) return;
+    const auto flat = sessionCatalogMode_ == "flat";
+    const auto samePartition = [flat, pinned = from->pinned, workspace = from->workspaceId](const auto& item) {
+        return item.pinned == pinned && (flat || item.workspaceId == workspace);
+    };
+    QSet<QString> rendered;
+    for (const auto& item : conversations_)
+        if (samePartition(item)) rendered.insert(item.id);
+    if (!rendered.contains(target)) return;
+    const auto request = catalogOrderRequest_;
+    const auto scopeGeneration = catalogOrderScope_;
+    lane_.post([this, request, scopeGeneration, source, target, before, scope = filter_, flat, page = page_,
+                rendered = std::move(rendered), samePartition]
+               (HistoryLane::Storage& db) -> HistoryLane::Delivered {
+        if (!db) return {};
+        auto visible = db->searchConversations(scope.title, scope.archived, scope.workspace);
+        // A change already queued on the history lane may reveal another row before this query runs.
+        visible.erase(std::remove_if(visible.begin(), visible.end(), [&](const auto& item) {
+            return !rendered.contains(item.id) || !samePartition(item);
+        }), visible.end());
+        const auto catalog = db->catalogConversations();
+        return [this, request, scopeGeneration, source, target, before, flat, page, visible, catalog] {
+            if (!open_ || stopping_ || request != catalogOrderRequest_ || scopeGeneration != catalogOrderScope_ ||
+                !page || page != page_) return;
+            auto order = catalogOrder_;
+            order.startManual(catalog);
+            if (order.move(visible, flat, source, target, before) && saveCatalogOrder(std::move(order))) render();
+        };
+    }, [this, request, scopeGeneration](const QString& error) {
+        if (!stopping_ && request == catalogOrderRequest_ && scopeGeneration == catalogOrderScope_) showError(error);
+    });
 }
 
 void SessionController::selectWorkspace(std::optional<QString> workspace)
 {
     if (stopping_ || !open_ || workspace == filter_.workspace) return;
+    ++catalogOrderScope_;
     goalAgent_.revoke(selected_);
     revokeWorkspaceSearch();
     cancelHistorySearch();
@@ -147,6 +234,10 @@ void SessionController::catalog(const CatalogCommand& command)
         auto created = applyCatalog(*db, command);
         return [this, created, command, origin, scope, archived] {
             if (stopping_) return;
+            if (command.action == CatalogAction::Pin && command.enabled && catalogOrder_.manual()) {
+                auto order = catalogOrder_;
+                if (order.promotePinned(command.id)) saveCatalogOrder(std::move(order));
+            }
             if (command.action == CatalogAction::RemoveWorkspace && collapsedWorkspaces_.contains(command.id)) {
                 auto collapsed = collapsedWorkspaces_;
                 collapsed.removeAll(command.id);
@@ -162,6 +253,7 @@ void SessionController::catalog(const CatalogCommand& command)
                 return;
             }
             if (sameScope && command.action == CatalogAction::Branch) {
+                if (filter_.archived) ++catalogOrderScope_;
                 filter_.archived = false;
                 if (page_) page_->setCatalogFilter(filter_.title, false);
                 load(created);
@@ -240,6 +332,7 @@ void SessionController::openSearchHit(const QString& conversation, const QString
     if (!filter_.title.isEmpty() && std::none_of(conversations_.cbegin(), conversations_.cend(), [&](const auto& item) {
             return item.id == conversation;
         })) {
+        ++catalogOrderScope_;
         filter_.title.clear();
         page_->setCatalogFilter({}, filter_.archived);
     }
