@@ -1,6 +1,7 @@
 #include "session_controller.hpp"
 #include "history_location.hpp"
 #include "local_data_uninstall.hpp"
+#include <loom_ai/agent_context.hpp>
 #include <plugin_runtime/module/qt_plugin.hpp>
 #include <plugin_runtime/ui/commands.hpp>
 #include <plugin_runtime/ui/pages.hpp>
@@ -54,6 +55,13 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     }, {}, {pr::ServiceOutput::of<ModelPort>({modelKey}), pr::ServiceOutput::of<MaterialSourcePort>({materialSourceKey})});
     auto modelChild = root.inject(model);
     if (!modelChild.hasValue()) return pr::Result<void>::failure(modelChild.error());
+
+    pr::Runtime agentContext([session](pr::Context context) {
+        auto port = context.provide<AgentContextPort>({agentContextKey}, session->model());
+        return port.hasValue() ? pr::completedTask() : pr::failedTask(port.error());
+    }, {}, {pr::ServiceOutput::of<AgentContextPort>({agentContextKey})});
+    auto agentContextChild = root.inject(agentContext);
+    if (!agentContextChild.hasValue()) return pr::Result<void>::failure(agentContextChild.error());
 
     pr::Runtime goalModel([session](pr::Context context) {
         auto port = context.provide<GoalModelPort>({goalModelKey}, session->model());

@@ -43,6 +43,9 @@ public:
     void configureHistory(const QString& directory);
     void configureEntry(const std::string& pluginId, const QJsonObject& settings);
     void publishIncompatibleAgent();
+#ifdef LOOM_AI_TEST_AGENT_CONTEXT
+    void publishContextProbeAgent();
+#endif
     void showChat();
     QWidget* chat() const;
     void capture(const QString& path) const;

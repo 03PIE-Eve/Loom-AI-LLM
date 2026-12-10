@@ -318,6 +318,117 @@ bool rejectBeforeTokenizing()
     request.approvedEndpoint = request.config.endpoint;
     return rejected();
 }
+
+enum class AgentPrompt { First, Continuation, Material, Image };
+
+bool agentPromptWire(AgentPrompt scenario)
+{
+    Loopback server;
+    auto request = tokenizerRequest(server);
+    if (!supportsAgentContext(request.config)) return false;
+    QJsonArray messages;
+    for (const auto& message : request.messages)
+        messages.append(QJsonObject{{"role", message.role}, {"content", message.content}});
+    auto question = messages.last().toObject();
+    if (scenario == AgentPrompt::Material) {
+        request.materials.append({"notes.md", "Approved attachment", true});
+        question.insert("content", request.messages.last().content + "\n\n[notes.md]\nApproved attachment");
+    } else if (scenario == AgentPrompt::Image) {
+        const QByteArray bytes = QByteArrayLiteral("\x89PNG\r\n\x1a\nfixture");
+        request.config.imageInputEnabled = true;
+        request.image = ModelImage{bytes, "image/png", request.config.model, request.config.endpoint};
+        question.insert("content", QJsonArray{
+            QJsonObject{{"type", "text"}, {"text", request.messages.last().content}},
+            QJsonObject{{"type", "image_url"}, {"image_url", QJsonObject{
+                {"url", QString::fromLatin1("data:image/png;base64," + bytes.toBase64())}}}}
+        });
+    } else {
+        request.materialIds.append(QStringLiteral("approved-notes"));
+        question.insert("content", request.messages.last().content + "\n\nMaterialId: approved-notes");
+        const QJsonObject schema{{"type", "object"}, {"additionalProperties", false},
+            {"required", QJsonArray{"materialId"}},
+            {"properties", QJsonObject{{"materialId", QJsonObject{{"type", "string"}}}}}};
+        request.tools.append(QJsonObject{{"type", "function"}, {"function", QJsonObject{
+            {"name", "read_material"}, {"description", "Read an approved attachment"}, {"parameters", schema}}}});
+    }
+    messages.replace(messages.size() - 1, question);
+    if (scenario == AgentPrompt::Continuation) {
+        const QJsonObject call{{"id", "verified-1"}, {"type", "function"}, {"function", QJsonObject{
+            {"name", "read_material"}, {"arguments", R"({"materialId":"approved-notes"})"}}}};
+        const QJsonArray calls{call};
+        const QString result = QStringLiteral("Verified result\nSecond line");
+        request.messages.append({"assistant", {}, {}, calls});
+        request.messages.append({"tool", result, "verified-1"});
+        messages.append(QJsonObject{{"role", "assistant"}, {"content", QString{}}, {"tool_calls", calls}});
+        messages.append(QJsonObject{{"role", "tool"}, {"content", result}, {"tool_call_id", "verified-1"}});
+    }
+
+    QJsonObject shared{{"model", request.config.model}, {"messages", messages}};
+    if (!request.tools.isEmpty()) shared.insert("tools", request.tools);
+    std::atomic_bool stop{false};
+    const auto cancelled = [&] { return stop.load(); };
+    const auto reply = [](const Socket& peer, const QByteArray& data, const QByteArray& contentType) {
+        return sendReply(peer, "HTTP/1.1 200 OK\r\nContent-Type: " + contentType + "\r\nContent-Length: " +
+                         QByteArray::number(data.size()) + "\r\nConnection: close\r\n\r\n" + data);
+    };
+    auto measuring = std::async(std::launch::async, [&] { return measureAgentContext(request, cancelled); });
+    const auto tokenizer = server.acceptRequest();
+    const auto measured = receiveRequest(tokenizer);
+    auto expectedMeasured = shared;
+    expectedMeasured.insert("add_generation_prompt", true);
+    expectedMeasured.insert("return_token_strs", false);
+    if (!measured.headers.startsWith("POST /tokenize HTTP/") || measured.body != expectedMeasured ||
+        !reply(tokenizer, R"({"count":342,"max_model_len":4096})", "application/json")) {
+        stop.store(true);
+        return false;
+    }
+    const auto budget = measuring.get();
+    if (!budget || budget->promptTokens != 342 || budget->contextLimit != 4096) return false;
+
+    auto generating = std::async(std::launch::async, [&] { return runModel(request, cancelled, {}); });
+    const auto gen = server.acceptRequest();
+    const auto generated = receiveRequest(gen);
+    auto expectedGenerated = shared;
+    expectedGenerated.insert("stream", true);
+    expectedGenerated.insert("stream_options", QJsonObject{{"include_usage", true}});
+    const QByteArray frames = "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n"
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":342,\"completion_tokens\":1,\"total_tokens\":343}}\n\n"
+        "data: [DONE]\n\n";
+    // vLLM Chat adds the generation prompt by default; the sibling tokenizer is explicit.
+    if (!generated.headers.startsWith("POST /v1/chat/completions HTTP/") || generated.body != expectedGenerated ||
+        !reply(gen, frames, "text/event-stream")) {
+        stop.store(true);
+        return false;
+    }
+    const auto answer = generating.get();
+    return answer.status == ModelStatus::Completed && answer.usage && answer.usage->inputTokens == budget->promptTokens;
+}
+
+bool rejectAgentBeforeTokenizing()
+{
+    Loopback server;
+    auto request = tokenizerRequest(server);
+    if (!supportsAgentContext(request.config)) return false;
+    const auto rejected = [&] { return !measureAgentContext(request, {}) && !server.hasConnection(0); };
+    request.approvedEndpoint = QUrl{};
+    if (!rejected()) return false;
+    request.approvedEndpoint = request.config.endpoint;
+    request.materials.append({"unapproved.md", "Private source", false});
+    if (!rejected()) return false;
+    request.materials.clear();
+    request.messages.append({"tool", "Unbound tool result"});
+    if (!rejected()) return false;
+    request.messages.removeLast();
+    request.tools.append(QJsonObject{{"description", QString(1024 * 1024, 'x')}});
+    if (!rejected()) return false;
+    request.tools = {};
+    request.config.provider = ModelProvider::Replay;
+    if (supportsAgentContext(request.config) || !rejected()) return false;
+    request.config.provider = ModelProvider::Vllm;
+    request.config.endpoint = server.endpoint(QStringLiteral("/proxy/v1/chat/completions"));
+    request.approvedEndpoint = request.config.endpoint;
+    return !supportsAgentContext(request.config) && rejected();
+}
 }
 
 int main(int argc, char** argv)
@@ -333,7 +444,10 @@ int main(int argc, char** argv)
         measure(R"({"count":26,"max_model_len":4096})", 0, TokenizerCase::Reject, TokenizerInput::Image) &&
         measure(R"({"count":2.75,"max_model_len":4096})") &&
         measure(R"({"count":26,"max_model_len":"4096"})") && measure(R"({"count":26})") &&
-        measure({}, 0, TokenizerCase::Cancel) && measure({}, 0, TokenizerCase::Timeout) && rejectBeforeTokenizing();
+        measure(R"({"count":2147483648,"max_model_len":4096})") && measure(R"({"count":26,"max_model_len":true})") &&
+        measure({}, 0, TokenizerCase::Cancel) && measure({}, 0, TokenizerCase::Timeout) && rejectBeforeTokenizing() &&
+        agentPromptWire(AgentPrompt::First) && agentPromptWire(AgentPrompt::Continuation) &&
+        agentPromptWire(AgentPrompt::Material) && agentPromptWire(AgentPrompt::Image) && rejectAgentBeforeTokenizing();
     WSACleanup();
     return ok ? 0 : 1;
 }

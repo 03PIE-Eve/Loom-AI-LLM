@@ -23,7 +23,7 @@ template<class T> static void wait(T ready)
     CHECK(ready());
 }
 
-static void materials(bool allow)
+static void materials(bool allow, bool measureContinuation = false)
 {
     const QByteArray bytes("snapshot body");
     Material mat{"M", "readme.md", bytes, QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex()};
@@ -35,6 +35,7 @@ static void materials(bool allow)
     QJsonObject function{{"name", "read_material"}, {"arguments", "{\"materialId\":\"M\"}"}};
     QJsonObject call{{"type", "function"}, {"id","call-1"}, {"function",function}};
     std::atomic<int> invoked{0};
+    std::atomic<int> measured{0};
     // An in-memory provider records exactly what the remote transport would see.
     ModelDispatch dispatch([&](const ModelRequest& req, const Cancelled&, const TextDelta& delta) -> ModelResult {
         ++invoked;
@@ -42,8 +43,14 @@ static void materials(bool allow)
         if (req.messages.last().content != "snapshot body") return {ModelStatus::Failed, "Wrong material"};
         delta("report");
         return {ModelStatus::Completed, {}, "report", {}};
+    }, [&](const ModelRequest& req, const Cancelled&) -> std::optional<ModelTokenBudget> {
+        ++measured;
+        CHECK(req.materialIds == QStringList{"M"} && req.messages.size() == 3);
+        CHECK(req.messages.at(0).content == "analyze" && req.messages.at(1).toolCalls == QJsonArray{call});
+        CHECK(req.messages.at(2).role == "tool" && req.messages.at(2).toolCallId == "call-1" && req.messages.at(2).content == "snapshot body");
+        return ModelTokenBudget{14, 128};
     }, nullptr);
-    dispatch.admit("run", baseline, {mat}, allow ? QSet<QString>{"M"} : QSet<QString>{}, {});
+    dispatch.admit("run", baseline, {mat}, allow ? QSet<QString>{"M"} : QSet<QString>{}, {}, {}, {}, {}, {}, true);
     ModelStep step{"run", {}, {{"read_material", "g1", {{"name", "read_material"}}}}, {}, {}};
     auto output = std::make_shared<ModelReply>();
     auto spoof = step;
@@ -86,9 +93,19 @@ static void materials(bool allow)
     forged = step; forged.referencedMaterials.clear();
     CHECK(!dispatch.generate(forged, {}, output).tryResult()->hasValue() && invoked == 1);
     bool owner = false;
-    task = dispatch.generate(step, [&](const QString& part) {
+    const auto delta = [&](const QString& part) {
         owner = QThread::currentThread() == dispatch.thread() && part == "report";
-    }, output);
+    };
+    if (measureContinuation) {
+        auto budget = std::make_shared<AgentContextMeasurement>();
+        CHECK(!dispatch.measure(forged, 0, budget).tryResult()->hasValue() && measured == 0);
+        auto measurement = dispatch.measure(step, 0, budget);
+        wait([&] { return measurement.isReady(); });
+        CHECK(measurement.tryResult()->hasValue() && budget->promptTokens == 14 && !budget->preparedCall.isEmpty() && measured == 1);
+        task = dispatch.generateMeasured("run", budget->preparedCall, {}, delta, output);
+    } else {
+        task = dispatch.generate(step, delta, output);
+    }
     wait([&] { return task.isReady(); });
     CHECK(task.tryResult()->hasValue() == allow);
     CHECK(invoked == (allow ? 2 : 1));
@@ -197,10 +214,154 @@ static void plans()
     CHECK(!plan("tool-history"));
 }
 
+static void contextMeasurements()
+{
+    ModelRequest baseline;
+    baseline.config = {ModelProvider::Vllm, "measured", defaultVllmEndpoint()};
+    baseline.approvedEndpoint = baseline.config.endpoint;
+    baseline.messages = {{"user", "approved summary"}, {"user", "oldest question"}, {"assistant", "oldest answer"},
+                         {"user", "latest question"}, {"assistant", "latest answer"}, {"user", "current question"}};
+    std::atomic<int> measured{0}, generated{0}, promptTokens{63};
+    std::atomic<bool> hold{false};
+    const auto contents = [](const ModelRequest& request) {
+        QStringList all;
+        for (const auto& m : request.messages) all.append(m.content);
+        return all;
+    };
+    const auto expected = QStringList{"approved summary", "latest question", "latest answer", "current question"};
+    ModelDispatch dispatch([&](const ModelRequest& request, const Cancelled&, const TextDelta&) {
+        ++generated;
+        if (request.config.provider == ModelProvider::Vllm) {
+            CHECK(contents(request) == expected && request.config.model == "measured");
+            CHECK(request.tools.size() == 1);
+        }
+        return ModelResult{ModelStatus::Completed, {}, "answered", {}};
+    }, [&](const ModelRequest& request, const Cancelled& cancelled) -> std::optional<ModelTokenBudget> {
+        ++measured;
+        CHECK(contents(request) == expected && request.approvedEndpoint == baseline.approvedEndpoint && request.tools.size() == 1);
+        while (hold && !cancelled()) QThread::msleep(1);
+        if (cancelled() || !promptTokens) return {};
+        return ModelTokenBudget{promptTokens, 64};
+    }, nullptr);
+
+    auto measuredResult = std::make_shared<AgentContextMeasurement>();
+    auto answer = std::make_shared<ModelReply>();
+    ModelStep step{"active", {}, {{"sample", "generation", {{"name", "sample"}}}}};
+    dispatch.admit("direct", baseline, {}, {}, {});
+    CHECK(!dispatch.measure({"direct"}, 0, measuredResult).tryResult()->hasValue() && measured == 0);
+    dispatch.admit(step.runId, baseline, {}, {}, {}, {}, {}, {}, {}, true);
+    const auto finishMeasure = [&] {
+        auto task = dispatch.measure(step, 1, measuredResult);
+        wait([&] { return task.isReady(); });
+        return task.tryResult()->hasValue();
+    };
+    CHECK(!dispatch.measure(step, 2, measuredResult).tryResult()->hasValue() && measured == 0);
+    CHECK(finishMeasure() && measuredResult->supported && measuredResult->promptTokens == 63 && measuredResult->contextLimit == 64);
+    CHECK(measuredResult->availableOmissions == 1 && !measuredResult->preparedCall.isEmpty() && generated == 0);
+    const auto previous = measuredResult->preparedCall;
+    CHECK(finishMeasure() && measuredResult->preparedCall != previous);
+    CHECK(!dispatch.generateMeasured(step.runId, previous, {}, {}, answer).tryResult()->hasValue());
+    CHECK(!dispatch.generateMeasured("other", measuredResult->preparedCall, {}, {}, answer).tryResult()->hasValue());
+    auto successful = dispatch.generateMeasured(step.runId, measuredResult->preparedCall, {}, {}, answer);
+    wait([&] { return successful.isReady(); });
+    CHECK(successful.tryResult()->hasValue() && answer->text == "answered" && generated == 1);
+    CHECK(!dispatch.generateMeasured(step.runId, measuredResult->preparedCall, {}, {}, answer).tryResult()->hasValue());
+    CHECK(dispatch.usage(step.runId).completedCalls == 1 && measured == 2);
+
+    step.runId = "at-limit";
+    dispatch.admit(step.runId, baseline, {}, {}, {}, {}, {}, {}, {}, true);
+    promptTokens = 64;
+    CHECK(finishMeasure() && measuredResult->supported && measuredResult->promptTokens == 64 && measuredResult->preparedCall.isEmpty());
+    CHECK(!dispatch.generate(step, {}, answer).tryResult()->hasValue() && generated == 1);
+    promptTokens = 0;
+    CHECK(!finishMeasure() && measuredResult->preparedCall.isEmpty());
+
+    step.runId = "in-flight";
+    dispatch.admit(step.runId, baseline, {}, {}, {}, {}, {}, {}, {}, true);
+    const int started = measured;
+    hold = true;
+    auto cancelled = dispatch.measure(step, 1, measuredResult);
+    wait([&] { return measured > started; });
+    dispatch.invalidateContextMeasurements();
+    hold = false;
+    wait([&] { return cancelled.isReady(); });
+    CHECK(cancelled.tryResult()->error().code == pr::ErrorCode::OperationCancelled && measuredResult->preparedCall.isEmpty());
+    CHECK(dispatch.measure(step, 1, measuredResult).tryResult()->error().code == pr::ErrorCode::OperationCancelled);
+    CHECK(!dispatch.generate(step, {}, answer).tryResult()->hasValue());
+
+    step.runId = "fresh-generation";
+    dispatch.admit(step.runId, baseline, {}, {}, {}, {}, {}, {}, {}, true);
+    promptTokens = 42;
+    CHECK(finishMeasure() && !measuredResult->preparedCall.isEmpty());
+    dispatch.invalidateContextMeasurements();
+    CHECK(!dispatch.generateMeasured(step.runId, measuredResult->preparedCall, {}, {}, answer).tryResult()->hasValue());
+
+    step.runId = "cancelled-step";
+    pr::CancellationSource stepStop;
+    step.cancel = stepStop.token();
+    dispatch.admit(step.runId, baseline, {}, {}, {}, {}, {}, {}, {}, true);
+    CHECK(finishMeasure() && !measuredResult->preparedCall.isEmpty());
+    stepStop.requestCancel();
+    CHECK(dispatch.generateMeasured(step.runId, measuredResult->preparedCall, {}, {}, answer).tryResult()->error().code ==
+          pr::ErrorCode::OperationCancelled);
+    CHECK(!dispatch.generateMeasured(step.runId, measuredResult->preparedCall, {}, {}, answer).tryResult()->hasValue());
+
+    const int lastMeasured = measured;
+    baseline.config.provider = ModelProvider::Replay;
+    dispatch.admit("replay", baseline, {}, {}, {}, {}, {}, {}, {}, true);
+    CHECK(dispatch.measure({"replay"}, 0, measuredResult).tryResult()->hasValue() && !measuredResult->supported && measured == lastMeasured);
+    auto replay = dispatch.generate({"replay"}, {}, answer);
+    wait([&] { return replay.isReady(); });
+    CHECK(replay.tryResult()->hasValue() && generated == 2);
+}
+
+static void contextWorkspaceScope()
+{
+    ModelRequest baseline;
+    baseline.config = {ModelProvider::Vllm, "measured", defaultVllmEndpoint()};
+    baseline.approvedEndpoint = baseline.config.endpoint;
+    baseline.messages = {{"user", "find files"}};
+    const auto tool = workspaceQueryToolDescription(WorkspaceQueryKind::Glob, "scope-generation");
+    std::atomic<int> generated{0};
+    bool scopeCurrent = true;
+    const auto assertRequest = [&](const ModelRequest& request) {
+        CHECK(request.messages.size() == 2 && request.messages.front().content.contains("path glob"));
+        CHECK(request.messages.back().content == "find files" && request.tools.size() == 1);
+        CHECK(request.tools.first().toObject().value("function").toObject() == tool.function);
+    };
+    ModelDispatch dispatch([&](const ModelRequest& request, const Cancelled&, const TextDelta&) {
+        assertRequest(request);
+        ++generated;
+        return ModelResult{ModelStatus::Completed, {}, "no query needed", {}};
+    }, [&](const ModelRequest& request, const Cancelled&) -> std::optional<ModelTokenBudget> {
+        assertRequest(request);
+        return ModelTokenBudget{23, 128};
+    }, nullptr);
+    CHECK(dispatch.admitWorkspaceSearch("search", baseline, {"workspace", {"D:/test", "root-identity"}, {}}, {},
+                                       [&] { return scopeCurrent; }, [] { return true; }));
+    auto budget = std::make_shared<AgentContextMeasurement>();
+    const ModelStep step{"search", {}, {tool}};
+    auto measure = [&] {
+        auto pending = dispatch.measure(step, 0, budget);
+        wait([&] { return pending.isReady(); });
+        CHECK(pending.tryResult()->hasValue() && !budget->preparedCall.isEmpty());
+    };
+    measure();
+    scopeCurrent = false;
+    auto answer = std::make_shared<ModelReply>();
+    CHECK(dispatch.generateMeasured("search", budget->preparedCall, {}, {}, answer).tryResult()->error().code ==
+          pr::ErrorCode::OperationCancelled && generated == 0);
+    scopeCurrent = true;
+    measure(); // Measuring and discarding the first result must leave the search stage offered.
+    auto pending = dispatch.generateMeasured("search", budget->preparedCall, {}, {}, answer);
+    wait([&] { return pending.isReady(); });
+    CHECK(pending.tryResult()->hasValue() && generated == 1);
+}
+
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
-    try { materials(false); materials(true); concurrent(); sourceBoundaries(); plans(); }
+    try { materials(false); materials(true); materials(true, true); concurrent(); sourceBoundaries(); plans(); contextMeasurements(); contextWorkspaceScope(); }
     catch (const std::exception& ex) { qCritical() << ex.what(); return 1; }
     return 0;
 }

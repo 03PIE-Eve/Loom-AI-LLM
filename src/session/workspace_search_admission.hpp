@@ -28,6 +28,7 @@ public:
 
     bool current() const;
     bool omitOptionalReadOffer() const;
+    bool canBeginModelCall(const QVector<ports::ToolDescription>&, bool followup) const;
     bool beginModelCall(const QVector<ports::ToolDescription>&, bool followup);
     void finishModelCall(const QJsonArray& calls);
     bool validResponse(const QJsonArray& calls) const;

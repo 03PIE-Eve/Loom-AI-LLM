@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cmath>
+#include <limits>
 #include <memory>
 #include <string>
 
@@ -243,26 +245,31 @@ ModelResult detail::streamVllm(const QUrl& endpoint, QByteArray body, const Canc
     return stream.result();
 }
 
-std::optional<ModelTokenBudget> measureLocalContext(const ModelRequest& request, const Cancelled& stopped)
+bool supportsAgentContext(const ModelConfig& config)
+{
+    return config.provider == ModelProvider::Vllm && !config.model.trimmed().isEmpty() &&
+           isLocalModelEndpoint(config.endpoint) && config.endpoint.path(QUrl::FullyEncoded) == "/v1/chat/completions";
+}
+
+namespace {
+int positiveTokenCount(const QJsonValue& value)
+{
+    const auto number = value.toDouble();
+    if (number < 1 || number > (std::numeric_limits<int>::max)() || std::trunc(number) != number) return 0;
+    return static_cast<int>(number);
+}
+
+std::optional<ModelTokenBudget> tokenize(const ModelRequest& request, const Cancelled& stopped)
 {
     const auto& config = request.config;
-    if ((stopped && stopped()) || config.provider != ModelProvider::Vllm ||
-        config.endpoint.path(QUrl::FullyEncoded) != "/v1/chat/completions" ||
-        (request.output != ModelOutput::Text && request.output != ModelOutput::ContextSummary) ||
-        request.messages.isEmpty() || request.messages.last().role != "user" || request.materials.size() > 1 ||
-        !request.materialIds.isEmpty() || !request.tools.isEmpty())
-        return std::nullopt;
-
-    for (const auto& message : request.messages) {
-        if (message.role == "tool" ||
-            !message.toolCallId.isEmpty() || !message.toolCalls.isEmpty())
-            return std::nullopt;
-    }
+    if (!supportsAgentContext(config)) return {};
     QString error;
     const auto messages = detail::serializeChatMessages(request, error);
     if (!messages) return std::nullopt;
-    const QJsonObject payload{{"model", config.model}, {"messages", *messages},
-                              {"add_generation_prompt", true}, {"return_token_strs", false}};
+    auto payload = detail::vllmPrompt(request, *messages);
+    // Chat Completions defaults to true, while the tokenizer needs the same setting explicitly.
+    payload.insert("add_generation_prompt", true);
+    payload.insert("return_token_strs", false);
     auto body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
     constexpr int maxTextRequestBytes = 1024 * 1024;
     constexpr auto maxAttachedRequestBytes = maxTextRequestBytes + 4 * ((maxModelImageBytes + 2) / 3);
@@ -279,10 +286,29 @@ std::optional<ModelTokenBudget> measureLocalContext(const ModelRequest& request,
     constexpr int maxResponseBytes = 1024 * 1024;
     if (transfer.readBody(response, maxResponseBytes) || (stopped && stopped())) return std::nullopt;
     const auto data = QJsonDocument::fromJson(response).object();
-    const auto count = data.value("count").toInt();
-    const auto limit = data.value("max_model_len").toInt();
+    const auto count = positiveTokenCount(data.value("count"));
+    const auto limit = positiveTokenCount(data.value("max_model_len"));
     if (count <= 0 || limit <= 0) return std::nullopt;
     return ModelTokenBudget{count, limit};
+}
+}
+
+std::optional<ModelTokenBudget> measureLocalContext(const ModelRequest& request, const Cancelled& stopped)
+{
+    if ((stopped && stopped()) || (request.output != ModelOutput::Text && request.output != ModelOutput::ContextSummary) ||
+        request.messages.isEmpty() || request.messages.last().role != "user" || request.materials.size() > 1 ||
+        !request.materialIds.isEmpty() || !request.tools.isEmpty()) return {};
+
+    for (const auto& message : request.messages)
+        if (message.role == "tool" || !message.toolCallId.isEmpty() || !message.toolCalls.isEmpty()) return {};
+    return tokenize(request, stopped);
+}
+
+std::optional<ModelTokenBudget> measureAgentContext(const ModelRequest& request, const Cancelled& stopped)
+{
+    if ((stopped && stopped()) || request.output != ModelOutput::Text || request.messages.isEmpty() ||
+        (request.messages.last().role != "user" && request.messages.last().role != "tool")) return {};
+    return tokenize(request, stopped);
 }
 
 QUrl modelCatalogEndpoint(const QUrl& chatEndpoint)

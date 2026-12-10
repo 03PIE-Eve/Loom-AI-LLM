@@ -1,4 +1,7 @@
 #include "installed_chat.hpp"
+#ifdef LOOM_AI_TEST_AGENT_CONTEXT
+#include "installed_agent_context.hpp"
+#endif
 #include "installed_auto_compaction.hpp"
 #include "installed_auto_title.hpp"
 #include "installed_indexed_history.hpp"
@@ -1414,6 +1417,11 @@ int main(int argc, char** argv)
                                           "session-order-reopen", "session-order-reset"};
             const QStringList directoryReferencePhases{"directory-reference-init", "directory-reference-reopen",
                                                        "directory-reference-replaced-root"};
+#ifdef LOOM_AI_TEST_AGENT_CONTEXT
+            const QStringList agentContextPhases{"agent-context-measured", "agent-context-fallback"};
+#else
+            const QStringList agentContextPhases;
+#endif
             const QStringList reminderPhases{"reminder-init", "reminder-init-other", "reminder-create", "reminder-check-other",
                                             "reminder-deliver", "reminder-reopen", "calendar-old", "calendar-create",
                                             "calendar-reopen", "calendar-deliver", "calendar-final", "reminder-init-management",
@@ -1422,6 +1430,7 @@ int main(int argc, char** argv)
                                              "legacy-agent-workspace-artifact", "restore-agent-workspace-artifact"};
             verify(live.isEmpty() || compactionPhases.contains(live) || titlePhases.contains(live) || indexedHistoryPhases.contains(live) ||
                 catalogPhases.contains(live) || orderPhases.contains(live) || directoryReferencePhases.contains(live) ||
+                agentContextPhases.contains(live) ||
                 artifactPhases.contains(live) || workflowPhases.contains(live) || scheduledPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
@@ -1501,6 +1510,12 @@ int main(int argc, char** argv)
             if (directoryReferencePhases.contains(live)) {
                 const auto shared = qEnvironmentVariable("LOOM_AI_DIRECTORY_REFERENCE_TRIAL");
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated directory-reference trial");
+                child(arguments, live, shared);
+                return 0;
+            }
+            if (agentContextPhases.contains(live)) {
+                const auto shared = qEnvironmentVariable("LOOM_AI_AGENT_CONTEXT_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated Agent context trial");
                 child(arguments, live, shared);
                 return 0;
             }
@@ -1869,6 +1884,19 @@ int main(int argc, char** argv)
                                                 root, input.evidence, phase);
             host.close();
         }
+#ifdef LOOM_AI_TEST_AGENT_CONTEXT
+        else if (phase.startsWith("agent-context-")) {
+            const bool fallback = phase == "agent-context-fallback";
+            const QDir site(QDir(root).filePath(fallback ? "fallback" : "measured"));
+            InstalledHost host(input.runtime, site.filePath("workspace"));
+            install(host, input.llmPackage, llm);
+            if (!fallback) install(host, input.materialPackage, materials);
+            host.configureHistory(prepareHistory(site, fallback ? "replay" : "vllm"));
+            host.showChat();
+            exerciseInstalledAgentContext(host, site.filePath("agent-context-fixture.md"), fallback);
+            host.close();
+        }
+#endif
         else if (phase == QStringLiteral("live-summary")) exerciseLiveSummary(input, root);
         else if (phase == QStringLiteral("reopen-summary")) exerciseSummaryReopen(input, root);
         else throw std::runtime_error("unknown integration phase");
