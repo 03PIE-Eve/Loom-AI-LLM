@@ -1,5 +1,6 @@
 #include "session_controller.hpp"
 #include "history_location.hpp"
+#include "local_data_uninstall.hpp"
 #include <plugin_runtime/module/qt_plugin.hpp>
 #include <plugin_runtime/ui/commands.hpp>
 #include <plugin_runtime/ui/pages.hpp>
@@ -218,11 +219,11 @@ public:
         auto history = doc.object().value("historyDir");
         if (!doc.isObject() || (!history.isUndefined() && (!history.isString() || !QDir::isAbsolutePath(history.toString()))))
             return pr::failedTask(pr::makeError(pr::ErrorCode::ConfigInvalid, "historyDir must be an absolute directory"));
+        const auto profile = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
         const auto location = history.isUndefined()
-            ? loom_ai::defaultHistoryLocation(QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation),
-                                             QCoreApplication::arguments())
+            ? loom_ai::defaultHistoryLocation(profile, QCoreApplication::arguments())
             : loom_ai::HistoryLocation{history.toString(), {}};
-        auto session = std::make_shared<SessionController>(location.directory, nullptr, location.choiceFile);
+        auto session = std::make_shared<SessionController>(location.directory, nullptr, location.choiceFile, profile);
         scheduler_ = std::make_shared<pr::qt::QtScheduler>(this);
         auto lifetime = ctx.effect([session](pr::EffectSetupContext setup) {
             session->bindTo(setup.cancellation());
@@ -241,13 +242,20 @@ private:
     std::shared_ptr<pr::qt::QtScheduler> scheduler_;
 };
 
-class LlmFactory final : public QObject, public pr::module::IQtPluginV1 {
+class LlmFactory final : public QObject, public pr::module::IQtPluginV1, public pr::module::IQtPluginDataUninstallV1 {
     Q_OBJECT
     Q_PLUGIN_METADATA(IID "org.pluginruntime.IQtPluginV1/1.0" FILE "plugin_runtime_plugin_metadata.json")
-    Q_INTERFACES(plugin_runtime::module::IQtPluginV1)
+    Q_INTERFACES(plugin_runtime::module::IQtPluginV1 plugin_runtime::module::IQtPluginDataUninstallV1)
 public:
     QStringList pluginIds() const override { return {QStringLiteral(PLUGIN_RUNTIME_QT_UI_PLUGIN_ID)}; }
     QObject* create(const QString& id) override
     { return id == QStringLiteral(PLUGIN_RUNTIME_QT_UI_PLUGIN_ID) ? new LlmInstance : nullptr; }
+    pr::Result<void> deleteLocalData(const QString& pluginId, const QStringList& configurations) override
+    {
+        if (pluginId != QStringLiteral(PLUGIN_RUNTIME_QT_UI_PLUGIN_ID))
+            return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::ConfigInvalid, "Wrong plugin ID for AI data removal"));
+        const auto profile = QStandardPaths::writableLocation(QStandardPaths::AppLocalDataLocation);
+        return loom_ai::deleteLlmLocalData(profile, configurations, true);
+    }
 };
 #include "plugin.moc"
