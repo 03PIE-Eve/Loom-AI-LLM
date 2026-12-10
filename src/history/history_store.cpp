@@ -1593,11 +1593,26 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
 }
 
 std::optional<QVector<ContextSummaryTurn>> contextTextTurns(const QVector<HistoryTurn>& history,
-                                                           const HistorySubmission& input, bool allowAttachedHistoryText)
+                                                           const HistorySubmission& input, bool allowAttachedHistoryText,
+                                                           bool allowCurrentAttachment)
 {
     if (input.mode != "direct" || !localModelRouteValid({input.provider, input.model, input.endpoint}) ||
-        input.image || !input.materials.isEmpty() || input.reviewFiles)
+        input.reviewFiles)
         return {};
+    if (input.image || !input.materials.isEmpty()) {
+        if (!allowCurrentAttachment || QUrl(input.endpoint).path(QUrl::FullyEncoded) != "/v1/chat/completions")
+            return {};
+        if (input.image) {
+            const auto& image = *input.image;
+            if (!input.materials.isEmpty() || !validImageMetadata(image) || !validImageBytes(image) ||
+                (!image.sha256.isEmpty() && image.sha256 != digest(image.content)))
+                return {};
+        } else {
+            const auto& material = input.materials.first();
+            if (input.materials.size() != 1 || !material.allowModelSend || material.approvedEndpoint != input.endpoint)
+                return {};
+        }
+    }
     QVector<ContextSummaryTurn> turns;
     for (const auto& turn : history) {
         if (turn.status != "completed" || turn.mode == "goal") continue;
@@ -1609,6 +1624,11 @@ std::optional<QVector<ContextSummaryTurn>> contextTextTurns(const QVector<Histor
         turns.append({turn.runId, turn.prompt, turn.text});
     }
     return turns;
+}
+
+QByteArray contextCompactionInputDigest(const HistorySubmission& input)
+{
+    return fingerprint(input);
 }
 
 HistoryAdmission HistoryStore::submit(const HistorySubmission& input, const std::optional<HistorySummaryUpdate>& summary,
@@ -1647,7 +1667,11 @@ HistoryAdmission HistoryStore::submit(const HistorySubmission& input, const std:
     const auto admitted = submitInConversation(db, input, conversation, hash);
     if (!admitted.replayed && summary) {
         const auto& replacement = summary->replacement;
-        const auto turns = contextTextTurns(this->turns(conversation), input, summary->allowAttachedHistoryText);
+        const bool hasCurrentInputDigest = !summary->currentInputDigest.isEmpty();
+        require(!hasCurrentInputDigest || summary->currentInputDigest == hash,
+                "The message or attachment changed during automatic context preparation. Please try again.");
+        const auto turns = contextTextTurns(this->turns(conversation), input, summary->allowAttachedHistoryText,
+                                            hasCurrentInputDigest);
         require(input.conversationId == conversation && replacement.conversationId == conversation &&
                 replacement.model == input.model && replacement.endpoint == input.endpoint &&
                 activeSummary(conversation) == summary->expected && turns &&

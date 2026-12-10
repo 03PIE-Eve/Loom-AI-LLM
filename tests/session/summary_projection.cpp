@@ -55,7 +55,7 @@ void compactionRejectsUnapprovedText()
     const HistorySummary changed{"chat", "run", "authorized summary", {}, "model", "invalid digest"};
     auto approved = summaryContextMessages(turns, 1, changed.text);
     const auto rejects = [&](const std::optional<HistorySummary>& summary) {
-        const auto result = compactContext(input, turns, summary, approved, true, [] { return false; });
+        const auto result = compactContext(input, turns, summary, approved, true, false, [] { return false; });
         require(result.error.contains(QStringLiteral("待发送的历史已变化")) && !result.summary &&
                 result.previous.isEmpty(), "compaction tried to measure a different scope from the approved messages");
     };

@@ -66,6 +66,9 @@ private:
     void submit(const QString& text, const QString& path, bool upload, bool agentMode, const QString& submissionId,
                 const QString& presetId, bool image = false, const QByteArray& sourceSha256 = {});
     void admit(std::shared_ptr<Run> run, const QString& path, bool upload, const QString& retryTask = {});
+    static void captureAdmissionInput(HistoryStore&, Run&, const QString& path, bool upload);
+    bool compactionCurrent(const Run&) const;
+    void startCompaction(const std::shared_ptr<Run>&, QVector<ContextSummaryTurn>);
     void pollCompaction(const std::shared_ptr<Run>&);
     void commitAdmission(std::shared_ptr<Run> run, const QString& path, bool upload, const QString& retryTask);
     void rejectAdmission(const QString& before, const QString& token, const QString& reason);

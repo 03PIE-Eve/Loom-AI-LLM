@@ -246,26 +246,28 @@ ModelResult detail::streamVllm(const QUrl& endpoint, QByteArray body, const Canc
 std::optional<ModelTokenBudget> measureLocalContext(const ModelRequest& request, const Cancelled& stopped)
 {
     const auto& config = request.config;
-    if ((stopped && stopped()) || config.provider != ModelProvider::Vllm || config.model.trimmed().isEmpty() ||
-        !isLocalModelEndpoint(config.endpoint) || config.endpoint != request.approvedEndpoint ||
+    if ((stopped && stopped()) || config.provider != ModelProvider::Vllm ||
         config.endpoint.path(QUrl::FullyEncoded) != "/v1/chat/completions" ||
         (request.output != ModelOutput::Text && request.output != ModelOutput::ContextSummary) ||
-        request.messages.isEmpty() || request.messages.last().role != "user" || request.image ||
-        !request.materials.isEmpty() || !request.materialIds.isEmpty() || !request.tools.isEmpty())
+        request.messages.isEmpty() || request.messages.last().role != "user" || request.materials.size() > 1 ||
+        !request.materialIds.isEmpty() || !request.tools.isEmpty())
         return std::nullopt;
 
-    QJsonArray messages;
     for (const auto& message : request.messages) {
-        if ((message.role != "user" && message.role != "assistant" && message.role != "system") ||
+        if (message.role == "tool" ||
             !message.toolCallId.isEmpty() || !message.toolCalls.isEmpty())
             return std::nullopt;
-        messages.append(detail::chatMessage(message));
     }
-    const QJsonObject payload{{"model", config.model}, {"messages", messages},
+    QString error;
+    const auto messages = detail::serializeChatMessages(request, error);
+    if (!messages) return std::nullopt;
+    const QJsonObject payload{{"model", config.model}, {"messages", *messages},
                               {"add_generation_prompt", true}, {"return_token_strs", false}};
     auto body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
-    constexpr int maxBodyBytes = 1024 * 1024;
-    if (body.size() > maxBodyBytes) return std::nullopt;
+    constexpr int maxTextRequestBytes = 1024 * 1024;
+    constexpr auto maxAttachedRequestBytes = maxTextRequestBytes + 4 * ((maxModelImageBytes + 2) / 3);
+    const bool hasAttachment = request.image || !request.materials.isEmpty();
+    if (body.size() > (hasAttachment ? maxAttachedRequestBytes : maxTextRequestBytes)) return std::nullopt;
 
     auto endpoint = config.endpoint;
     endpoint.setPath(QStringLiteral("/tokenize"));
@@ -274,7 +276,8 @@ std::optional<ModelTokenBudget> measureLocalContext(const ModelRequest& request,
         return std::nullopt;
 
     QByteArray response;
-    if (transfer.readBody(response, maxBodyBytes) || (stopped && stopped())) return std::nullopt;
+    constexpr int maxResponseBytes = 1024 * 1024;
+    if (transfer.readBody(response, maxResponseBytes) || (stopped && stopped())) return std::nullopt;
     const auto data = QJsonDocument::fromJson(response).object();
     const auto count = data.value("count").toInt();
     const auto limit = data.value("max_model_len").toInt();

@@ -137,6 +137,10 @@ struct SessionController::Run {
     bool acceptsMaterials = true;
     bool attachesImage = false;
     bool includeHistoryConfirmed = false;
+    bool inputCaptured = false;
+    bool preparingBudget = false;
+    QPointer<View> compactionPage;
+    QString compactionWorkspace;
     QByteArray imageSourceSha256;
     QVector<ModelMessage> previous;
     std::optional<std::future<ContextCompactionResult>> compaction;
@@ -191,8 +195,14 @@ void SessionController::bindTo(pr::CancellationToken token)
 
 std::unique_ptr<QWidget> SessionController::createPage()
 {
+    for (const auto& run : admitting_)
+        if (run->preparingBudget) run->stop.requestCancel();
     auto view = std::make_unique<View>();
     page_ = view.get();
+    connect(view.get(), &QObject::destroyed, this, [this] {
+        for (const auto& run : admitting_)
+            if (run->preparingBudget && run->compactionPage.isNull()) run->stop.requestCancel();
+    });
     goalAgent_.bind(*view);
     view->setCatalogFilter(filter_.title, filter_.archived);
     summaries_.bind(page_);
@@ -216,6 +226,8 @@ std::unique_ptr<QWidget> SessionController::createPage()
     fileMedia_.bind(page_->fileBrowser());
     connect(page_, &View::workspaceRootRequested, this, [this](const QString& workspace, const QString& path) {
         if (workspace.isEmpty() || stopping_) return;
+        for (const auto& run : admitting_)
+            if (run->preparingBudget && run->file.workspace == workspace) run->stop.requestCancel();
         files_.requestRoot(workspace, path);
         fileReview_.invalidate(workspace);
         revokeWorkspaceSearch(workspace);
@@ -408,6 +420,13 @@ void SessionController::saveSettings(QString provider, QString model, QString en
     if (provider == "vllm" && (model.trimmed().isEmpty() || !isLocalModelEndpoint(url))) {
         showError(tr("请填写本地模型名称和完整的回环 HTTP 或 HTTPS 对话端点")); return;
     }
+    const bool images = provider == "vllm" && imageInputEnabled;
+    const bool routeChanged = settings_.provider != provider || settings_.model != model.trimmed() ||
+        settings_.endpoint != url.toString() || !key.isEmpty() || clearKey;
+    if (routeChanged || !autoCompactContext || settings_.imageInputEnabled != images) {
+        for (const auto& run : admitting_)
+            if (run->preparingBudget) run->stop.requestCancel();
+    }
     QString error;
     if (clearKey) error = clearModelCredential(url);
     else if (!key.isEmpty()) error = saveModelCredential(url, key);
@@ -416,7 +435,6 @@ void SessionController::saveSettings(QString provider, QString model, QString en
     prefs.setValue("provider", provider);
     prefs.setValue("model", model.trimmed());
     prefs.setValue("endpoint", url.toString());
-    const bool images = provider == "vllm" && imageInputEnabled;
     prefs.setValue("imageInputModel", images ? model.trimmed() : QString{});
     prefs.setValue("imageInputEndpoint", images ? url.toString() : QString{});
     Settings saved{provider, model.trimmed(), url.toString(), hasModelCredential(url), images};
@@ -425,15 +443,9 @@ void SessionController::saveSettings(QString provider, QString model, QString en
     prefs.setValue("autoCompactEndpoint", saved.autoCompactContext ? saved.endpoint : QString{});
     prefs.sync();
     if (prefs.status() != QSettings::NoError) { showError(tr("无法保存模型设置")); return; }
-    const bool routeChanged = settings_.provider != saved.provider || settings_.model != saved.model ||
-        settings_.endpoint != saved.endpoint || !key.isEmpty() || clearKey;
     if (routeChanged) {
         goalAgent_.revoke(selected_);
         revokeWorkspaceSearch();
-    }
-    if (routeChanged || !saved.autoCompactContext) {
-        for (const auto& run : admitting_)
-            if (run->compaction) run->stop.requestCancel();
     }
     settings_ = saved;
     lastError_.clear();
@@ -443,6 +455,11 @@ void SessionController::saveSettings(QString provider, QString model, QString en
 void SessionController::load(const QString& id)
 {
     if (!open_ || stopping_) return;
+    for (const auto& run : admitting_) {
+        if (run->preparingBudget && (id != run->input.conversationId || filter_.workspace != run->originFilter.workspace ||
+                filter_.archived != run->originFilter.archived))
+            run->stop.requestCancel();
+    }
     historyReady_ = false;
     if (selected_ != id) {
         goalAgent_.revoke(selected_);
@@ -478,6 +495,9 @@ void SessionController::load(const QString& id)
             selectedPreset_ = active ? active->preferredPreset : QString{};
             selectedTitle_ = active ? active->title : QString{};
             selectedWorkspaceId_ = active ? active->workspaceId : QString{};
+            if (const auto run = admitting_.value(id); run && run->preparingBudget &&
+                run->compactionWorkspace != selectedWorkspaceId_)
+                run->stop.requestCancel();
             goalAgent_.selectRecord(goal);
             render();
             if (jump_ && jump_->conversation == id && page_) {
@@ -545,12 +565,12 @@ void SessionController::render()
     const auto admitting = admitting_.value(selected_);
     page_->setTranscript(transcript_, run ? run->draft : QString{});
     page_->setRunState(goalBusy || bool(run) || bool(admitting) || schedules_.busyFor(selected_),
-        (admitting && admitting->compaction && admitting->stop.token().isCancellationRequested()) ||
+        (admitting && admitting->preparingBudget && admitting->stop.token().isCancellationRequested()) ||
         (run && (run->stop.token().isCancellationRequested() ||
         (run->settling && run->review && run->review->stop.token().isCancellationRequested()))));
     page_->setApproval(run ? run->approval : ui::Approval{});
     QString status = lastError_;
-    if (status.isEmpty() && admitting && admitting->compaction && admitting->compaction->valid())
+    if (status.isEmpty() && admitting && admitting->preparingBudget)
         status = tr("正在检查上下文预算，必要时压缩较早的问答…");
     if (status.isEmpty() && statisticsReady && statistics_.usage.completedCalls) {
         const auto& u = statistics_.usage;
@@ -656,9 +676,8 @@ void SessionController::submit(const QString& text, const QString& path, bool up
     })) {
         const auto historyText = summaries_.usesStoredSummary() ? tr("已应用的会话摘要及后续问答") : tr("本会话以前已完成的问答文字");
         auto description = tr("本轮是否将%1发送到 %2？").arg(historyText, run->settings.endpoint);
-        if (run->settings.autoCompactContext && run->input.mode == "direct" && !run->attachesImage &&
-            path.isEmpty() && run->file.digest.isEmpty()) {
-            description += tr("\n符合条件时，本机模型会计量获准的历史文字，并按需生成摘要。已有图片和资料留在原历史。");
+        if (run->settings.autoCompactContext && run->input.mode == "direct" && !run->input.reviewFiles) {
+            description += tr("\n符合条件时，本机服务会计量本轮输入和获准的历史文字，并按需摘要旧问答。已有图片和资料留在原历史。");
         }
         ui::askSendScope(page_, this, ui::SendScope::ConversationHistory, description,
             [this, page = page_, run, path, upload, before, submissionId, epoch = refresh_](std::optional<bool> consent) {
@@ -749,34 +768,94 @@ void SessionController::admit(std::shared_ptr<Run> run, const QString& path, boo
     admitting_.insert(before, run);
     lastError_.clear();
     run->originFilter = filter_;
+    const bool attached = !path.isEmpty() || !run->file.digest.isEmpty() || !run->input.materials.isEmpty();
+    std::optional<QVector<ContextSummaryTurn>> budgetTurns;
     if (run->settings.autoCompactContext && settings_.autoCompactContext && retryTask.isEmpty() &&
-        !before.isEmpty() && before == selected_ && !run->previous.isEmpty() && path.isEmpty() &&
-        run->file.digest.isEmpty() && !run->attachesImage && !run->input.reviewFiles) {
-        if (auto turns = contextTextTurns(turns_, run->input, run->includeHistoryConfirmed); turns && !turns->isEmpty()) {
-            try {
-                run->compaction.emplace(std::async(std::launch::async,
-                    [input = run->input, turns = std::move(*turns), expected = summaries_.storedSummary(),
-                     approvedPrevious = run->previous, allowAttachedHistoryText = run->includeHistoryConfirmed,
-                     token = run->stop.token()] {
-                        return compactContext(input, turns, expected, approvedPrevious, allowAttachedHistoryText,
-                                              [&] { return token.isCancellationRequested(); });
-                    }));
-            } catch (const std::exception& error) {
-                rejectAdmission(before, run->input.requestKey, QString::fromUtf8(error.what()));
-                return;
-            }
-            render();
-            return;
-        }
+        before == selected_ && run->input.mode == "direct" && !run->input.reviewFiles && (!attached || upload)) {
+        if (!run->previous.isEmpty())
+            budgetTurns = contextTextTurns(turns_, run->input, run->includeHistoryConfirmed, attached);
+        else if (attached)
+            budgetTurns.emplace();
     }
+    if (budgetTurns) {
+        run->preparingBudget = true;
+        run->compactionPage = page_;
+        run->compactionWorkspace = selectedWorkspaceId_;
+    }
+
+    auto prepare = [this, run, path, upload, retryTask, turns = std::move(budgetTurns)]() mutable {
+        if (!turns) return commitAdmission(run, path, upload, retryTask);
+        if (!compactionCurrent(*run))
+            return rejectAdmission(run->input.conversationId, run->input.requestKey, tr("发送范围已变化，草稿已保留。"));
+        if (path.isEmpty() && run->file.digest.isEmpty()) return startCompaction(run, std::move(*turns));
+
+        lane_.post([this, run, path, upload, turns = std::move(*turns)](HistoryLane::Storage& db) mutable {
+            if (run->stop.token().isCancellationRequested()) throw std::runtime_error("本轮发送已取消");
+            captureAdmissionInput(*db, *run, path, upload);
+            run->inputCaptured = true;
+            return [this, run, turns = std::move(turns)]() mutable { startCompaction(run, std::move(turns)); };
+        }, [this, before = run->input.conversationId, token = run->input.requestKey](const QString& error) {
+            rejectAdmission(before, token, error);
+        });
+    };
     render();
-    if (run->file.digest.isEmpty()) return commitAdmission(run, path, upload, retryTask);
-    files_.snapshot(run->file, run->stop, [this, run, before, upload](QString error, ports::WorkspaceText text) {
+    if (run->file.digest.isEmpty()) return prepare();
+    files_.snapshot(run->file, run->stop, [this, run, before, prepare = std::move(prepare)](QString error, ports::WorkspaceText text) mutable {
         if (stopping_ || run->stop.token().isCancellationRequested()) error = tr("本轮发送已取消");
         if (!error.isEmpty()) return rejectAdmission(before, run->input.requestKey, error);
         run->workspaceBytes = std::move(text.utf8);
-        commitAdmission(run, {}, upload, {});
+        prepare();
     });
+}
+
+void SessionController::captureAdmissionInput(HistoryStore& db, Run& run, const QString& path, bool upload)
+{
+    const bool allowed = !usesEndpoint(run.settings) || upload;
+    if (!run.file.digest.isEmpty()) {
+        const auto& file = run.file;
+        const auto conversation = run.input.conversationId.isEmpty() ? std::optional<HistoryConversation>{}
+                                                                     : db.conversation(run.input.conversationId);
+        const auto workspace = conversation ? conversation->workspaceId : run.input.workspaceId;
+        if (workspace != file.workspace || !db.workspaceRootMatches(file.workspace, file.root.path, file.root.identity))
+            throw std::runtime_error("Workspace or selected directory has changed. Select the file again.");
+        if (!run.inputCaptured)
+            run.input.materials.append(snapshotBytes(file.relative, std::move(run.workspaceBytes), allowed, run.input.endpoint));
+    }
+    if (!path.isEmpty()) {
+        if (run.attachesImage) run.input.image = snapshotImage(path, run.imageSourceSha256);
+        else run.input.materials.append(snapshot(path, allowed, run.input.endpoint));
+    }
+}
+
+bool SessionController::compactionCurrent(const Run& run) const
+{
+    return run.preparingBudget && run.compactionPage &&
+        run.compactionPage == page_ && !stopping_ && !run.stop.token().isCancellationRequested() &&
+        selected_ == run.input.conversationId && admitting_.value(selected_).get() == &run &&
+        filter_.workspace == run.originFilter.workspace && filter_.archived == run.originFilter.archived &&
+        selectedWorkspaceId_ == run.compactionWorkspace &&
+        (run.file.digest.isEmpty() || !files_.changingRoot(run.file.workspace)) &&
+        settings_.autoCompactContext && settings_.provider == run.settings.provider &&
+        settings_.model == run.settings.model && settings_.endpoint == run.settings.endpoint &&
+        (!run.attachesImage || imageRouteMatches(settings_, run.input));
+}
+
+void SessionController::startCompaction(const std::shared_ptr<Run>& run, QVector<ContextSummaryTurn> turns)
+{
+    const auto before = run->input.conversationId;
+    if (!compactionCurrent(*run) || !contextTextTurns({}, run->input, false, true))
+        return rejectAdmission(before, run->input.requestKey, tr("发送范围已变化，草稿已保留。"));
+    try {
+        run->compaction.emplace(std::async(std::launch::async,
+            [input = run->input, turns = std::move(turns), expected = summaries_.storedSummary(),
+             approvedPrevious = run->previous, allowAttachedHistoryText = run->includeHistoryConfirmed,
+             imageInputEnabled = run->settings.imageInputEnabled, token = run->stop.token()] {
+                return compactContext(input, turns, expected, approvedPrevious, allowAttachedHistoryText,
+                                      imageInputEnabled, [&] { return token.isCancellationRequested(); });
+            }));
+    } catch (const std::exception& error) {
+        rejectAdmission(before, run->input.requestKey, QString::fromUtf8(error.what()));
+    }
 }
 
 void SessionController::pollCompaction(const std::shared_ptr<Run>& run)
@@ -791,7 +870,7 @@ void SessionController::pollCompaction(const std::shared_ptr<Run>& run)
     } catch (...) {
         result.error = tr("无法完成自动压缩");
     }
-    if (stopping_ || run->stop.token().isCancellationRequested()) result.error = tr("本轮发送已取消");
+    if (!compactionCurrent(*run)) result.error = tr("本轮发送已取消");
     if (!result.error.isEmpty())
         return rejectAdmission(run->input.conversationId, run->input.requestKey, result.error);
     if (result.summary) {
@@ -806,6 +885,11 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
 {
     const auto before = run->input.conversationId;
     lane_.post([this, run, before, path, upload, retryTask, scope = run->originFilter.workspace, archived = run->originFilter.archived](HistoryLane::Storage& db) {
+        if (run->preparingBudget && !before.isEmpty()) {
+            const auto owner = db->conversation(before);
+            if (!owner || owner->archived != archived || owner->workspaceId != run->compactionWorkspace)
+                throw std::runtime_error("The approved conversation scope has changed. Please try again.");
+        }
         if (!run->searchScope.workspaceId.isEmpty()) {
             const auto owner = before.isEmpty() ? run->input.workspaceId : db->conversation(before).value_or(HistoryConversation{}).workspaceId;
             const auto& search = run->searchScope;
@@ -819,19 +903,7 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
             if (owner != scope.workspace || !db->workspaceRootMatches(scope.workspace, scope.root.path, scope.root.identity))
                 run->review->stop.requestCancel();
         }
-        if (!run->file.digest.isEmpty()) {
-            const auto& file = run->file;
-            const auto conversation = before.isEmpty() ? std::optional<HistoryConversation>{} : db->conversation(before);
-            const auto workspace = conversation ? conversation->workspaceId : run->input.workspaceId;
-            if (workspace != file.workspace || !db->workspaceRootMatches(file.workspace, file.root.path, file.root.identity))
-                throw std::runtime_error("Workspace or selected directory has changed. Select the file again.");
-            run->input.materials.append(snapshotBytes(file.relative, std::move(run->workspaceBytes),
-                                                     !usesEndpoint(run->settings) || upload, run->input.endpoint));
-        }
-        if (!path.isEmpty()) {
-            if (run->attachesImage) run->input.image = snapshotImage(path, run->imageSourceSha256);
-            else run->input.materials.append(snapshot(path, !usesEndpoint(run->settings) || upload, run->input.endpoint));
-        }
+        captureAdmissionInput(*db, *run, path, upload);
         if (run->attachesImage && !retryTask.isEmpty()) {
             auto saved = db->imageForRetry(before, retryTask, run->input.model, run->input.endpoint);
             if (!saved || !run->input.image || saved->sha256 != run->input.image->sha256)
@@ -839,7 +911,7 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
             run->input.image = std::move(saved);
         }
         const auto approvedImage = run->input.image ? run->input.image->sha256 : QByteArray{};
-        const std::function<bool()> cancelled = run->compaction
+        const std::function<bool()> cancelled = run->preparingBudget
             ? std::function<bool()>{[token = run->stop.token()] { return token.isCancellationRequested(); }}
             : std::function<bool()>{};
         run->admission = retryTask.isEmpty() ? db->submit(run->input, run->summaryUpdate, cancelled)
@@ -861,6 +933,7 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
         }
         return [this, run, before, history, scope, archived] {
             const bool follow = selected_ == before && filter_.workspace == scope && filter_.archived == archived;
+            if (run->preparingBudget && !compactionCurrent(*run)) run->stop.requestCancel();
             admitting_.remove(before);
             if (stopping_) run->stop.requestCancel();
             if (page_) page_->acceptSend(before, run->input.requestKey, run->admission.conversationId);

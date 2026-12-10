@@ -15,6 +15,6 @@ struct ContextCompactionResult {
 QVector<ModelMessage> summaryContextMessages(const QVector<ContextSummaryTurn>&, int covered, const QString& summary = {});
 ContextCompactionResult compactContext(const HistorySubmission&, const QVector<ContextSummaryTurn>&,
                                        const std::optional<HistorySummary>& expected, const QVector<ModelMessage>& approvedPrevious,
-                                       bool allowAttachedHistoryText, const Cancelled&);
+                                       bool allowAttachedHistoryText, bool imageInputEnabled, const Cancelled&);
 
 }

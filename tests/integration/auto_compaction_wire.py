@@ -15,6 +15,8 @@ import tempfile
 import threading
 from urllib.parse import urlsplit
 
+from image_attachment_wire import EXPECTED_PIXELS, check_image, source_png
+
 
 CHAT = "/v1/chat/completions"
 TOKENIZE = "/tokenize"
@@ -31,6 +33,9 @@ IMAGE_NAME = "synthetic-existing-image.png"
 IMAGE = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pLYAAAAASUVORK5CYII=")
 MATERIAL_NAME = "synthetic-private-record.txt"
 MATERIAL = b"DEMO_MATERIAL_BYTES_MUST_STAY_LOCAL_19"
+CURRENT_IMAGE_NAME = "approved-current-swatch.png"
+CURRENT_MATERIAL_NAME = "approved-current-note.txt"
+CURRENT_MATERIAL = b"SYNTHETIC_APPROVED_CURRENT_MATERIAL_42"
 
 
 def message(role, content):
@@ -51,6 +56,11 @@ def history_digest(conversation, turns):
     for fields in [("loom.context-summary.v1", conversation)] + [(row[0], row[2], row[3]) for row in turns]:
         digest.update((json.dumps(fields, ensure_ascii=False, separators=(",", ":")) + "\n").encode())
     return digest.hexdigest().encode()
+
+
+def seed_history_image(db, task):
+    db.execute("INSERT INTO task_image_snapshots_v1(task,name,content,mime_type,sha256) VALUES(?,?,?,?,?)",
+               (task, IMAGE_NAME, IMAGE, "image/png", hashlib.sha256(IMAGE).hexdigest().encode()))
 
 
 class Fixture:
@@ -151,7 +161,11 @@ class Fixture:
 
     def tokenize(self, operation, packet, response):
         if response is None:
-            count = 24 + sum(6 + len(msg["content"].split()) for msg in packet["messages"])
+            count = 24
+            for msg in packet["messages"]:
+                content = msg["content"]
+                count += 6 + (len(content.split()) if isinstance(content, str)
+                              else len(content[0]["text"].split()) + 96)
             response = json.dumps({"count": count, "max_model_len": LIMIT}).encode()
         tokens = json.loads(response)
         assert type(tokens["count"]) is int and tokens["max_model_len"] == LIMIT, (operation, tokens.get("max_model_len"))
@@ -230,8 +244,7 @@ class AttachedHistoryFixture(Fixture):
             db.execute("PRAGMA foreign_keys = ON")
             tasks = db.execute("SELECT task FROM runs ORDER BY rowid").fetchall()
             assert len(tasks) == 2 and tasks[0] != tasks[1]
-            db.execute("INSERT INTO task_image_snapshots_v1(task,name,content,mime_type,sha256) VALUES(?,?,?,?,?)",
-                       (tasks[0][0], IMAGE_NAME, IMAGE, "image/png", hashlib.sha256(IMAGE).hexdigest().encode()))
+            seed_history_image(db, tasks[0][0])
             db.execute("""INSERT INTO materials(task,id,name,content,sha256,allow_send,approved_endpoint)
                        VALUES(?,?,?,?,?,1,?)""",
                        (tasks[1][0], "fixture-text-material", MATERIAL_NAME, MATERIAL,
@@ -259,6 +272,72 @@ class AttachedHistoryFixture(Fixture):
             db.commit()
 
 
+class CurrentAttachmentFixture(Fixture):
+    def __init__(self, root, image):
+        super().__init__(root, upstream=None)
+        self.image = image
+        self.attachment = root / (CURRENT_IMAGE_NAME if image else CURRENT_MATERIAL_NAME)
+        self.original = source_png(EXPECTED_PIXELS) if image else CURRENT_MATERIAL
+        self.replacement = source_png(list(reversed(EXPECTED_PIXELS))) if image else b"REPLACED_AFTER_FIRST_TOKENIZE"
+        self.normalized = {}
+        self.attachment.write_bytes(self.original)
+
+    def seed_prior_image(self):
+        with open_history(self.root, "rw") as db:
+            db.execute("PRAGMA foreign_keys = ON")
+            tasks = db.execute("SELECT task FROM runs ORDER BY rowid").fetchall()
+            assert len(tasks) == 3
+            seed_history_image(db, tasks[0][0])
+            db.commit()
+
+    def check_messages(self, operation, messages):
+        if operation == "measure-current-unsupported":
+            name = "cancel"
+        elif operation in ("measure-current-only", "follow"):
+            name = "follow"
+        elif operation in ("measure-over-raw", "measure-over-floor", "measure-over-summary", "over"):
+            name = "over"
+        else:
+            return super().check_messages(operation, messages)
+        prompt = self.prompts[name]
+        if self.image:
+            url = messages[-1]["content"][1]["image_url"]["url"]
+            prefix = "data:image/png;base64,"
+            assert url.startswith(prefix)
+            encoded = base64.b64decode(url[len(prefix):], validate=True)
+            assert self.normalized.setdefault(name, encoded) == encoded, "current PNG changed after preflight"
+            check_image(encoded)
+            content = [{"type": "text", "text": prompt}, {"type": "image_url", "image_url": {"url": url}}]
+        else:
+            content = f"{prompt}\n\n[{CURRENT_MATERIAL_NAME}]\n{CURRENT_MATERIAL.decode()}"
+        assert messages[-1] == message("user", content), "the final user message differs from the approved attachment"
+        if name in ("cancel", "follow"):
+            assert len(messages) == 1, "current-only consent allowed earlier messages"
+        else:
+            super().check_messages(operation, messages[:-1] + [self.user(name)])
+
+    def admit(self, path, packet):
+        operation = super().admit(path, packet)
+        if operation == "measure-over-raw":
+            self.attachment.write_bytes(self.replacement)
+        return operation
+
+    def verify_snapshots(self, *names):
+        images = [(self.prompts["first"], IMAGE_NAME, IMAGE)]
+        materials = []
+        if self.image:
+            images += [(self.prompts[name], CURRENT_IMAGE_NAME, self.normalized[name]) for name in names]
+        else:
+            materials += [(self.prompts[name], CURRENT_MATERIAL_NAME, CURRENT_MATERIAL) for name in names]
+        with open_history(self.root, "ro") as db:
+            assert db.execute("""SELECT t.prompt,i.name,i.content,i.mime_type,i.sha256
+                             FROM task_image_snapshots_v1 i JOIN tasks t ON t.id=i.task ORDER BY t.rowid""").fetchall() == [
+                (prompt, name, body, "image/png", hashlib.sha256(body).hexdigest().encode()) for prompt, name, body in images]
+            assert db.execute("""SELECT t.prompt,m.name,m.content,m.sha256,m.allow_send,m.approved_endpoint
+                             FROM materials m JOIN tasks t ON t.id=m.task ORDER BY t.rowid""").fetchall() == [
+                (prompt, name, body, hashlib.sha256(body).hexdigest().encode(), 1, self.endpoint) for prompt, name, body in materials]
+
+
 class Handler(BaseHTTPRequestHandler):
     def log_message(self, *args):
         pass
@@ -274,6 +353,9 @@ class Handler(BaseHTTPRequestHandler):
             payload = self.rfile.read(int(self.headers["Content-Length"]))
             packet = json.loads(payload)
             operation = fixture.admit(self.path, packet)
+            if operation == "measure-current-unsupported":
+                self.send_error(404)
+                return
             if operation == "summary-cancel":
                 (fixture.root / "held-auto-summary").touch()
                 fixture.release_cancel.wait(40)
@@ -312,6 +394,7 @@ def installed_phases(fixture, args, **variant):
         env = dict(os.environ, LOOM_AI_AUTO_COMPACTION_TRIAL=str(fixture.root), LOOM_AI_VLLM_ENDPOINT=fixture.endpoint,
                    LOOM_AI_VLLM_MODEL=fixture.model)
         env.pop("LOOM_AI_AUTHORIZED_HISTORY_TRIAL", None)
+        env.pop("LOOM_AI_CURRENT_ATTACHMENT_TRIAL", None)
         env.update(variant)
 
         def phase(name, expected):
@@ -369,6 +452,23 @@ def run_attached_history(root, args):
         fixture.verify_attachments()
 
 
+def run_current_attachment(root, args, image):
+    fixture = CurrentAttachmentFixture(root, image)
+    with installed_phases(fixture, args, LOOM_AI_CURRENT_ATTACHMENT_TRIAL="image" if image else "material") as phase:
+        phase("seed", ["first", "second", "below"])
+        fixture.seed_prior_image()
+        phase("reuse", OVER_REQUESTS)
+        original = ("first", "second", "below", "over")
+        before = fixture.verify_history(*original)
+        fixture.verify_snapshots("over")
+        assert fixture.attachment.read_bytes() == fixture.replacement, "compaction did not exercise source replacement"
+        fixture.attachment.write_bytes(fixture.original)
+        phase("incremental", ["measure-current-unsupported", "measure-current-only", "follow"])
+        turns, stored = fixture.verify_history(*original, "follow")
+        assert (turns[:-1], stored) == before, "declining earlier history changed the saved summary"
+        fixture.verify_snapshots("over", "follow")
+
+
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Installed compaction acceptance needs Python assertions enabled")
@@ -386,3 +486,7 @@ if __name__ == "__main__":
             run_attached_history(Path(temp), sys.argv[1:])
         print("Offline acceptance also preserved the draft and prior snapshot on cancel.")
         print("Attached history required consent, kept all source bytes local and used one summary-only budget check when fully covered.")
+        for image in (False, True):
+            with tempfile.TemporaryDirectory(prefix="loom-current-attachment-wire-") as temp:
+                run_current_attachment(Path(temp), sys.argv[1:], image)
+        print("Current text and PNG preflight used frozen snapshots, kept them out of summaries and preserved drafts when tokenization failed.")

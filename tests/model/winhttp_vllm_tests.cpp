@@ -63,15 +63,28 @@ IncomingRequest receiveRequest(const Socket& peer)
     const DWORD millis = 4000;
     setsockopt(peer.fd, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&millis), sizeof(millis));
     QByteArray data;
-    char buffer[4096];
-    while (data.size() < 32768) {
+    char buffer[16384];
+    int end = -1;
+    int length = -1;
+    while (true) {
         const int got = recv(peer.fd, buffer, sizeof(buffer), 0);
         if (got <= 0) break;
         data.append(buffer, got);
-        const int end = data.indexOf("\r\n\r\n");
-        if (end < 0) continue;
-        const auto body = QJsonDocument::fromJson(data.mid(end + 4)).object();
-        if (!body.isEmpty()) return {data.left(end), body};
+        if (end < 0) {
+            end = data.indexOf("\r\n\r\n");
+            if (end > 32768 || (end < 0 && data.size() > 32768)) break;
+            if (end < 0) continue;
+            for (const auto& line : data.left(end).split('\n')) {
+                if (!line.toLower().startsWith("content-length:")) continue;
+                bool ok = false;
+                length = line.mid(sizeof("content-length:") - 1).trimmed().toInt(&ok);
+                if (!ok) return {};
+                break;
+            }
+            if (length <= 0 || length > 7 * 1024 * 1024) break;
+        }
+        if (data.size() >= end + 4 + length)
+            return {data.left(end), QJsonDocument::fromJson(data.mid(end + 4, length)).object()};
     }
     return {};
 }
@@ -149,33 +162,57 @@ ModelRequest tokenizerRequest(const Loopback& server)
     return request;
 }
 
-enum class TokenizerCase { Reply, Cancel, Timeout };
+enum class TokenizerCase { Reply, Reject, Cancel, Timeout };
+enum class TokenizerInput { Text, Material, Image };
 
-bool measure(const QByteArray& response, int expectedCount = 0, TokenizerCase scenario = TokenizerCase::Reply)
+bool measure(const QByteArray& response, int expectedCount = 0, TokenizerCase scenario = TokenizerCase::Reply,
+             TokenizerInput input = TokenizerInput::Text)
 {
     Loopback server;
-    const auto request = tokenizerRequest(server);
+    auto request = tokenizerRequest(server);
     if (request.config.endpoint.isEmpty()) return false;
+    QJsonArray expectedMessages;
+    for (const auto& message : request.messages)
+        expectedMessages.append(QJsonObject{{"role", message.role}, {"content", message.content}});
+    auto user = expectedMessages.last().toObject();
+    if (input == TokenizerInput::Material) {
+        const auto text = QString::fromUtf8("fixture \xe4\xb8\xad\xe6\x96\x87\n\"line\"");
+        request.materials.append({"notes.md", text, true});
+        user.insert("content", request.messages.last().content + "\n\n[notes.md]\n" + text);
+    } else if (input == TokenizerInput::Image) {
+        // The socket fixture checks the wire boundary using signature bytes and a maximum-size payload.
+        QByteArray bytes(static_cast<int>(maxModelImageBytes), 'x');
+        bytes.replace(0, 8, "\x89PNG\r\n\x1a\n");
+        request.config.imageInputEnabled = true;
+        request.image = ModelImage{bytes, "image/png", request.config.model, request.config.endpoint};
+        user.insert("content", QJsonArray{
+            QJsonObject{{"type", "text"}, {"text", request.messages.last().content}},
+            QJsonObject{{"type", "image_url"}, {"image_url", QJsonObject{
+                {"url", QString::fromLatin1("data:image/png;base64," + bytes.toBase64())}
+            }}}
+        });
+    }
+    expectedMessages.replace(expectedMessages.size() - 1, user);
+    const QJsonObject expected{{"model", "token-fixture"}, {"messages", expectedMessages},
+                               {"add_generation_prompt", true}, {"return_token_strs", false}};
+
     std::atomic_bool stop{false};
     auto run = std::async(std::launch::async, [&] { return measureLocalContext(request, [&] { return stop.load(); }); });
     const auto peer = server.acceptRequest();
     const auto [headers, body] = receiveRequest(peer);
-    QJsonArray expectedMessages;
-    for (const auto& message : request.messages)
-        expectedMessages.append(QJsonObject{{"role", message.role}, {"content", message.content}});
-    const QJsonObject expected{{"model", "token-fixture"}, {"messages", expectedMessages},
-                               {"add_generation_prompt", true}, {"return_token_strs", false}};
     if (!headers.startsWith("POST /tokenize HTTP/") || !headers.toLower().contains("content-type: application/json") ||
         body != expected) {
         stop.store(true);
         return false;
     }
     if (scenario == TokenizerCase::Cancel) stop.store(true);
-    if (scenario == TokenizerCase::Reply && !sendReply(peer,
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " + QByteArray::number(response.size()) +
-        "\r\nConnection: close\r\n\r\n" + response)) {
-        stop.store(true);
-        return false;
+    if (scenario == TokenizerCase::Reply || scenario == TokenizerCase::Reject) {
+        const QByteArray status = scenario == TokenizerCase::Reply ? "200 OK" : "400 Bad Request";
+        if (!sendReply(peer, "HTTP/1.1 " + status + "\r\nContent-Type: application/json\r\nContent-Length: " +
+            QByteArray::number(response.size()) + "\r\nConnection: close\r\n\r\n" + response)) {
+            stop.store(true);
+            return false;
+        }
     }
     const auto limit = scenario == TokenizerCase::Timeout ? std::chrono::seconds(7) : std::chrono::seconds(3);
     if (run.wait_for(limit) != std::future_status::ready) {
@@ -183,25 +220,59 @@ bool measure(const QByteArray& response, int expectedCount = 0, TokenizerCase sc
         return false;
     }
     const auto result = run.get();
-    return expectedCount ? result && result->promptTokens == expectedCount && result->contextLimit == 4096 : !result;
+    return !server.hasConnection(0) &&
+           (expectedCount ? result && result->promptTokens == expectedCount && result->contextLimit == 4096 : !result);
 }
 
 bool rejectBeforeTokenizing()
 {
     Loopback server;
     auto request = tokenizerRequest(server);
+    if (request.config.endpoint.isEmpty()) return false;
+    const auto rejected = [&] { return !measureLocalContext(request, {}) && !server.hasConnection(0); };
     request.approvedEndpoint = QUrl{};
-    if (measureLocalContext(request, {})) return false;
+    if (!rejected()) return false;
     request.approvedEndpoint = request.config.endpoint;
     request.materialIds.append(QStringLiteral("Private"));
-    if (measureLocalContext(request, {})) return false;
+    if (!rejected()) return false;
     request.materialIds.clear();
     request.messages.first().toolCallId = QStringLiteral("tool-id");
-    if (measureLocalContext(request, {})) return false;
+    if (!rejected()) return false;
     request.messages.first().toolCallId.clear();
+
+    request.materials.append({"notes.md", "private material", false});
+    if (!rejected()) return false;
+    request.materials.first().allowModelSend = true;
+    request.output = ModelOutput::ContextSummary;
+    if (!rejected()) return false;
+    auto summary = request;
+    summary.config.provider = ModelProvider::Replay;
+    if (runModel(summary, {}, {}).status != ModelStatus::Failed) return false;
+    request.materials.clear();
+    request.image = ModelImage{QByteArrayLiteral("\x89PNG\r\n\x1a\nfixture"), "image/png", request.config.model,
+                               request.config.endpoint};
+    request.config.imageInputEnabled = true;
+    if (!rejected()) return false;
+    request.output = ModelOutput::Text;
+    request.config.imageInputEnabled = false;
+    if (!rejected()) return false;
+    request.config.imageInputEnabled = true;
+    request.image->approvedModel = "another-model";
+    if (!rejected()) return false;
+    request.image->approvedModel = request.config.model;
+    request.image->approvedEndpoint = QUrl{};
+    if (!rejected()) return false;
+    request.image.reset();
+
+    request.messages.last().content = QString(1024 * 1024, 'x');
+    if (!rejected()) return false;
+    request.materials.append({"oversized.md", QString(7 * 1024 * 1024, 'x'), true});
+    if (!rejected()) return false;
+    request.materials.clear();
+    request.messages.last().content = "question";
     request.config.endpoint = server.endpoint(QStringLiteral("/proxy/v1/chat/completions"));
     request.approvedEndpoint = request.config.endpoint;
-    return !measureLocalContext(request, {}) && !server.hasConnection(0);
+    return rejected();
 }
 }
 
@@ -213,6 +284,9 @@ int main(int argc, char** argv)
     const bool ok = request(RequestCase::Text) && request(RequestCase::Redirect) && request(RequestCase::Image) &&
         measure(R"({"count":26,"max_model_len":4096,"tokens":[1,2,3]})", 26) &&
         measure(R"({"count":4097,"max_model_len":4096})", 4097) &&
+        measure(R"({"count":58,"max_model_len":4096})", 58, TokenizerCase::Reply, TokenizerInput::Material) &&
+        measure(R"({"count":154,"max_model_len":4096})", 154, TokenizerCase::Reply, TokenizerInput::Image) &&
+        measure(R"({"count":26,"max_model_len":4096})", 0, TokenizerCase::Reject, TokenizerInput::Image) &&
         measure(R"({"count":2.75,"max_model_len":4096})") &&
         measure(R"({"count":26,"max_model_len":"4096"})") && measure(R"({"count":26})") &&
         measure({}, 0, TokenizerCase::Cancel) && measure({}, 0, TokenizerCase::Timeout) && rejectBeforeTokenizing();

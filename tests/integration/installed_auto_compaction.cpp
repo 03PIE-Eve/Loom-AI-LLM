@@ -7,6 +7,7 @@
 #include <QDir>
 #include <QEventLoop>
 #include <QFile>
+#include <QFileDialog>
 #include <QLabel>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -14,7 +15,7 @@
 
 namespace {
 
-void confirmOptIn(InstalledHost& host, bool enable)
+void confirmOptIn(InstalledHost& host, bool enable, bool image = false)
 {
     control<QPushButton>(host, "loomAiModel")->click();
     auto* dialog = control<QDialog>(host, "loomAiModelSettings");
@@ -22,6 +23,12 @@ void confirmOptIn(InstalledHost& host, bool enable)
     auto* actions = dialog->findChild<QDialogButtonBox*>("loomAiModelActions");
     verify(toggle && toggle->isEnabled() && toggle->isChecked() != enable && actions,
         "installed model settings did not expose the expected route-scoped opt-in");
+    if (image) {
+        auto* option = dialog->findChild<QCheckBox*>("loomAiEnableImageInput");
+        verify(option && option->isEnabled() && option->isChecked() != enable,
+            "installed image capability was not scoped to the configured model route");
+        if (enable) option->click();
+    }
     if (enable) {
         toggle->click();
         actions->button(QDialogButtonBox::Save)->click();
@@ -138,11 +145,88 @@ void exerciseAuthorizedHistory(InstalledHost& host, const QDir& trial, const QSt
     }
 }
 
+void selectCurrentAttachment(InstalledHost& host, const QDir& trial, const QString& name, bool image)
+{
+    const auto path = trial.filePath(name);
+    if (image) {
+        auto* add = control<QPushButton>(host, "loomAiAddImage");
+        verify(add->isVisible() && add->isEnabled(), "current PNG selection was unavailable");
+        add->click();
+        auto* picker = control<QFileDialog>(host, "loomAiImagePicker");
+        verify(QMetaObject::invokeMethod(picker, "fileSelected", Qt::DirectConnection, Q_ARG(QString, path)),
+            "could not select the current PNG");
+        picker->reject();
+    } else {
+        chooseMaterial(host, path);
+    }
+    auto* consent = control<QCheckBox>(host, "loomAiAllowMaterialUpload");
+    auto* send = control<QPushButton>(host, "loomAiSend");
+    verify(consent->isVisible() && !consent->isChecked() && !send->isEnabled() &&
+        consent->text().contains(qEnvironmentVariable("LOOM_AI_VLLM_ENDPOINT")),
+        "an untouched attachment must wait for explicit approval to the configured route");
+    send->click();
+    consent->click();
+    verify(consent->isChecked(), "the current attachment was not explicitly approved");
+}
+
+void exerciseCurrentAttachment(InstalledHost& host, const QDir& trial, const QString& phase, bool image)
+{
+    if (phase == "auto-compaction-seed") {
+        sendFixture(host, trial, "first", "COMPACT_FIRST_73");
+        sendFixture(host, trial, "second", "COMPACT_SECOND_18");
+        sendFixture(host, trial, "below", "COMPACT_BELOW_42");
+        confirmOptIn(host, true, image);
+        return;
+    }
+    confirmOptIn(host, false, image);
+    const auto name = image ? QStringLiteral("approved-current-swatch.png") : QStringLiteral("approved-current-note.txt");
+    auto* summary = control<QPushButton>(host, "loomAiContextSummary");
+    auto* draft = control<QPlainTextEdit>(host, "loomAiPrompt");
+    auto* attachment = control<QLabel>(host, "loomAiMaterial");
+    auto* send = control<QPushButton>(host, "loomAiSend");
+    auto* stop = control<QPushButton>(host, "loomAiStop");
+    const auto draftIsRetained = [&](const QString& text) {
+        return send->isEnabled() && stop->isHidden() && draft->toPlainText() == text && attachment->isVisible() &&
+            attachment->text().contains(name) && control<QCheckBox>(host, "loomAiAllowMaterialUpload")->isChecked();
+    };
+    if (phase == "auto-compaction-reuse") {
+        const auto prompt = fixturePrompt(trial, "over");
+        draft->setPlainText(prompt);
+        selectCurrentAttachment(host, trial, name, image);
+        requestHistoryScope(host, prompt)->reject();
+        until([&] { return draftIsRetained(prompt); }, "dismissing history consent changed the approved attachment draft");
+        chooseHistoryScope(host, prompt, true);
+        waitForAnswer(host, "COMPACT_OVER_56");
+        until([&] { return summary->text() == QStringLiteral("摘要已启用"); },
+            "the attached current turn did not retain its new history summary");
+        return;
+    }
+    verify(phase == "auto-compaction-incremental", "unsupported current attachment fixture phase");
+    until([&] { return summary->text() == QStringLiteral("摘要已启用") && answersWith(host, "COMPACT_OVER_56") == 1; },
+        "cold history did not recover the summary and the attached answer");
+    const auto unsupported = fixturePrompt(trial, "cancel");
+    draft->setPlainText(unsupported);
+    selectCurrentAttachment(host, trial, name, image);
+    chooseHistoryScope(host, unsupported, false);
+    until([&] {
+        return draftIsRetained(unsupported) &&
+            control<QLabel>(host, "loomAiStatus")->text().contains(QStringLiteral("无法统计"));
+    }, "the unavailable tokenizer should leave the exact attachment draft ready to retry");
+    chooseHistoryScope(host, fixturePrompt(trial, "follow"), false);
+    waitForAnswer(host, "COMPACT_REUSED_94");
+}
+
 }
 
 void exerciseInstalledAutoCompaction(InstalledHost& host, const QString& root, const QString& phase)
 {
     const QDir trial(root);
+    const auto current = qEnvironmentVariable("LOOM_AI_CURRENT_ATTACHMENT_TRIAL");
+    if (!current.isEmpty()) {
+        verify(current == "image" || current == "material", "unknown current attachment fixture");
+        exerciseCurrentAttachment(host, trial, phase, current == "image");
+        return;
+    }
     if (qEnvironmentVariableIsSet("LOOM_AI_AUTHORIZED_HISTORY_TRIAL")) {
         exerciseAuthorizedHistory(host, trial, phase);
         return;

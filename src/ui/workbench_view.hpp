@@ -408,7 +408,17 @@ private:
     QPushButton* stop_ = nullptr;
     QString activeId_;
     QHash<QString, ComposerDraft> drafts_;
-    struct Submitted { QString id; quint64 revision; bool keptMaterial; HistoryExcerpt excerpt; WorkspaceFileDraft file; WorkspaceReviewScope review; QVector<loom_ai::ports::AgentPreset> skills; loom_ai::ports::WorkspaceSearchScope search; };
+    struct Submitted {
+        QString id;
+        quint64 revision;
+        bool keptMaterial;
+        HistoryExcerpt excerpt;
+        WorkspaceFileDraft file;
+        WorkspaceReviewScope review;
+        QVector<loom_ai::ports::AgentPreset> skills;
+        loom_ai::ports::WorkspaceSearchScope search;
+        bool lockAttachmentApproval = false;
+    };
     QHash<QString, Submitted> submissions_;
     QVector<loom_ai::ports::AgentPreset> routingSkills_;
     QVector<Message> messages_;

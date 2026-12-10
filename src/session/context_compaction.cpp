@@ -19,14 +19,19 @@ int coveredTurns(const HistorySubmission& input, const QVector<ContextSummaryTur
     return contextSummaryDigest(input.conversationId, turns.mid(0, count)) == summary->digest ? count : 0;
 }
 
-std::optional<ModelTokenBudget> measure(const ModelConfig& config, QVector<ModelMessage> previous, const QString& prompt,
+std::optional<ModelTokenBudget> measure(const ModelConfig& config, QVector<ModelMessage> previous, const HistorySubmission& input,
                                         const Cancelled& stop)
 {
     ModelRequest request;
     request.config = config;
     request.approvedEndpoint = config.endpoint;
-    previous.append({"user", prompt});
+    previous.append({"user", input.prompt});
     request.messages = std::move(previous);
+    for (const auto& material : input.materials)
+        request.materials.append({material.name, QString::fromUtf8(material.content),
+                                  material.allowModelSend && material.approvedEndpoint == input.endpoint});
+    if (input.image)
+        request.image = ModelImage{input.image->content, input.image->mimeType, input.model, QUrl(input.endpoint)};
     return measureLocalContext(request, stop);
 }
 
@@ -48,9 +53,9 @@ QVector<ModelMessage> summaryContextMessages(const QVector<ContextSummaryTurn>& 
 
 ContextCompactionResult compactContext(const HistorySubmission& input, const QVector<ContextSummaryTurn>& turns,
                                        const std::optional<HistorySummary>& expected, const QVector<ModelMessage>& approvedPrevious,
-                                       bool allowAttachedHistoryText, const Cancelled& stop)
+                                       bool allowAttachedHistoryText, bool imageInputEnabled, const Cancelled& stop)
 {
-    const ModelConfig config{ModelProvider::Vllm, input.model, QUrl(input.endpoint)};
+    const ModelConfig config{ModelProvider::Vllm, input.model, QUrl(input.endpoint), imageInputEnabled};
     int covered = coveredTurns(input, turns, expected);
     QString summary = covered ? expected->text : QString{};
     auto previous = summaryContextMessages(turns, covered, summary);
@@ -61,10 +66,14 @@ ContextCompactionResult compactContext(const HistorySubmission& input, const QVe
         });
     if (!approved)
         return {{}, {}, QObject::tr("待发送的历史已变化。草稿已保留，请重新确认发送范围。")};
-    const auto initial = measure(config, previous, input.prompt, stop);
+    const auto initial = measure(config, previous, input, stop);
     if (stop()) return {};
-    if (!initial)
-        return {{}, {}, QObject::tr("无法统计本机模型的上下文。可缩短历史范围、手动压缩或关闭自动压缩后重试。")};
+    if (!initial) {
+        const auto error = input.image || !input.materials.isEmpty()
+            ? QObject::tr("无法统计包含本轮附件的完整输入。草稿已保留，可关闭自动压缩后重新确认发送。")
+            : QObject::tr("无法统计本机模型的上下文。可缩短历史范围、手动压缩或关闭自动压缩后重试。");
+        return {{}, {}, error};
+    }
     const auto contextLimit = initial->contextLimit;
     const auto responseReserve = std::min(contextSummaryMaxOutputTokens, contextLimit / 4);
     const auto inputBudget = contextLimit - responseReserve;
@@ -79,7 +88,7 @@ ContextCompactionResult compactContext(const HistorySubmission& input, const QVe
     };
     if (turns.size() - covered <= 1) return tooLong();
     const auto last = turns.mid(turns.size() - 1);
-    const auto irreducible = measure(config, summaryContextMessages(last, 0), input.prompt, stop);
+    const auto irreducible = measure(config, summaryContextMessages(last, 0), input, stop);
     if (stop()) return {};
     if (!irreducible || irreducible->contextLimit != contextLimit) return invalidBudget();
     if (irreducible->promptTokens >= inputBudget) return tooLong();
@@ -128,7 +137,7 @@ ContextCompactionResult compactContext(const HistorySubmission& input, const QVe
         covered += candidate->turns.size();
         summary = std::move(generated.text);
         previous = summaryContextMessages(turns, covered, summary);
-        const auto compacted = measure(config, previous, input.prompt, stop);
+        const auto compacted = measure(config, previous, input, stop);
         if (stop()) return {};
         if (!compacted || compacted->contextLimit != contextLimit) return invalidBudget();
         if (compacted->promptTokens >= usedTokens) return tooLong();
@@ -138,7 +147,8 @@ ContextCompactionResult compactContext(const HistorySubmission& input, const QVe
             HistorySummary replacement{input.conversationId, turns.at(covered - 1).runId, std::move(summary),
                                        input.endpoint, input.model, digest};
             return {std::move(previous), HistorySummaryUpdate{std::move(replacement), expected,
-                    contextSummaryDigest(input.conversationId, turns), allowAttachedHistoryText}, {}, usage};
+                    contextSummaryDigest(input.conversationId, turns), allowAttachedHistoryText,
+                    contextCompactionInputDigest(input)}, {}, usage};
         }
     }
     return stop() ? ContextCompactionResult{} : tooLong();
