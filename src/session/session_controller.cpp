@@ -196,16 +196,20 @@ void SessionController::bindTo(pr::CancellationToken token)
 
 std::unique_ptr<QWidget> SessionController::createPage()
 {
+    cancelHistorySearch();
+    if (page_) page_->closeHistorySearch();
     for (const auto& run : admitting_)
         if (run->preparingBudget) run->stop.requestCancel();
     auto view = std::make_unique<View>();
     page_ = view.get();
     connect(view.get(), &QObject::destroyed, this, [this] {
+        if (!page_) cancelHistorySearch();
         for (const auto& run : admitting_)
             if (run->preparingBudget && run->compactionPage.isNull()) run->stop.requestCancel();
     });
     goalAgent_.bind(*view);
     view->setCatalogFilter(filter_.title, filter_.archived);
+    view->setIndexedHistorySearch(indexedHistorySearch_);
     summaries_.bind(page_);
     connect(page_, &View::openHistoryRequested, this, [this] {
         if (!page_ || opening_ || stopping_) return;
@@ -364,6 +368,7 @@ void SessionController::openConversationDiagnostics(const QString& conversation,
 void SessionController::openDirectory(const QString& directory, bool remember)
 {
     if (open_ || opening_ || stopping_ || !runs_.isEmpty() || !admitting_.isEmpty()) return;
+    cancelHistorySearch();
     for (auto& title : titleJobs_) title.stop.requestCancel();
     titleJobs_.clear();
     opening_ = true;
@@ -371,6 +376,7 @@ void SessionController::openDirectory(const QString& directory, bool remember)
         db.reset();
         db = std::make_unique<HistoryStore>(directory);
         QSettings prefs(prefsFile(directory), QSettings::IniFormat);
+        const bool indexed = prefs.value("catalog/indexedHistorySearch", false).toBool();
         std::optional<QString> workspace;
         if (prefs.contains("catalog/workspace")) {
             const auto saved = prefs.value("catalog/workspace").toString();
@@ -399,7 +405,7 @@ void SessionController::openDirectory(const QString& directory, bool remember)
         const auto reminderScope = db->reminderScope();
         const auto scheduleScope = db->scheduledWorkflowScope();
         const auto recurringScope = db->recurringWorkflowScope();
-        return [this, directory, remember, settings, conversations, workspace, reminderScope, scheduleScope, recurringScope] {
+        return [this, directory, remember, settings, conversations, workspace, indexed, reminderScope, scheduleScope, recurringScope] {
             opening_ = false;
             if (stopping_) return;
             open_ = true;
@@ -407,6 +413,8 @@ void SessionController::openDirectory(const QString& directory, bool remember)
             settings_ = settings;
             conversations_ = conversations;
             filter_.workspace = workspace;
+            indexedHistorySearch_ = indexed;
+            if (page_) page_->setIndexedHistorySearch(indexed);
             reminders_.setScope(reminderScope);
             schedules_.setScope(scheduleScope, recurringScope);
             load(conversations.isEmpty() ? QString{} : conversations.first().id);
@@ -1388,6 +1396,8 @@ void SessionController::settle(const std::shared_ptr<Run>& run, HistoryOutcome o
         if (run->input.allowAutomaticTitle) titleJobs_.remove(run->admission.conversationId);
         for (const auto& active : runs_) active->stop.requestCancel();
         for (auto& title : titleJobs_) title.stop.requestCancel();
+        cancelHistorySearch();
+        if (page_) page_->closeHistorySearch();
         open_ = false; showError(error); render();
     });
 }
@@ -1422,10 +1432,12 @@ ports::Task SessionController::stop()
 {
     if (stopping_) return stopped_.task();
     stopping_ = true;
+    cancelHistorySearch();
     goalAgent_.detach();
     reminders_.stop();
     schedules_.stop();
     if (page_) {
+        page_->closeHistorySearch();
         page_->closeDelegatedReview();
         page_->closeDeliverables();
         page_->closeHistoryImage();

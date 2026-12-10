@@ -1,5 +1,5 @@
 add_library(loom_ai_sqlite STATIC ../../third_party/sqlite/sqlite3.c)
-target_compile_definitions(loom_ai_sqlite PRIVATE SQLITE_OMIT_LOAD_EXTENSION SQLITE_DQS=0)
+target_compile_definitions(loom_ai_sqlite PRIVATE SQLITE_OMIT_LOAD_EXTENSION SQLITE_DQS=0 SQLITE_ENABLE_FTS5)
 target_include_directories(loom_ai_sqlite PUBLIC ../../third_party/sqlite)
 
 add_library(loom_ai_history STATIC history_store.cpp history_store.hpp workspace_review_metadata.cpp)

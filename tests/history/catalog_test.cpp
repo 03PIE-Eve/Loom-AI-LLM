@@ -233,6 +233,101 @@ static void workspaces()
           "ungrouped branch, hit identity or scoped receipt lost on reopen");
 }
 
+static void indexedMessageSearch()
+{
+    QTemporaryDir dir;
+    check(dir.isValid(), "indexed history fixture");
+    QString group, original;
+    {
+        HistoryStore store(dir.path());
+        group = store.createWorkspace("search workspace");
+        const auto excluded = store.createWorkspace("excluded workspace");
+        original = store.createConversation("original", group);
+        const auto other = store.createConversation("other", excluded);
+        auto question = input(original, "question");
+        question.prompt = QStringLiteral("连写总部报告内容 蓝色 100%_? a\"b OR NEAR* 🙂🙂");
+        question.materials.front().content = "attachment-only marker";
+        const auto first = store.submit(question);
+        check(store.finish(first.runId, first.attemptId, HistoryOutcome::Failed, "failed-only marker"), "finish primary attempt");
+        const auto beforeRetry = store.searchIndexedMessages("mission ranking", false, group);
+        check(beforeRetry.ranked && beforeRetry.hits.isEmpty(), "empty result did not execute ranked search");
+
+        const auto retry = store.retry(first.taskId, "retry");
+        check(store.appendPublicEvent(retry.runId, "diagnostic", "tool_completed", "event-only marker"), "append event fixture");
+        check(store.finish(retry.runId, retry.attemptId, HistoryOutcome::Completed,
+                           "mission ranking mission ranking mission ranking"), "finish indexed retry");
+        const auto recent = store.submit(input(original, "recent"));
+        check(store.finish(recent.runId, recent.attemptId, HistoryOutcome::Completed,
+                           QString(800, 'x') + " MISSION\n\tRANKING"), "finish recent response");
+        auto messageRank = input(original, "individual messages");
+        messageRank.prompt = QString(800, 'z') + " message-specific ranking";
+        const auto combined = store.submit(messageRank);
+        check(store.finish(combined.runId, combined.attemptId, HistoryOutcome::Completed,
+                           "message-specific ranking message-specific ranking"), "finish separate message ranks");
+
+        for (int index = 0; index != 102; ++index) {
+            const auto run = store.submit(input(other, QString::number(index)));
+            check(store.finish(run.runId, run.attemptId, HistoryOutcome::Completed, "mission ranking mission ranking"),
+                  "finish other workspace fixture");
+        }
+
+        const auto ranked = store.searchIndexedMessages("MISSION RANKING", false, group);
+        const auto literal = store.searchMessages("MISSION RANKING", false, group);
+        check(ranked.ranked && ranked.hits.size() == 2 && ranked.hits.front().runId == retry.runId &&
+              literal.size() == 2 && literal.front().runId == recent.runId,
+              "index did not rank by relevance after applying the workspace scope");
+        check(store.searchIndexedMessages("mission ranking", false, excluded).hits.size() == 100,
+              "indexed search did not cap results within the selected scope");
+        const auto sameRun = store.searchIndexedMessages("message-specific ranking", false, group);
+        check(sameRun.ranked && sameRun.hits.size() == 2 && sameRun.hits.front().runId == combined.runId &&
+              sameRun.hits.front().kind == HistorySearchKind::Answer && sameRun.hits.back().kind == HistorySearchKind::Prompt,
+              "separate public messages on one run did not receive separate relevance");
+
+        for (const auto& term : {QStringLiteral("总部报告"), QStringLiteral("100%_?"), QStringLiteral("a\"b OR NEAR*")}) {
+            const auto result = store.searchIndexedMessages(term, false, group);
+            check(result.ranked && result.hits.size() == 1 && result.hits.front().runId == first.runId &&
+                  result.hits.front().kind == HistorySearchKind::Prompt, "indexed literal or retry projection changed");
+        }
+        const auto shortQuery = store.searchIndexedMessages(QStringLiteral("蓝色"), false, group);
+        check(!shortQuery.ranked && shortQuery.hits.size() == 1 && shortQuery.hits.front().runId == first.runId,
+              "short Unicode query did not fall back to literal matching");
+        const auto supplementary = store.searchIndexedMessages(QStringLiteral("🙂🙂"), false, group);
+        check(!supplementary.ranked && supplementary.hits.size() == 1 && supplementary.hits.front().runId == first.runId,
+              "two supplementary characters should be short despite their UTF-16 length");
+        for (const auto term : {"attachment-only marker", "failed-only marker", "event-only marker"})
+            check(store.searchIndexedMessages(term, false, group).hits.isEmpty(), "index exposed content outside the message projection");
+
+        const auto branch = store.branchFrom(retry.runId);
+        store.setArchived(branch, true);
+        const auto archive = store.searchIndexedMessages("mission ranking", true, group);
+        check(archive.ranked && archive.hits.size() == 1 && archive.hits.front().conversationId == branch,
+              "branch content or archive scope is stale");
+        store.moveConversation(original, excluded);
+        check(store.searchIndexedMessages("mission ranking", false, group).hits.isEmpty(), "workspace move retained obsolete hits");
+        store.removeWorkspace(group);
+        const auto unassigned = store.searchIndexedMessages("mission ranking", true, QString{});
+        check(unassigned.ranked && unassigned.hits.size() == 1 && unassigned.hits.front().conversationId == branch,
+              "removed workspace did not expose its formerly scoped archive in the unassigned scope");
+
+        store.releaseSearchIndex();
+        int checks = 0;
+        const auto cancelled = store.searchIndexedMessages("mission ranking", false, excluded, [&] { return ++checks == 6; });
+        check(!cancelled.ranked && cancelled.hits.isEmpty(), "cancelled rebuild returned partial hits");
+        const auto rebuilt = store.searchIndexedMessages("mission ranking", false, excluded);
+        check(rebuilt.ranked && rebuilt.hits.size() == 100, "cancelled rebuild did not leave a usable history index");
+        checks = 0;
+        check(store.searchMessages("mission ranking", false, excluded, [&] { return ++checks == 5; }).isEmpty(),
+              "cancelled literal scan returned partial hits");
+        store.releaseSearchIndex();
+    }
+    check(QDir(dir.path()).entryList(QDir::Files | QDir::Hidden) == QStringList{"history.sqlite3"},
+          "derived index or journal survived closing the history");
+    HistoryStore reopened(dir.path());
+    const auto scoped = reopened.searchIndexedMessages("mission ranking", false, group);
+    check(scoped.ranked && scoped.hits.isEmpty() && reopened.conversation(original).has_value(),
+          "cold index rebuild changed canonical history or restored removed scope");
+}
+
 static void firstTurnTitles()
 {
     QTemporaryDir dir;
@@ -408,6 +503,7 @@ int main(int argc, char** argv)
         workspaces();
         workspaceRootsUpgrade();
         workspaceSearchArtifacts();
+        indexedMessageSearch();
         firstTurnTitles();
         return 0;
     } catch (const std::exception& e) {

@@ -33,8 +33,7 @@ void SessionController::bindCatalog(View* page)
         jump_.reset();
         if (filter_.archived) {
             filter_.archived = false;
-            ++searchGeneration_;
-            searchHits_.clear();
+            cancelHistorySearch();
             page_->setCatalogFilter(filter_.title, false);
         }
         load({});
@@ -68,8 +67,8 @@ void SessionController::bindCatalog(View* page)
         if (filter_.archived != archived) {
             goalAgent_.revoke(selected_);
             revokeWorkspaceSearch();
-            ++searchGeneration_;
-            searchHits_.clear();
+            cancelHistorySearch();
+            page_->closeHistorySearch();
             jump_.reset();
         }
         filter_.archived = archived;
@@ -77,6 +76,7 @@ void SessionController::bindCatalog(View* page)
         load(selected_);
     });
     connect(page, &View::historySearchRequested, this, &SessionController::searchHistory);
+    connect(page, &View::indexedHistorySearchRequested, this, &SessionController::setIndexedHistorySearch);
     connect(page, &View::historyHitRequested, this, &SessionController::openSearchHit);
 }
 
@@ -85,8 +85,8 @@ void SessionController::selectWorkspace(std::optional<QString> workspace)
     if (stopping_ || !open_ || workspace == filter_.workspace) return;
     goalAgent_.revoke(selected_);
     revokeWorkspaceSearch();
-    ++searchGeneration_;
-    searchHits_.clear();
+    cancelHistorySearch();
+    if (page_) page_->closeHistorySearch();
     jump_.reset();
     filter_.workspace = std::move(workspace);
     QSettings prefs(QDir(directory_).filePath("models.ini"), QSettings::IniFormat);
@@ -99,6 +99,11 @@ void SessionController::selectWorkspace(std::optional<QString> workspace)
 void SessionController::catalog(const CatalogCommand& command)
 {
     if (!open_ || stopping_) return;
+    if (command.action == CatalogAction::Archive || command.action == CatalogAction::MoveSession ||
+        command.action == CatalogAction::RemoveWorkspace) {
+        cancelHistorySearch();
+        if (page_) page_->closeHistorySearch();
+    }
     if (command.action == CatalogAction::Rename || command.action == CatalogAction::Archive ||
         command.action == CatalogAction::MoveSession) {
         auto title = titleJobs_.find(command.id);
@@ -143,23 +148,61 @@ void SessionController::catalog(const CatalogCommand& command)
     }, [this](const QString& error) { showError(error); });
 }
 
+void SessionController::cancelHistorySearch()
+{
+    historySearchStop_.requestCancel();
+    ++searchGeneration_;
+    searchHits_.clear();
+}
+
+void SessionController::setIndexedHistorySearch(bool enabled)
+{
+    if (!open_ || stopping_ || indexedHistorySearch_ == enabled) return;
+    cancelHistorySearch();
+    indexedHistorySearch_ = enabled;
+    if (!enabled) {
+        lane_.post([](HistoryLane::Storage& db) {
+            if (db) db->releaseSearchIndex();
+            return HistoryLane::Delivered{};
+        }, [this](const QString& error) { showError(error); });
+    }
+    QSettings prefs(QDir(directory_).filePath("models.ini"), QSettings::IniFormat);
+    prefs.setValue("catalog/indexedHistorySearch", enabled);
+    prefs.sync();
+    if (prefs.status() != QSettings::NoError) showError(tr("无法保存会话搜索设置。"));
+}
+
 void SessionController::searchHistory(const QString& request, const QString& text)
 {
-    const auto generation = ++searchGeneration_;
-    searchHits_.clear();
+    cancelHistorySearch();
     if (!open_ || stopping_ || request.isEmpty() || text.simplified().isEmpty()) return;
-    lane_.post([this, request, text, generation, view = page_, filter = filter_](HistoryLane::Storage& db) {
-        auto hits = db->searchMessages(text, filter.archived, filter.workspace);
-        return [this, view, request, generation, hits] {
-            if (stopping_ || generation != searchGeneration_ || !view || view != page_) return;
+    historySearchStop_ = plugin_runtime::CancellationSource{};
+    const auto generation = searchGeneration_;
+    const auto cancelled = [stop = historySearchStop_.token(), lifetime = lifetime_] {
+        return stop.isCancellationRequested() || lifetime.isCancellationRequested();
+    };
+    lane_.post([this, request, text, generation, view = page_, filter = filter_, indexed = indexedHistorySearch_, cancelled]
+               (HistoryLane::Storage& db) -> HistoryLane::Delivered {
+        if (!db || cancelled()) return {};
+        HistoryIndexedSearchResult result;
+        if (indexed) result = db->searchIndexedMessages(text, filter.archived, filter.workspace, cancelled);
+        else result.hits = db->searchMessages(text, filter.archived, filter.workspace, cancelled);
+        if (cancelled()) return {};
+        using loom::ai::ui::HistorySearchOrder;
+        const auto order = indexed ? (result.ranked ? HistorySearchOrder::Relevance : HistorySearchOrder::LiteralFallback)
+                                   : HistorySearchOrder::Recent;
+        return [this, view, request, generation, order, hits = std::move(result.hits)] {
+            if (stopping_ || !open_ || generation != searchGeneration_ || !view || view != page_) return;
             searchHits_ = hits;
             QVector<loom::ai::ui::HistorySearchHit> items;
+            items.reserve(hits.size());
             for (const auto& hit : hits)
                 items.append({hit.conversationId, hit.runId, hit.title, hit.snippet, hit.kind == HistorySearchKind::Answer});
-            view->setHistorySearchResults(request, items);
+            view->setHistorySearchResults(request, items, {}, order);
         };
     }, [this, request, view = page_, generation](const QString& error) {
-        if (generation == searchGeneration_ && view && view == page_) view->setHistorySearchResults(request, {}, error);
+        if (!stopping_ && open_ && generation == searchGeneration_ && view && view == page_)
+            view->setHistorySearchResults(request, {}, error);
     });
 }
 

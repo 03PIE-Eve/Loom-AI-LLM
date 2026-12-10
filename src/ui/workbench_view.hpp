@@ -62,6 +62,7 @@ struct HistorySearchHit {
     QString sessionId, runId, title, snippet;
     bool answer = false;
 };
+enum class HistorySearchOrder { Recent, Relevance, LiteralFallback };
 
 struct Reference {
     QString label;
@@ -128,7 +129,10 @@ public:
     void setSessions(const QVector<SessionSummary>& sessions, const QString& activeId, const QString& activeTitle = {});
     void setCatalogFilter(const QString& title, bool archived);
     void setWorkspaces(const QVector<WorkspaceSummary>& workspaces, const QString& selectedId, bool allWorkspaces);
-    void setHistorySearchResults(const QString& requestId, const QVector<HistorySearchHit>& hits, const QString& error = {});
+    void setIndexedHistorySearch(bool enabled);
+    void closeHistorySearch();
+    void setHistorySearchResults(const QString& requestId, const QVector<HistorySearchHit>& hits, const QString& error = {},
+                                 HistorySearchOrder order = HistorySearchOrder::Recent);
     void revealHistoryHit(const QString& sessionId, const QString& runId, bool answer);
     void setTranscript(const QVector<Message>& messages, const QString& draft = {});
     void showHistoryImage(const QString& conversation, const QString& run, const QString& name,
@@ -201,6 +205,7 @@ Q_SIGNALS:
     void removeWorkspaceRequested(const QString& id);
     void moveSessionRequested(const QString& sessionId, const QString& workspaceId);
     void historySearchRequested(const QString& requestId, const QString& query);
+    void indexedHistorySearchRequested(bool enabled);
     void historyHitRequested(const QString& sessionId, const QString& runId, bool answer);
     void historyImageRequested(const QString& conversation, const QString& run);
     void openHistoryRequested();
@@ -274,7 +279,6 @@ private:
     void showWorkspaceActions();
     void appendWorkspaceMoves(QMenu& menu, const QString& sessionId, const QString& fromWorkspace);
     void openHistorySearch();
-    void closeHistorySearch();
     void buildComposer(QVBoxLayout& layout);
     void buildApproval(QVBoxLayout& layout);
     void chooseMaterial();
@@ -346,6 +350,7 @@ private:
     QLabel* historyImagePixels_ = nullptr;
     QScrollArea* historyImageScroll_ = nullptr;
     QString searchRequest_;
+    bool indexedHistorySearch_ = false;
     QVector<WorkspaceSummary> workspaces_;
     QString selectedWorkspace_;
     bool allWorkspaces_ = true;
