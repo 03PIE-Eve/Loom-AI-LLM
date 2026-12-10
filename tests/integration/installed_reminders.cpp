@@ -11,6 +11,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QTreeWidget>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
@@ -24,11 +25,11 @@ const QString prompt = QStringLiteral("核对合成样本 407 的记录。");
 
 void selectConversation(InstalledHost& host)
 {
-    auto* sessions = control<QListWidget>(host, "loomAiSessions");
-    until([&] { return sessions->count() == 1; }, "saved reminder fixture conversation not listed");
-    verify(sessions->item(0)->data(Qt::UserRole) == QStringLiteral("shared-reminder-conversation"),
+    auto* sessions = control<QTreeWidget>(host, "loomAiSessions");
+    until([&] { return sessions->topLevelItemCount() == 1; }, "saved reminder fixture conversation not listed");
+    verify(sessions->topLevelItem(0)->data(0, Qt::UserRole) == QStringLiteral("shared-reminder-conversation"),
            "current history loaded the wrong conversation identity");
-    sessions->setCurrentRow(0);
+    sessions->setCurrentItem(sessions->topLevelItem(0));
     until([&] { return control<QPushButton>(host, "loomAiReminders")->isVisible(); },
           "conversation did not expose its installed reminder service or committed inbox");
 }
@@ -162,12 +163,12 @@ constexpr auto bodyDateDelayMs = 9600000;
 
 void selectProposalConversation(InstalledHost& host, const QString& id)
 {
-    auto* sessions = control<QListWidget>(host, "loomAiSessions");
-    QListWidgetItem* selected = nullptr;
+    auto* sessions = control<QTreeWidget>(host, "loomAiSessions");
+    QTreeWidgetItem* selected = nullptr;
     until([&] {
-        for (int i = 0; i < sessions->count(); ++i) {
-            if (sessions->item(i)->data(Qt::UserRole).toString() == id) {
-                selected = sessions->item(i);
+        for (int i = 0; i < sessions->topLevelItemCount(); ++i) {
+            if (sessions->topLevelItem(i)->data(0, Qt::UserRole).toString() == id) {
+                selected = sessions->topLevelItem(i);
                 return true;
             }
         }

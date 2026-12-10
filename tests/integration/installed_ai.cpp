@@ -2,6 +2,7 @@
 #include "installed_auto_compaction.hpp"
 #include "installed_auto_title.hpp"
 #include "installed_indexed_history.hpp"
+#include "installed_session_catalog.hpp"
 #include "installed_skills.hpp"
 #include "installed_reminders.hpp"
 #include "installed_files.hpp"
@@ -31,6 +32,7 @@
 #include <QInputDialog>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QTreeWidget>
 #include <QMenu>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -142,9 +144,9 @@ void exerciseDefaultHistory(const Inputs& input, const QString& root, const QStr
     until([&] { return prompt->isEnabled(); },
           "opening standalone chat did not enable input without selecting a history directory");
     verify(host.chat()->findChildren<QFileDialog*>().isEmpty(), "opening chat displayed a history file-picker");
-    auto* sessions = control<QListWidget>(host, "loomAiSessions");
+    auto* sessions = control<QTreeWidget>(host, "loomAiSessions");
     if (!reopening) {
-        verify(sessions->count() == 0, "a new history location inherited sessions from another workspace");
+        verify(sessions->topLevelItemCount() == 0, "a new history location inherited sessions from another workspace");
         auto* modelButton = control<QPushButton>(host, "loomAiModel");
         modelButton->click();
         auto* provider = control<QComboBox>(host, "loomAiProvider");
@@ -159,12 +161,12 @@ void exerciseDefaultHistory(const Inputs& input, const QString& root, const QStr
         until([&] { return send->isEnabled(); }, "entering a prompt did not enable Send after default history startup");
         send->click();
     } else {
-        until([&] { return sessions->count() == 1; }, "cold standalone chat did not restore its single session");
-        sessions->setCurrentRow(0);
+        until([&] { return sessions->topLevelItemCount() == 1; }, "cold standalone chat did not restore its single session");
+        sessions->setCurrentItem(sessions->topLevelItem(0));
         verify(control<QPushButton>(host, "loomAiModel")->text().contains(QStringLiteral("离线重放")),
                "cold standalone chat lost the model selection from its history directory");
     }
-    until([&] { return sessions->count() == 1 && answersWith(host, question) == 1 &&
+    until([&] { return sessions->topLevelItemCount() == 1 && answersWith(host, question) == 1 &&
         control<QPushButton>(host, "loomAiStop")->isHidden(); }, "standalone chat did not save or restore the replay answer");
     for (const auto& other : {firstQuestion, secondQuestion, explicitQuestion}) {
         if (other != question) verify(answersWith(host, other) == 0, "another history location's answer leaked into this workspace");
@@ -467,7 +469,7 @@ void exerciseLiveCatalog(const Inputs& input, const QString& root, bool reopen)
         until([&] { return answersWith(host, "quartz") == 1 && control<QPushButton>(host, "loomAiStop")->isHidden(); },
               "no completed local model answer in the named workspace", 45000);
     }
-    until([&] { return workspace->currentText() == name && control<QListWidget>(host, "loomAiSessions")->count() == 1; },
+    until([&] { return workspace->currentText() == name && control<QTreeWidget>(host, "loomAiSessions")->topLevelItemCount() == 1; },
           "workspace or membership did not survive admission/reopen");
     control<QPushButton>(host, "loomAiNew")->click();
     until([&] { return answersWith(host, "quartz") == 0; }, "scratch conversation did not clear the transcript");
@@ -498,7 +500,7 @@ void exerciseLiveCatalog(const Inputs& input, const QString& root, bool reopen)
                "cold reopen changed the redacted diagnostic snapshot");
         workspace->setCurrentIndex(1);
         QMetaObject::invokeMethod(workspace, "activated", Q_ARG(int, 1));
-        until([&] { return control<QListWidget>(host, "loomAiSessions")->count() == 0; }, "workspace filter leaked a conversation");
+        until([&] { return control<QTreeWidget>(host, "loomAiSessions")->topLevelItemCount() == 0; }, "workspace filter leaked a conversation");
         verify(!control<QPushButton>(host, "loomAiConversationStatistics")->isVisible(),
                "an unrelated workspace exposed another conversation's statistics");
         control<QPushButton>(host, "loomAiHistorySearch")->click();
@@ -603,9 +605,9 @@ QJsonObject inspectDeliverable(InstalledHost& host, const QString& kind, const Q
 
 void verifyDelegatedReviewNavigation(InstalledHost& host, const QDir& trial, const QDir& evidence, bool reopen)
 {
-    const auto* sessions = control<QListWidget>(host, "loomAiSessions");
+    const auto* sessions = control<QTreeWidget>(host, "loomAiSessions");
     verify(sessions->currentItem(), "the parent conversation was not selected");
-    const auto parent = sessions->currentItem()->data(Qt::UserRole).toString();
+    const auto parent = sessions->currentItem()->data(0, Qt::UserRole).toString();
     verify(!parent.isEmpty(), "the parent conversation has no identity");
     auto* catalog = control<QPushButton>(host, "loomAiDelegatedReviews");
     verify(catalog->isVisible(), "the parent conversation has no delegated-review catalog");
@@ -649,7 +651,7 @@ void verifyDelegatedReviewNavigation(InstalledHost& host, const QDir& trial, con
     verify(back, "the child session has no parent return action");
     back->click();
     verify(!dialog->isVisible(), "return did not close the child session");
-    verify(sessions->currentItem() && sessions->currentItem()->data(Qt::UserRole).toString() == parent,
+    verify(sessions->currentItem() && sessions->currentItem()->data(0, Qt::UserRole).toString() == parent,
            "return changed the selected parent conversation");
     const auto answers = control<QScrollArea>(host, "loomAiTranscriptScroll")->findChildren<QTextBrowser*>();
     const auto hasAnswer = [&](const QString& marker) {
@@ -751,11 +753,11 @@ void exerciseScheduledWorkflow(const Inputs& input, const QString& root, const Q
                            control<QPushButton>(host, "loomAiOpenHistory")->isHidden(); }, "scheduled history did not open");
     } else if (phase == "scheduled-create") {
         host.showChat();
-        auto* sessions = control<QListWidget>(host, "loomAiSessions");
+        auto* sessions = control<QTreeWidget>(host, "loomAiSessions");
         auto* open = control<QPushButton>(host, "loomAiScheduledWorkflows");
-        until([&] { return sessions->count() == 1 && open->isVisible() && open->isEnabled(); },
+        until([&] { return sessions->topLevelItemCount() == 1 && open->isVisible() && open->isEnabled(); },
               "scheduled workspace did not expose the appointment action");
-        verify(sessions->item(0)->data(Qt::UserRole).toString() == QStringLiteral("scheduled-proof-conversation"),
+        verify(sessions->topLevelItem(0)->data(0, Qt::UserRole).toString() == QStringLiteral("scheduled-proof-conversation"),
                "appointment opened in a different conversation");
         open->click();
         auto* dialog = control<QDialog>(host, "loomAiScheduledWorkflowDialog");
@@ -896,11 +898,11 @@ void exerciseRecurringWorkflow(const Inputs& input, const QString& root, const Q
     verify(!host.chat(), "recurring workflow host opened the AI view before the test requested it");
     if (phase == "recurring-create") {
         host.showChat();
-        auto* sessions = control<QListWidget>(host, "loomAiSessions");
+        auto* sessions = control<QTreeWidget>(host, "loomAiSessions");
         auto* open = control<QPushButton>(host, "loomAiScheduledWorkflows");
-        until([&] { return sessions->count() == 1 && open->isVisible() && open->isEnabled(); },
+        until([&] { return sessions->topLevelItemCount() == 1 && open->isVisible() && open->isEnabled(); },
               "recurring appointment manager did not become available");
-        verify(sessions->item(0)->data(Qt::UserRole).toString() == "scheduled-proof-conversation",
+        verify(sessions->topLevelItem(0)->data(0, Qt::UserRole).toString() == "scheduled-proof-conversation",
                "recurring appointment manager opened in a different conversation");
         open->click();
         auto* dialog = control<QDialog>(host, "loomAiScheduledWorkflowDialog");
@@ -1378,6 +1380,8 @@ int main(int argc, char** argv)
             const QStringList titlePhases{"auto-title-seed", "auto-title-live", "auto-title-reopen"};
             const QStringList indexedHistoryPhases{"indexed-history-init", "indexed-history-search",
                                                    "indexed-history-reopen", "indexed-history-disabled"};
+            const QStringList catalogPhases{"session-catalog-init", "session-catalog-organize",
+                                            "session-catalog-reopen", "session-catalog-move"};
             const QStringList reminderPhases{"reminder-init", "reminder-init-other", "reminder-create", "reminder-check-other",
                                             "reminder-deliver", "reminder-reopen", "calendar-old", "calendar-create",
                                             "calendar-reopen", "calendar-deliver", "calendar-final", "reminder-init-management",
@@ -1385,6 +1389,7 @@ int main(int argc, char** argv)
             const QStringList artifactPhases{"live-agent-workspace-artifact", "reopen-agent-workspace-artifact",
                                              "legacy-agent-workspace-artifact", "restore-agent-workspace-artifact"};
             verify(live.isEmpty() || compactionPhases.contains(live) || titlePhases.contains(live) || indexedHistoryPhases.contains(live) ||
+                catalogPhases.contains(live) ||
                 artifactPhases.contains(live) || workflowPhases.contains(live) || scheduledPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
@@ -1446,6 +1451,12 @@ int main(int argc, char** argv)
             if (indexedHistoryPhases.contains(live)) {
                 const auto shared = qEnvironmentVariable("LOOM_AI_INDEXED_HISTORY_TRIAL");
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated indexed history trial");
+                child(arguments, live, shared);
+                return 0;
+            }
+            if (catalogPhases.contains(live)) {
+                const auto shared = qEnvironmentVariable("LOOM_AI_SESSION_CATALOG_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated session catalog trial");
                 child(arguments, live, shared);
                 return 0;
             }
@@ -1775,6 +1786,18 @@ int main(int argc, char** argv)
             host.showChat();
             waitForDirectOnly(host);
             exerciseInstalledIndexedHistory(host, phase);
+            host.close();
+        }
+        else if (phase.startsWith("session-catalog-")) {
+            const QDir trial(root);
+            InstalledHost host(input.runtime, trial.filePath("workspace"));
+            if (phase == "session-catalog-init") {
+                install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+            }
+            host.showChat();
+            waitForDirectOnly(host);
+            exerciseInstalledSessionCatalog(host, phase);
             host.close();
         }
         else if (phase == QStringLiteral("live-summary")) exerciseLiveSummary(input, root);

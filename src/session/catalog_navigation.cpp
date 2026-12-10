@@ -78,6 +78,25 @@ void SessionController::bindCatalog(View* page)
     connect(page, &View::historySearchRequested, this, &SessionController::searchHistory);
     connect(page, &View::indexedHistorySearchRequested, this, &SessionController::setIndexedHistorySearch);
     connect(page, &View::historyHitRequested, this, &SessionController::openSearchHit);
+    connect(page, &View::sessionCatalogLayoutRequested, this, [this, page](const QString& mode, const QStringList& collapsed) {
+        if (page_ == page) setSessionCatalogLayout(mode, collapsed);
+    });
+}
+
+void SessionController::setSessionCatalogLayout(const QString& mode, QStringList collapsed)
+{
+    if (!open_ || stopping_ || (mode != "flat" && mode != "workspace" && mode != "tree")) return;
+    collapsed.removeDuplicates();
+    collapsed.sort();
+    if (mode == sessionCatalogMode_ && collapsed == collapsedWorkspaces_) return;
+    sessionCatalogMode_ = mode;
+    collapsedWorkspaces_ = std::move(collapsed);
+    if (page_) page_->setSessionCatalogLayout(sessionCatalogMode_, collapsedWorkspaces_);
+    QSettings prefs(QDir(directory_).filePath("models.ini"), QSettings::IniFormat);
+    prefs.setValue("catalog/sessionCatalogMode", sessionCatalogMode_);
+    prefs.setValue("catalog/collapsedWorkspaces", collapsedWorkspaces_);
+    prefs.sync();
+    if (prefs.status() != QSettings::NoError) showError(tr("无法保存会话视图设置。"));
 }
 
 void SessionController::selectWorkspace(std::optional<QString> workspace)
@@ -128,6 +147,11 @@ void SessionController::catalog(const CatalogCommand& command)
         auto created = applyCatalog(*db, command);
         return [this, created, command, origin, scope, archived] {
             if (stopping_) return;
+            if (command.action == CatalogAction::RemoveWorkspace && collapsedWorkspaces_.contains(command.id)) {
+                auto collapsed = collapsedWorkspaces_;
+                collapsed.removeAll(command.id);
+                setSessionCatalogLayout(sessionCatalogMode_, std::move(collapsed));
+            }
             if (command.action == CatalogAction::RemoveWorkspace && filter_.workspace == command.id) {
                 selectWorkspace(QString{});
                 return;
@@ -213,6 +237,12 @@ void SessionController::openSearchHit(const QString& conversation, const QString
         return hit.conversationId == conversation && hit.runId == run && (hit.kind == HistorySearchKind::Answer) == answer;
     });
     if (!found) return;
+    if (!filter_.title.isEmpty() && std::none_of(conversations_.cbegin(), conversations_.cend(), [&](const auto& item) {
+            return item.id == conversation;
+        })) {
+        filter_.title.clear();
+        page_->setCatalogFilter({}, filter_.archived);
+    }
     // load verifies current archive/group membership and projects only real messages of this Run.
     jump_ = SearchJump{conversation, run, answer};
     load(conversation);

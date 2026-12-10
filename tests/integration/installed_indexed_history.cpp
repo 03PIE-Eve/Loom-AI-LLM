@@ -7,6 +7,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QTreeWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
 
@@ -55,7 +56,7 @@ void selectWorkspace(const InstalledHost& host, const QString& workspace, int ex
         "the installed catalog did not activate the fixture workspace");
     until([&] {
         return picker->currentData().toString() == workspace &&
-            control<QListWidget>(host, "loomAiSessions")->count() == expectedSessions;
+            control<QTreeWidget>(host, "loomAiSessions")->topLevelItemCount() == expectedSessions;
     }, "the catalog did not settle the selected workspace");
 }
 
@@ -100,7 +101,7 @@ void searchCurrentHistory(InstalledHost& host)
     selectWorkspace(host, QStringLiteral("index-alpha"), 2);
     auto* archived = control<QCheckBox>(host, "loomAiCatalogArchived");
     archived->click();
-    until([&] { return control<QListWidget>(host, "loomAiSessions")->count() == 1; },
+    until([&] { return control<QTreeWidget>(host, "loomAiSessions")->topLevelItemCount() == 1; },
         "archive scope did not isolate the archived fixture");
     openSearch(host, true);
     setQuery(host, term);

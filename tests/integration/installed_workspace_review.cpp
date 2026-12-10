@@ -8,6 +8,7 @@
 #include <QJsonDocument>
 #include <QLabel>
 #include <QListWidget>
+#include <QTreeWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
 
@@ -66,9 +67,9 @@ void exerciseInstalledWorkspaceReview(InstalledHost& host, const QString& trial,
     verify(changes.size() == 3, "test needs added, edited and deleted files");
     const bool cold = phase == "reopen-workspace-review";
     if (cold) {
-        auto* sessions = control<QListWidget>(host, "loomAiSessions");
-        until([&] { return sessions->count() == 1; }, "review workspace lost its conversation");
-        sessions->setCurrentRow(0);
+        auto* sessions = control<QTreeWidget>(host, "loomAiSessions");
+        until([&] { return sessions->topLevelItemCount() == 1; }, "review workspace lost its conversation");
+        sessions->setCurrentItem(sessions->topLevelItem(0));
     } else {
         record->click();
         verify(record->isChecked(), "review checkbox did not accept user choice");

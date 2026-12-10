@@ -6,6 +6,7 @@
 #include <QElapsedTimer>
 #include <QLabel>
 #include <QListWidget>
+#include <QTreeWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSettings>
@@ -118,7 +119,7 @@ void run()
             wait([&] { return send->isEnabled(); }, "send not ready");
             send->click();
         };
-        wait([&] { return widget<QListWidget>(page.get(),"loomAiSessions")->currentItem() != nullptr; }, "existing conversation not restored");
+        wait([&] { return widget<QTreeWidget>(page.get(),"loomAiSessions")->currentItem() != nullptr; }, "existing conversation not restored");
         submit("ordinary");
         wait([&] { return answers() == 1; }, "without Files lost normal Q&A");
         check(!checkBox->isVisible() && buttons().isEmpty(), "unrequested review surfaced");

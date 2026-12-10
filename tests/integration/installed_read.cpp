@@ -14,6 +14,7 @@
 #include <QJsonDocument>
 #include <QLabel>
 #include <QListWidget>
+#include <QTreeWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSaveFile>
@@ -98,9 +99,9 @@ void expectCompleted(InstalledHost& host)
 void reopenWorkspaceRead(InstalledHost& host)
 {
     selectInstalledWorkspace(host, workspace);
-    auto* sessions = control<QListWidget>(host, "loomAiSessions");
-    until([&] { return sessions->count() == 1; }, "cold workspace reopen did not restore one read conversation");
-    sessions->setCurrentRow(0);
+    auto* sessions = control<QTreeWidget>(host, "loomAiSessions");
+    until([&] { return sessions->topLevelItemCount() == 1; }, "cold workspace reopen did not restore one read conversation");
+    sessions->setCurrentItem(sessions->topLevelItem(0));
     expectCompleted(host);
 }
 

@@ -210,6 +210,7 @@ std::unique_ptr<QWidget> SessionController::createPage()
     goalAgent_.bind(*view);
     view->setCatalogFilter(filter_.title, filter_.archived);
     view->setIndexedHistorySearch(indexedHistorySearch_);
+    view->setSessionCatalogLayout(sessionCatalogMode_, collapsedWorkspaces_);
     summaries_.bind(page_);
     connect(page_, &View::openHistoryRequested, this, [this] {
         if (!page_ || opening_ || stopping_) return;
@@ -377,6 +378,11 @@ void SessionController::openDirectory(const QString& directory, bool remember)
         db = std::make_unique<HistoryStore>(directory);
         QSettings prefs(prefsFile(directory), QSettings::IniFormat);
         const bool indexed = prefs.value("catalog/indexedHistorySearch", false).toBool();
+        const auto savedMode = prefs.value("catalog/sessionCatalogMode").toString();
+        const auto catalogMode = savedMode == "workspace" || savedMode == "tree" ? savedMode : QStringLiteral("flat");
+        auto collapsed = prefs.value("catalog/collapsedWorkspaces").toStringList();
+        collapsed.removeDuplicates();
+        collapsed.sort();
         std::optional<QString> workspace;
         if (prefs.contains("catalog/workspace")) {
             const auto saved = prefs.value("catalog/workspace").toString();
@@ -405,7 +411,8 @@ void SessionController::openDirectory(const QString& directory, bool remember)
         const auto reminderScope = db->reminderScope();
         const auto scheduleScope = db->scheduledWorkflowScope();
         const auto recurringScope = db->recurringWorkflowScope();
-        return [this, directory, remember, settings, conversations, workspace, indexed, reminderScope, scheduleScope, recurringScope] {
+        return [this, directory, remember, settings, conversations, workspace, indexed, catalogMode, collapsed,
+                reminderScope, scheduleScope, recurringScope] {
             opening_ = false;
             if (stopping_) return;
             open_ = true;
@@ -414,7 +421,12 @@ void SessionController::openDirectory(const QString& directory, bool remember)
             conversations_ = conversations;
             filter_.workspace = workspace;
             indexedHistorySearch_ = indexed;
-            if (page_) page_->setIndexedHistorySearch(indexed);
+            sessionCatalogMode_ = catalogMode;
+            collapsedWorkspaces_ = collapsed;
+            if (page_) {
+                page_->setIndexedHistorySearch(indexed);
+                page_->setSessionCatalogLayout(sessionCatalogMode_, collapsedWorkspaces_);
+            }
             reminders_.setScope(reminderScope);
             schedules_.setScope(scheduleScope, recurringScope);
             load(conversations.isEmpty() ? QString{} : conversations.first().id);
@@ -551,7 +563,7 @@ void SessionController::render()
     ports::WorkspaceSearchScope searchScope;
     const auto owner = selected_.isEmpty() ? filter_.workspace.value_or(QString{}) : selectedWorkspaceId_;
     for (const auto& group : workspaces_) {
-        groups.append({group.id, group.name});
+        groups.append({group.id, group.name, group.rootPath});
         if (group.id == filter_.workspace.value_or(owner)) fileGroup = group;
         if (group.id == owner && !group.id.isEmpty() && files_.available() && !files_.changingRoot(owner) &&
             !group.rootPath.isEmpty() && !group.rootIdentity.isEmpty() && !stopping_)

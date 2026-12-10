@@ -11,7 +11,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
-#include <QListWidget>
+#include <QTreeWidget>
 #include <QMenu>
 #include <QPlainTextEdit>
 #include <QPointer>
@@ -44,14 +44,14 @@ QString title(const InstalledHost& host)
 void expectTitle(const InstalledHost& host, const QString& expected)
 {
     until([&] { return title(host) == expected; }, "the active conversation did not show the expected title");
-    auto* sessions = control<QListWidget>(host, "loomAiSessions");
-    verify(sessions->currentItem() && sessions->currentItem()->data(Qt::UserRole + 1).toString() == expected,
+    auto* sessions = control<QTreeWidget>(host, "loomAiSessions");
+    verify(sessions->currentItem() && sessions->currentItem()->data(0, Qt::UserRole + 1).toString() == expected,
            "the session list did not reflect the active title");
 }
 
 void renameActiveConversation(InstalledHost& host, const QString& name)
 {
-    auto* list = control<QListWidget>(host, "loomAiSessions");
+    auto* list = control<QTreeWidget>(host, "loomAiSessions");
     verify(list->currentItem() != nullptr, "the active session is missing from the catalog");
     const auto point = list->visualItemRect(list->currentItem()).center();
     verify(QMetaObject::invokeMethod(list, "customContextMenuRequested", Qt::DirectConnection, Q_ARG(QPoint, point)),
@@ -167,13 +167,13 @@ void exerciseInstalledAutoTitle(InstalledHost& host, const QString& root, const 
 {
     const QDir trial(root);
     if (phase == "auto-title-reopen") {
-        auto* sessions = control<QListWidget>(host, "loomAiSessions");
+        auto* sessions = control<QTreeWidget>(host, "loomAiSessions");
         const auto expected = readFixture(trial, "expected-titles.json").array();
-        until([&] { return sessions->count() == expected.size(); }, "cold start did not restore the title catalog");
+        until([&] { return sessions->topLevelItemCount() == expected.size(); }, "cold start did not restore the title catalog");
         QStringList actual;
-        for (int row = 0; row < sessions->count(); ++row) {
-            sessions->setCurrentRow(row);
-            const auto saved = sessions->item(row)->data(Qt::UserRole + 1).toString();
+        for (int row = 0; row < sessions->topLevelItemCount(); ++row) {
+            sessions->setCurrentItem(sessions->topLevelItem(row));
+            const auto saved = sessions->topLevelItem(row)->data(0, Qt::UserRole + 1).toString();
             expectTitle(host, saved);
             actual.append(saved);
         }

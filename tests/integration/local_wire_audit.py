@@ -41,6 +41,15 @@ class AuditHandler(BaseHTTPRequestHandler):
         return iter(response.readline, b"")
 
 
+class RejectModelTraffic(AuditHandler):
+    def do_GET(self):
+        self.server.events.append(None)
+        self.send_error(400, "Fixture permits no model traffic")
+
+    do_HEAD = do_GET
+    do_POST = do_GET
+
+
 @contextlib.contextmanager
 def audit_model_calls(classify, handler=AuditHandler, *, upstream=True, endpoint_url=None):
     endpoint = None

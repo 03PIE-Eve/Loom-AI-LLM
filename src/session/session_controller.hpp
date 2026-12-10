@@ -16,6 +16,7 @@
 #include <plugin_runtime/qt/scheduler.hpp>
 #include <QPointer>
 #include <QSet>
+#include <QStringList>
 #include <QTimer>
 #include <optional>
 
@@ -52,6 +53,7 @@ private:
     void load(const QString& conversation);
     void catalog(const CatalogCommand& command);
     void bindCatalog(View* page);
+    void setSessionCatalogLayout(const QString& mode, QStringList collapsed);
     void selectWorkspace(std::optional<QString> workspace);
     void searchHistory(const QString& request, const QString& text);
     void cancelHistorySearch();
@@ -101,6 +103,8 @@ private:
     QString lastError_;
     Settings settings_;
     CatalogFilter filter_;
+    QString sessionCatalogMode_ = QStringLiteral("flat");
+    QStringList collapsedWorkspaces_;
     QString draftPreset_;
     QString selectedPreset_;
     QString selectedTitle_, selectedWorkspaceId_;

@@ -11,7 +11,9 @@
 #include <QByteArray>
 #include <QHash>
 #include <QPointer>
+#include <QSet>
 #include <QString>
+#include <QStringList>
 #include <QVector>
 #include <QWidget>
 
@@ -24,9 +26,10 @@ class QJsonDocument;
 class QLabel;
 class QLineEdit;
 class QMenu;
-class QListWidget;
 class QPlainTextEdit;
 class QPushButton;
+class QTreeWidget;
+class QTreeWidgetItem;
 class QUrl;
 class QScrollArea;
 class QVBoxLayout;
@@ -52,10 +55,17 @@ struct SessionSummary {
     bool pinned = false;
     bool archived = false;
     QString workspaceId;
+    bool operator==(const SessionSummary& other) const
+    {
+        return id == other.id && title == other.title && running == other.running && pinned == other.pinned &&
+            archived == other.archived && workspaceId == other.workspaceId;
+    }
 };
 
 struct WorkspaceSummary {
-    QString id, title;
+    QString id, title, rootPath;
+    bool operator==(const WorkspaceSummary& other) const
+    { return id == other.id && title == other.title && rootPath == other.rootPath; }
 };
 
 struct HistorySearchHit {
@@ -127,6 +137,7 @@ public:
     ~WorkbenchView() override;
 
     void setSessions(const QVector<SessionSummary>& sessions, const QString& activeId, const QString& activeTitle = {});
+    void setSessionCatalogLayout(const QString& mode, const QStringList& collapsedWorkspaceIds);
     void setCatalogFilter(const QString& title, bool archived);
     void setWorkspaces(const QVector<WorkspaceSummary>& workspaces, const QString& selectedId, bool allWorkspaces);
     void setIndexedHistorySearch(bool enabled);
@@ -199,6 +210,7 @@ Q_SIGNALS:
     void contextSummaryApplyRequested(const QString& dialogId);
     void fullHistoryRequested(const QString& conversationId);
     void sessionRequested(const QString& id);
+    void sessionCatalogLayoutRequested(const QString& mode, const QStringList& collapsedWorkspaceIds);
     void workspaceRequested(const QString& id, bool allWorkspaces);
     void createWorkspaceRequested(const QString& title);
     void renameWorkspaceRequested(const QString& id, const QString& title);
@@ -275,8 +287,14 @@ private:
     void retireContextSummary();
     void validateContextSummarySource();
     void sessionMenu(const QPoint& point);
+    void buildSessionCatalog(QVBoxLayout& layout, QWidget* sidebar);
+    void rebuildSessionCatalog();
+    void selectCatalogSession(QTreeWidgetItem* expandedWorkspace = nullptr);
+    void revealCatalogSession(const QString& session);
+    void notifySessionCatalogLayout();
     void buildWorkspaceSelector(QVBoxLayout& layout, QWidget* sidebar);
     void showWorkspaceActions();
+    void showWorkspaceMenu(const QString& id, const QString& name, const QPoint& anchor);
     void appendWorkspaceMoves(QMenu& menu, const QString& sessionId, const QString& fromWorkspace);
     void openHistorySearch();
     void buildComposer(QVBoxLayout& layout);
@@ -318,7 +336,12 @@ private:
     void selectWorkspaceAttachment(const WorkspaceFileDraft&);
     QString selectedFileDirectory(const files::WorkspaceSearchScope&) const;
 
-    QListWidget* sessions_ = nullptr;
+    QTreeWidget* sessions_ = nullptr;
+    QComboBox* sessionCatalogMode_ = nullptr;
+    QVector<SessionSummary> catalogSessions_;
+    QHash<QString, QTreeWidgetItem*> sessionItems_;
+    QSet<QString> collapsedWorkspaceIds_;
+    bool sessionCatalogDirty_ = true;
     QLineEdit* sessionSearch_ = nullptr;
     QCheckBox* archivedSessions_ = nullptr;
     QComboBox* workspaceSelector_ = nullptr;

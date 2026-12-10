@@ -8,16 +8,7 @@ import subprocess
 import sys
 import tempfile
 
-from local_wire_audit import AuditHandler, audit_model_calls
-
-
-class RejectModelTraffic(AuditHandler):
-    def do_GET(self):
-        self.server.events.append(None)
-        self.send_error(400, "Indexed history is local")
-
-    do_HEAD = do_GET
-    do_POST = do_GET
+from local_wire_audit import RejectModelTraffic, audit_model_calls
 
 
 def history(root, mode):
