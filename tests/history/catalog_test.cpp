@@ -415,6 +415,66 @@ static void firstTurnTitles()
           "saved title survives reopen and pending title does not");
 }
 
+static void recentCatalogOrder()
+{
+    QTemporaryDir dir;
+    check(dir.isValid(), "recent catalog fixture");
+    QString first, later, untouched, empty, fork, workspace;
+    {
+        HistoryStore store(dir.path());
+        workspace = store.createWorkspace("Recent workspace");
+        untouched = store.createConversation("Original empty", workspace);
+        first = store.createConversation("First thread", workspace);
+        const auto question = input(first, "first");
+        const auto original = store.submit(question);
+        check(store.finish(original.runId, original.attemptId, HistoryOutcome::Failed, "Offline"), "Original failed Run");
+
+        later = store.createConversation("Later thread", workspace);
+        auto agentQuestion = input(later, "later");
+        agentQuestion.mode = "agent";
+        agentQuestion.presetId = "material-workflow";
+        const auto agentRun = store.submit(agentQuestion);
+        check(store.finish(agentRun.runId, agentRun.attemptId, HistoryOutcome::Completed, "Agent result"), "Later agent Run");
+        empty = store.createConversation("Latest empty", workspace);
+        const auto expectScope = [&](const QStringList& expected) {
+            QStringList actual;
+            for (const auto& thread : store.searchConversations({}, false, workspace)) actual.append(thread.id);
+            check(actual == expected, "Scoped recent conversation order differs");
+        };
+        expectScope({later, first, empty, untouched});
+
+        check(store.submit(question).replayed, "Earlier submission did not replay");
+        const auto retry = store.retry(original.taskId, "retry");
+        check(store.finish(retry.runId, retry.attemptId, HistoryOutcome::Completed, "Recovered"), "Retry did not settle");
+        expectScope({later, first, empty, untouched});
+
+        fork = store.branchFrom(retry.runId);
+        const auto inherited = store.turns(fork).front();
+        const auto retryCopy = store.retry(inherited.taskId, "retry-in-fork");
+        check(store.finish(retryCopy.runId, retryCopy.attemptId, HistoryOutcome::Completed, "Recovered branch"),
+              "Branch retry did not settle");
+        expectScope({later, first, fork, empty, untouched});
+        check(store.conversation(fork)->sourceConversationId == first, "Branch source conversation missing");
+
+        const auto followup = store.submit(input(first, "follow-up"));
+        check(store.finish(followup.runId, followup.attemptId, HistoryOutcome::Completed, "Follow-up"), "Follow-up did not settle");
+        expectScope({first, later, fork, empty, untouched});
+        store.setPinned(untouched, true);
+        expectScope({untouched, first, later, fork, empty});
+        store.setArchived(later, true);
+        expectScope({untouched, first, fork, empty});
+        const auto archived = store.searchConversations("LATER", true, workspace);
+        check(archived.size() == 1 && archived.front().id == later, "Archived filtered catalog lost its scope");
+        check(store.searchConversations({}, false, QString{}).isEmpty(), "Assigned threads appeared in the unassigned catalog");
+    }
+    HistoryStore reopened(dir.path());
+    const auto catalog = reopened.catalogConversations();
+    QStringList ids;
+    for (const auto& thread : catalog) ids.append(thread.id);
+    check(ids == QStringList{untouched, first, later, fork, empty} && catalog.at(2).archived &&
+          catalog.at(3).sourceConversationId == first, "Complete recent catalog lost archive or fork provenance on reopen");
+}
+
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
@@ -505,6 +565,7 @@ int main(int argc, char** argv)
         workspaceSearchArtifacts();
         indexedMessageSearch();
         firstTurnTitles();
+        recentCatalogOrder();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

@@ -12,6 +12,7 @@
 #include <QDateTimeEdit>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QDragEnterEvent>
 #include <QEventLoop>
 #include <QTimer>
 #include <QFileDialog>
@@ -21,12 +22,14 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QKeyEvent>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QTreeWidget>
 #include <QMetaObject>
 #include <QMenu>
+#include <QMimeData>
 #include <QMouseEvent>
 #include <QPixmap>
 #include <QPlainTextEdit>
@@ -39,6 +42,7 @@
 #include <QTextBrowser>
 #include <QTreeWidget>
 #include <QShortcut>
+#include <QShortcutEvent>
 #include <QSpinBox>
 #include <QStandardItemModel>
 
@@ -578,6 +582,115 @@ void sessionCatalogOrganization()
     QApplication::processEvents();
     require(tree->viewport()->rect().intersects(tree->visualItemRect(session("latest"))),
             "changing active session after a rebuild reveals the selected row instead of retaining old scroll");
+}
+
+void sessionCatalogOrdering()
+{
+    WorkbenchView view;
+    view.resize(980, 660);
+    view.show();
+    auto* order = item<QComboBox>(view, "loomAiSessionOrderMode");
+    auto* tree = item<QTreeWidget>(view, "loomAiSessions");
+    QStringList modeRequests, moves, selections;
+    QObject::connect(&view, &WorkbenchView::sessionOrderModeRequested, &view,
+        [&](const QString& mode) { modeRequests.append(mode); });
+    QObject::connect(&view, &WorkbenchView::sessionReorderRequested, &view,
+        [&](const QString& source, const QString& target, bool before) {
+            moves.append(source + "/" + target + (before ? "/before" : "/after"));
+        });
+    QObject::connect(&view, &WorkbenchView::sessionRequested, &view,
+        [&](const QString& id) { selections.append(id); });
+
+    view.setHistoryRequired(true);
+    require(!order->isEnabled() && !tree->dragEnabled() && order->currentData() == "recent", "order controls wait for history");
+    view.setHistoryRequired(false);
+    view.setHistoryLoading(true);
+    require(!order->isEnabled() && !tree->dragEnabled(), "order controls wait during history reload");
+    view.setHistoryLoading(false);
+    require(order->isEnabled() && tree->dragEnabled(), "history enables native session dragging and mode selection");
+    const auto activateMode = [order](const QString& mode) {
+        order->showPopup();
+        auto* popup = order->view();
+        popup->setCurrentIndex(popup->model()->index(order->findData(mode), order->modelColumn(), order->rootModelIndex()));
+        QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+        QApplication::sendEvent(popup, &enter);
+    };
+    order->setFocus();
+    activateMode("manual");
+    require(modeRequests == QStringList{"manual"} && order->currentData() == "recent", "mode choice stays pending until confirmed");
+    activateMode("recent");
+    activateMode("recent");
+    require(modeRequests == QStringList({"manual", "recent", "recent"}) && order->currentData() == "recent",
+            "the focused combo can cancel a pending choice and emit repeated activations of the confirmed mode");
+    view.setSessionOrderMode("manual");
+    activateMode("recent");
+    require(modeRequests == QStringList({"manual", "recent", "recent", "recent"}) && order->currentData() == "manual",
+            "controller confirmation is silent and pending reset displays the committed mode");
+    view.setSessionOrderMode("recent");
+
+    const QVector<SessionSummary> rows{{"pinned", "Pinned", false, true, false, "a"},
+        {"first", "First", false, false, false, "a"}, {"second", "Second", false, false, false, "a"},
+        {"third", "Third", false, false, false, "b"}};
+    view.setWorkspaces({{"a", "Workspace A", "D:/WorkspaceA"}, {"b", "Workspace B", "D:/WorkspaceB"}}, {}, true);
+    view.setSessionCatalogLayout("workspace", {});
+    view.setSessions(rows, "first");
+    QApplication::processEvents();
+    auto* group = tree->topLevelItem(0);
+    auto* first = group->child(1);
+    auto* second = group->child(2);
+    require(tree->dragDropMode() == QAbstractItemView::InternalMove && first->flags().testFlag(Qt::ItemIsDragEnabled) &&
+            !group->flags().testFlag(Qt::ItemIsDragEnabled) && !second->flags().testFlag(Qt::ItemIsDropEnabled),
+            "native drags start from sessions while session rows reject a direct on-item drop");
+
+    const auto shortcut = [tree](const QKeySequence& key) {
+        for (auto* action : tree->findChildren<QShortcut*>()) {
+            if (action->key() != key) continue;
+            QShortcutEvent event(key, action->id());
+            QApplication::sendEvent(action, &event);
+            return;
+        }
+        require(false, "catalog keyboard shortcut exists");
+    };
+    shortcut(QKeySequence(Qt::SHIFT | Qt::Key_F10));
+    auto* menu = view.findChild<QMenu*>();
+    require(menu != nullptr, "keyboard opens the focused session's row menu");
+    auto* moveDown = item<QAction>(*menu, "loomAiMoveSessionDown");
+    require(!item<QAction>(*menu, "loomAiMoveSessionUp")->isEnabled() && moveDown->isEnabled() &&
+            item<QAction>(*menu, "loomAiCopySessionId")->isEnabled(), "row menu keeps copy and gates moves across the pin boundary");
+    moveDown->trigger();
+    menu->close();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    require(moves == QStringList{"first/second/after"} && group->child(1) == first && tree->currentItem() == first &&
+            order->currentData() == "recent", "row action emits a request and leaves the current projection intact");
+
+    view.setSessionOrderMode("manual");
+    view.setSessions({rows[0], rows[2], rows[1], rows[3]}, "first");
+    group = tree->topLevelItem(0);
+    first = group->child(2);
+    require(first == tree->currentItem() && first->data(0, Qt::UserRole) == "first" && selections.isEmpty(),
+            "confirmed projection preserves the active session without reopening it");
+    shortcut(QKeySequence(Qt::ALT | Qt::Key_Down));
+    require(moves.size() == 1, "keyboard movement stops at workspace group boundaries");
+    shortcut(QKeySequence(Qt::ALT | Qt::Key_Up));
+    require(moves == QStringList({"first/second/after", "first/second/before"}), "keyboard movement requests the same sibling order");
+
+    view.setCatalogFilter("First", false);
+    view.setSessions({rows[1], rows[3]}, "first");
+    shortcut(QKeySequence(Qt::ALT | Qt::Key_Down));
+    require(moves.size() == 2, "grouped filtered catalog only considers displayed siblings");
+
+    QMimeData foreign;
+    const auto orderMime = QStringLiteral("application/x-loom-session-order");
+    foreign.setData(orderMime, {});
+    require(tree->model()->mimeTypes().contains(orderMime) &&
+            tree->model()->canDropMimeData(&foreign, Qt::MoveAction, 0, 0, QModelIndex{}),
+            "Qt's native model accepts the local reorder MIME for drag indicators");
+    const auto point = tree->visualItemRect(tree->currentItem()).center();
+    QDragEnterEvent entered(point, Qt::MoveAction, &foreign, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(tree->viewport(), &entered);
+    QDropEvent dropped(point, Qt::MoveAction, &foreign, Qt::LeftButton, Qt::NoModifier);
+    QApplication::sendEvent(tree->viewport(), &dropped);
+    require(!entered.isAccepted() && !dropped.isAccepted() && moves.size() == 2, "Qt rejects a matching payload from outside the catalog");
 }
 
 void reportExport(WorkbenchView& view)
@@ -1972,6 +2085,7 @@ int main(int argc, char* argv[])
     reportExport(view);
     catalogActions(view);
     sessionCatalogOrganization();
+    sessionCatalogOrdering();
     QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     modelSettingsFlow(view);
     presetFlow(view);

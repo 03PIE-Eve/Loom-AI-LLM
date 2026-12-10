@@ -138,6 +138,7 @@ public:
 
     void setSessions(const QVector<SessionSummary>& sessions, const QString& activeId, const QString& activeTitle = {});
     void setSessionCatalogLayout(const QString& mode, const QStringList& collapsedWorkspaceIds);
+    void setSessionOrderMode(const QString& mode);
     void setCatalogFilter(const QString& title, bool archived);
     void setWorkspaces(const QVector<WorkspaceSummary>& workspaces, const QString& selectedId, bool allWorkspaces);
     void setIndexedHistorySearch(bool enabled);
@@ -211,6 +212,8 @@ Q_SIGNALS:
     void fullHistoryRequested(const QString& conversationId);
     void sessionRequested(const QString& id);
     void sessionCatalogLayoutRequested(const QString& mode, const QStringList& collapsedWorkspaceIds);
+    void sessionOrderModeRequested(const QString& mode);
+    void sessionReorderRequested(const QString& sourceId, const QString& targetId, bool before);
     void workspaceRequested(const QString& id, bool allWorkspaces);
     void createWorkspaceRequested(const QString& title);
     void renameWorkspaceRequested(const QString& id, const QString& title);
@@ -292,6 +295,7 @@ private:
     void selectCatalogSession(QTreeWidgetItem* expandedWorkspace = nullptr);
     void revealCatalogSession(const QString& session);
     void notifySessionCatalogLayout();
+    void requestSessionReorder(const QString& sourceId, const QString& targetId, bool before);
     void buildWorkspaceSelector(QVBoxLayout& layout, QWidget* sidebar);
     void showWorkspaceActions();
     void showWorkspaceMenu(const QString& id, const QString& name, const QPoint& anchor);
@@ -338,6 +342,8 @@ private:
 
     QTreeWidget* sessions_ = nullptr;
     QComboBox* sessionCatalogMode_ = nullptr;
+    QComboBox* sessionOrderMode_ = nullptr;
+    int confirmedSessionOrderIndex_ = 0;
     QVector<SessionSummary> catalogSessions_;
     QHash<QString, QTreeWidgetItem*> sessionItems_;
     QSet<QString> collapsedWorkspaceIds_;

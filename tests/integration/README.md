@@ -62,6 +62,8 @@ ctest --preset msvc-release --no-tests=error
 
 配置 `-DLOOM_AI_TEST_SESSION_CATALOG=ON` 后运行 `ctest --preset msvc-release -R '^ai\.installed_session_catalog$' --no-tests=error`。测试在独立历史库中核对平铺、工作区分组、工作区树、置顶顺序、目录同前缀、归档与工作区筛选、冷启动恢复展开偏好，以及标题和正文搜索命中后的定位。通过现有行菜单移动会话，再核对历史库只发生该会话的归属变更。模型请求数应为零。
 
+配置 `-DLOOM_AI_TEST_SESSION_ORDER=ON` 后运行 `ctest --preset msvc-release -R '^ai\.installed_session_order$' --no-tests=error`。探针独立安装 LLM，从合成历史核对再次提问后的最近顺序、重试和分支、标题筛选下的手动移动、分组和平铺的独立顺序、归档位置、冷启动恢复以及切回最近提问。验收核对安装包摘要、历史库内容和模型请求数。指定 `LOOM_AI_SESSION_ORDER_PACKAGE_SHA256` 可固定待验收的安装包摘要。
+
 配置 `-DLOOM_AI_TEST_CALENDAR=ON` 和 `-DLOOM_AI_TEST_PRIOR_HARNESS=<Harness 0.3.0 包>` 后，可用 `ctest --preset msvc-release -R installed_calendar --no-tests=error` 单独验收日历。用例先在安装旧 Harness 的工作区检查固定间隔编辑器，审核安装新 Harness，再通过同一会话创建每日、每周和五字段 Cron 规则。测试进程根据当前 UTC 时间推算下一次整分，在非本机 IANA 时区校对实际列表的当地日期、时间与规则。工作台退出后自然经过 Cron 时刻，再次启动时核对收件箱、桌面通知与下次执行时间，随后取消日程并冷启动复查。测试使用独立历史目录和调度目录，整个流程的模型调用数须为零。之前的安装验收可保留原包并关闭此选项。
 
 ## 回合文件变更审阅

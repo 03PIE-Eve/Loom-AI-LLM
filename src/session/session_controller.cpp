@@ -211,6 +211,7 @@ std::unique_ptr<QWidget> SessionController::createPage()
     view->setCatalogFilter(filter_.title, filter_.archived);
     view->setIndexedHistorySearch(indexedHistorySearch_);
     view->setSessionCatalogLayout(sessionCatalogMode_, collapsedWorkspaces_);
+    view->setSessionOrderMode(catalogOrder_.mode());
     summaries_.bind(page_);
     connect(page_, &View::openHistoryRequested, this, [this] {
         if (!page_ || opening_ || stopping_) return;
@@ -369,6 +370,8 @@ void SessionController::openConversationDiagnostics(const QString& conversation,
 void SessionController::openDirectory(const QString& directory, bool remember)
 {
     if (open_ || opening_ || stopping_ || !runs_.isEmpty() || !admitting_.isEmpty()) return;
+    ++catalogOrderRequest_;
+    ++catalogOrderScope_;
     cancelHistorySearch();
     for (auto& title : titleJobs_) title.stop.requestCancel();
     titleJobs_.clear();
@@ -383,6 +386,7 @@ void SessionController::openDirectory(const QString& directory, bool remember)
         auto collapsed = prefs.value("catalog/collapsedWorkspaces").toStringList();
         collapsed.removeDuplicates();
         collapsed.sort();
+        const auto catalogOrder = SessionCatalogOrder::fromSettings(prefs.value("catalog/sessionOrdering").toByteArray());
         std::optional<QString> workspace;
         if (prefs.contains("catalog/workspace")) {
             const auto saved = prefs.value("catalog/workspace").toString();
@@ -411,7 +415,7 @@ void SessionController::openDirectory(const QString& directory, bool remember)
         const auto reminderScope = db->reminderScope();
         const auto scheduleScope = db->scheduledWorkflowScope();
         const auto recurringScope = db->recurringWorkflowScope();
-        return [this, directory, remember, settings, conversations, workspace, indexed, catalogMode, collapsed,
+        return [this, directory, remember, settings, conversations, workspace, indexed, catalogMode, collapsed, catalogOrder,
                 reminderScope, scheduleScope, recurringScope] {
             opening_ = false;
             if (stopping_) return;
@@ -423,13 +427,16 @@ void SessionController::openDirectory(const QString& directory, bool remember)
             indexedHistorySearch_ = indexed;
             sessionCatalogMode_ = catalogMode;
             collapsedWorkspaces_ = collapsed;
+            catalogOrder_ = catalogOrder;
             if (page_) {
                 page_->setIndexedHistorySearch(indexed);
                 page_->setSessionCatalogLayout(sessionCatalogMode_, collapsedWorkspaces_);
+                page_->setSessionOrderMode(catalogOrder_.mode());
             }
             reminders_.setScope(reminderScope);
             schedules_.setScope(scheduleScope, recurringScope);
-            load(conversations.isEmpty() ? QString{} : conversations.first().id);
+            const auto ordered = catalogOrder_.visibleOrder(conversations, sessionCatalogMode_ == "flat");
+            load(ordered.isEmpty() ? QString{} : ordered.first().id);
             if (remember && !saveHistoryLocation(historyChoice_, directory))
                 showError(tr("已打开任务历史，但无法保存此目录供下次启动使用。"));
         };
@@ -505,8 +512,9 @@ void SessionController::load(const QString& id)
     }
     render();
     const auto generation = ++refresh_;
-    lane_.post([this, id, generation, filter = filter_](HistoryLane::Storage& db) {
+    lane_.post([this, id, generation, filter = filter_, manualOrder = catalogOrder_.manual()](HistoryLane::Storage& db) {
         auto conversations = db->searchConversations(filter.title, filter.archived, filter.workspace);
+        const auto catalog = manualOrder ? std::optional<QVector<HistoryConversation>>{db->catalogConversations()} : std::nullopt;
         auto workspaces = db->workspaces();
         auto active = db->conversation(id);
         const bool visible = active && active->archived == filter.archived &&
@@ -517,12 +525,17 @@ void SessionController::load(const QString& id)
         auto transcript = projectTranscript(turns, !visible ? QVector<HistoryEvent>{} : db->eventsAfter(id, 0), delegatedReviews);
         auto stats = !visible ? ConversationStatistics{} : db->statistics(id);
         auto summary = !visible ? std::optional<HistorySummary>{} : db->activeSummary(id);
-        return [this, generation, conversations, turns, delegatedReviews, transcript, stats, summary, goal, id, workspaces, visible, active] {
+        return [this, generation, conversations, catalog, turns, delegatedReviews, transcript, stats, summary, goal, id,
+                workspaces, visible, active] {
             if (stopping_ || generation != refresh_) return;
             workspaces_ = workspaces;
             if (!id.isEmpty() && !visible) { jump_.reset(); load({}); return; }
             historyReady_ = true;
             conversations_ = conversations; turns_ = turns; transcript_ = transcript;
+            if (catalog && catalogOrder_.manual()) {
+                auto reconciled = catalogOrder_;
+                if (reconciled.reconcile(*catalog)) saveCatalogOrder(std::move(reconciled));
+            }
             delegatedReviews_ = delegatedReviews;
             statistics_ = stats;
             summaries_.setHistory(id, turns, summary);
@@ -556,7 +569,9 @@ void SessionController::render()
     summaries_.setRoute(settings_, open_ && historyReady_ && !stopping_ && !runs_.contains(selected_) && !admitting_.contains(selected_) && !goalBusy);
     if (!page_) return;
     QVector<ui::SessionSummary> sessions;
-    for (const auto& item : conversations_) sessions.append({item.id, item.title, runs_.contains(item.id) || goalAgent_.busyFor(item.id), item.pinned, item.archived, item.workspaceId});
+    const auto ordered = catalogOrder_.visibleOrder(conversations_, sessionCatalogMode_ == "flat");
+    sessions.reserve(ordered.size());
+    for (const auto& item : ordered) sessions.append({item.id, item.title, runs_.contains(item.id) || goalAgent_.busyFor(item.id), item.pinned, item.archived, item.workspaceId});
     QVector<ui::WorkspaceSummary> groups;
     HistoryWorkspace fileGroup;
     ui::WorkspaceReviewScope reviewScope;
@@ -974,6 +989,7 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
             if (stopping_) run->stop.requestCancel();
             if (page_) page_->acceptSend(before, run->input.requestKey, run->admission.conversationId);
             if (follow && before.isEmpty() && archived) {
+                ++catalogOrderScope_;
                 filter_.archived = false;
                 if (page_) page_->setCatalogFilter(filter_.title, false);
             }
