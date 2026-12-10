@@ -1,4 +1,5 @@
 #include "model_gateway.hpp"
+#include "reminder_proposal_request.hpp"
 #include "stream_decoder.hpp"
 #include <QCoreApplication>
 #include <QDebug>
@@ -233,8 +234,27 @@ static bool sse()
     return true;
 }
 
+static bool reminderTiming()
+{
+    constexpr qint64 now = 1910000000000LL;
+    constexpr qint64 selected = now + 54321;
+    const auto relative = QStringLiteral(R"({"operation":"create","title":"Board meeting","prompt":"Meeting due at 2031-05-12T14:15:16Z","timing":{"kind":"after","seconds":9600}})");
+    const auto modelTiming = decodeReminderProposal(relative, now);
+    VERIFY(modelTiming && modelTiming->edit.timing && modelTiming->edit.timing->firstAtUtcMs == now + 9600000);
+    const auto preferred = decodeReminderProposal(relative, now, selected);
+    VERIFY(preferred && preferred->edit.timing && preferred->edit.timing->firstAtUtcMs == selected);
+    const auto update = decodeReminderProposal(R"({"operation":"update","target":"R1"})", now, selected);
+    VERIFY(update && update->edit.timing && update->edit.timing->firstAtUtcMs == selected);
+    VERIFY(!decodeReminderProposal(relative, now, now));
+    VERIFY(!decodeReminderProposal(relative, now, maximumReminderInstant + 1));
+    VERIFY(!decodeReminderProposal(R"({"operation":"cancel","target":"R1"})", now, selected));
+    VERIFY(!decodeReminderProposal(R"({"operation":"update","target":"R1","timing":{"kind":"every","seconds":3600}})", now, selected));
+    return true;
+}
+
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
-    return direct() && permissions() && imagePermissions() && credentialScope() && independentCalls() && tools() && sse() ? 0 : 1;
+    return direct() && permissions() && imagePermissions() && credentialScope() && independentCalls() && tools() && sse() &&
+        reminderTiming() ? 0 : 1;
 }

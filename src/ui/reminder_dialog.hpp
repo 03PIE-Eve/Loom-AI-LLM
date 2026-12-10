@@ -1,6 +1,7 @@
 #pragma once
 #include "reminder_schedule_editor.hpp"
 #include <loom_ai/reminder_management.hpp>
+#include <QDateTime>
 #include <QDialog>
 #include <QHash>
 #include <QPointer>
@@ -37,7 +38,7 @@ Q_SIGNALS:
     void calendarRequested(QString id, QString title, QString prompt, loom_ai::ports::ReminderCalendarRule rule);
     void cancelRequested(QString id);
     void editRequested(loom_ai::ports::ReminderCalendarEntry expected, loom_ai::ports::ReminderEdit edit);
-    void proposalRequested(const QString& input);
+    void proposalRequested(const QString& input, const QDateTime& exactTime);
     void draftRequested(QString id, qint64 dueAtUtcMs);
 private:
     void updateForm();

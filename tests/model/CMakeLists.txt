@@ -1,5 +1,5 @@
 add_executable(loom_ai_model_tests model_tests.cpp)
-target_link_libraries(loom_ai_model_tests PRIVATE loom_ai_model)
+target_link_libraries(loom_ai_model_tests PRIVATE loom_ai_model LoomAi::Contracts)
 if(MSVC)
     target_compile_options(loom_ai_model_tests PRIVATE /utf-8)
 endif()

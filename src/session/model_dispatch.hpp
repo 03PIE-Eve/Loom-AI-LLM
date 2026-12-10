@@ -38,7 +38,7 @@ public:
     bool admitGoal(ports::GoalRoundId id, ModelConfig config, QString objective, QStringList previousReports,
                    plugin_runtime::CancellationToken stop);
     bool matchesGoalReply(const ports::GoalRoundId&, const ports::GoalRoundReply&) const;
-    bool admitReminderProposal(const QString& id, ModelConfig, QString input, QJsonArray reminders,
+    bool admitReminderProposal(const QString& id, ModelConfig, QString input, std::optional<qint64> explicitAt, QJsonArray reminders,
                                plugin_runtime::CancellationToken);
     std::optional<ports::ReminderProposal> reminderProposal(const QString& id) const;
     bool admitWorkspaceSearch(QString runId, ModelRequest baseline, ports::WorkspaceSearchScope scope,

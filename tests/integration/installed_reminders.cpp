@@ -15,6 +15,7 @@
 #include <QPointer>
 #include <QPushButton>
 #include <QSpinBox>
+#include <optional>
 
 namespace {
 const QString deliveredTitle = QStringLiteral("复核样本记录");
@@ -154,6 +155,10 @@ const QString revisedTitle = QStringLiteral("Revised planning task");
 const QString revisedBody = QStringLiteral("SYNTHETIC-UPDATE-14353");
 const QString manualTitle = QStringLiteral("Manually edited planning seed");
 const QString manualBody = QStringLiteral("MANUAL-UPDATE-4279");
+const QString bodyDateTitle = QStringLiteral("Body date only");
+const QString bodyDateText = QStringLiteral("Board meeting scheduled for 2031-05-12T14:15:16Z.");
+const auto selectedTime = QDateTime::fromString(QStringLiteral("2031-05-12T14:15:16Z"), Qt::ISODate);
+constexpr auto bodyDateDelayMs = 9600000;
 
 void selectProposalConversation(InstalledHost& host, const QString& id)
 {
@@ -202,7 +207,7 @@ QListWidgetItem* proposalRow(InstalledHost& host, const QString& title)
     return rows.size() == 1 ? rows.first() : nullptr;
 }
 
-void sendProposal(InstalledHost& host, const QString& prompt)
+void sendProposal(InstalledHost& host, const QString& prompt, std::optional<QDateTime> exactTime = {})
 {
     auto* manage = control<QPushButton>(host, "loomAiManageReminderByText");
     until([&] { return manage->isVisible() && manage->isEnabled(); }, "model reminder proposal entry was unavailable");
@@ -211,6 +216,16 @@ void sendProposal(InstalledHost& host, const QString& prompt)
     verify(dialog->isVisible(), "model reminder proposal composer did not open");
     auto* input = control<QPlainTextEdit>(host, "loomAiReminderProposalInput");
     input->setPlainText(prompt);
+    auto* useExact = control<QCheckBox>(host, "loomAiReminderProposalUseExactTime");
+    auto* time = control<QDateTimeEdit>(host, "loomAiReminderProposalExactTime");
+    useExact->setChecked(exactTime.has_value());
+    if (exactTime) {
+        verify(time->isVisible() && time->isEnabled() && time->timeSpec() == Qt::UTC,
+               "exact reminder picker did not expose a UTC editor");
+        time->setDateTime(*exactTime);
+        verify(time->dateTime().toMSecsSinceEpoch() == exactTime->toMSecsSinceEpoch(),
+               "exact reminder picker changed the selected UTC instant");
+    }
     auto* send = control<QPushButton>(host, "loomAiSendReminderProposal");
     verify(send->isEnabled(), "model reminder proposal could not be sent");
     send->click();
@@ -240,6 +255,7 @@ void acceptProposal(QDialog* review)
 
 void exerciseInstalledReminderManagement(InstalledHost& host, const QString& root, const QString& evidence, const QString& phase)
 {
+    const bool live = qEnvironmentVariable("LOOM_AI_TEST_REMINDER_MANAGEMENT_LIVE") == QStringLiteral("1");
     if (phase == "reminder-management") {
         selectProposalConversation(host, proposalOther);
         auto* foreign = openDialog(host);
@@ -258,7 +274,8 @@ void exerciseInstalledReminderManagement(InstalledHost& host, const QString& roo
     }
     if (phase == "reminder-management-reopen") {
         auto* revised = proposalRow(host, revisedTitle);
-        verify(schedules->count() == 2 && proposalRow(host, manualTitle) && revised &&
+        verify(schedules->count() == (live ? 2 : 3) && (live || proposalRow(host, bodyDateTitle)) &&
+               proposalRow(host, manualTitle) && revised &&
                revised->text().contains(QStringLiteral("已取消")) && !proposalRow(host, otherTitle),
                "cold reopen did not restore the edited and cancelled reminder rows in the original conversation");
         verify(control<QListWidget>(host, "loomAiReminderInbox")->count() == 0,
@@ -282,8 +299,8 @@ void exerciseInstalledReminderManagement(InstalledHost& host, const QString& roo
     verify(schedules->count() == 1 && storedReminders(root) == original &&
            !dialog->findChild<QDialog*>("loomAiReminderProposalReview"), "listing attempted to modify a reminder");
 
-    sendProposal(host, "Create one reminder. Use the exact title Model planning task, exact reminder prompt SYNTHETIC-PROPOSAL-64551, and the exact one-time UTC instant 2031-05-12T14:15:16Z.");
-    auto* review = reviewProposal(dialog, {proposedTitle, proposedBody});
+    sendProposal(host, "Create one reminder. Use the exact title Model planning task and exact reminder prompt SYNTHETIC-PROPOSAL-64551. Use the one-time schedule explicitly selected in the form.", selectedTime);
+    auto* review = reviewProposal(dialog, {proposedTitle, proposedBody, QStringLiteral("2031-05-12T14:15:16")});
     verify(schedules->count() == 1 && storedReminders(root) == original,
            "new reminder was applied before approval");
     verify(review->grab().save(QDir(evidence).filePath("reminder-management-confirm.png")), "cannot capture exact reminder approval");
@@ -292,7 +309,8 @@ void exerciseInstalledReminderManagement(InstalledHost& host, const QString& roo
     const auto id = proposalRow(host, proposedTitle)->data(Qt::UserRole).toString();
     const auto initial = storedReminder(root, id);
     verify(!id.isEmpty() && id != seedId && initial.value("prompt").toString() == proposedBody &&
-           initial.value("conversation").toString() == proposalOwner,
+           initial.value("conversation").toString() == proposalOwner &&
+           initial.value("first").toString().toLongLong() == selectedTime.toMSecsSinceEpoch(),
            "approved reminder was not persisted exclusively in its original conversation");
 
     sendProposal(host, "Update the reminder titled Model planning task. Rename it to the exact title Unapproved candidate 50611. Keep its time and prompt unchanged.");
@@ -336,4 +354,19 @@ void exerciseInstalledReminderManagement(InstalledHost& host, const QString& roo
     verify(edited.value("first") == seed.value("first") && edited.value("next") == seed.value("next") &&
            edited.value("title").toString() == manualTitle && edited.value("prompt").toString() == manualBody,
            "manual save did not retain the original schedule and update both text fields");
+
+    if (!live) {
+        const auto before = storedReminders(root);
+        const auto started = QDateTime::currentMSecsSinceEpoch();
+        sendProposal(host, QStringLiteral("Create one reminder in 160 minutes with exact title Body date only and exact reminder prompt \"%1\". The meeting date in the prompt is only a note.").arg(bodyDateText));
+        review = reviewProposal(dialog, {bodyDateTitle, bodyDateText});
+        verify(storedReminders(root) == before, "relative reminder was applied before approval");
+        acceptProposal(review);
+        until([&] { return proposalRow(host, bodyDateTitle); }, "relative reminder was not persisted");
+        const auto stored = storedReminder(root, proposalRow(host, bodyDateTitle)->data(Qt::UserRole).toString());
+        const auto first = stored.value("first").toString().toLongLong();
+        verify(stored.value("prompt").toString() == bodyDateText && first != selectedTime.toMSecsSinceEpoch() &&
+               first >= started + bodyDateDelayMs && first <= QDateTime::currentMSecsSinceEpoch() + bodyDateDelayMs,
+               "a quoted date in the reminder body overrode the relative proposal time");
+    }
 }

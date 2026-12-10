@@ -1,5 +1,5 @@
 """Verify permission-scoped reminder proposals in separately installed Loom plugins."""
-from datetime import datetime
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -20,17 +20,25 @@ REVISED = "Revised planning task"
 MANUAL = "Manually edited planning seed"
 DECLINED = "Unapproved candidate 50611"
 AT = "2031-05-12T14:15:16Z"
+EXPLICIT_AT = "2031-05-12T14:15:16.000Z"
+BODY_DATE_TITLE = "Body date only"
+BODY_DATE_TEXT = f"Board meeting scheduled for {AT}."
+BODY_DATE_REQUEST = (
+    f'Create one reminder in 160 minutes with exact title Body date only and exact reminder prompt "{BODY_DATE_TEXT}". '
+    "The meeting date in the prompt is only a note."
+)
+BODY_DATE_DELAY = 9600
 TIMING = {"kind": "keep", "at": "", "seconds": 0, "time": "", "time_zone": "", "weekdays": [], "expression": ""}
 INTENTS = {
     "list": "List the current conversation reminders. Do not modify any of them.",
-    "create": "Create one reminder. Use the exact title Model planning task, exact reminder prompt SYNTHETIC-PROPOSAL-64551, and the exact one-time UTC instant 2031-05-12T14:15:16Z.",
+    "create": "Create one reminder. Use the exact title Model planning task and exact reminder prompt SYNTHETIC-PROPOSAL-64551. Use the one-time schedule explicitly selected in the form.",
     "decline": "Update the reminder titled Model planning task. Rename it to the exact title Unapproved candidate 50611. Keep its time and prompt unchanged.",
     "update": "Update the reminder titled Model planning task. Set the exact title Revised planning task and the exact new prompt SYNTHETIC-UPDATE-14353. Keep its schedule unchanged.",
     "cancel": "Cancel the reminder titled Revised planning task. Do not alter the other reminder.",
 }
 SNAPSHOTS = {
     "list": {ORIGINAL}, "create": {ORIGINAL}, "decline": {ORIGINAL, PROPOSED},
-    "update": {ORIGINAL, PROPOSED}, "cancel": {ORIGINAL, REVISED},
+    "update": {ORIGINAL, PROPOSED}, "cancel": {ORIGINAL, REVISED}, "body-date": {MANUAL},
 }
 
 
@@ -48,8 +56,10 @@ def proposal(operation, target="", title="", prompt="", **timing):
 def scenario(args, prior_agent, prior_harness):
     live = os.environ.get("LOOM_AI_TEST_REMINDER_MANAGEMENT_LIVE") == "1"
     model = os.environ.get("LOOM_AI_VLLM_MODEL", "qwen35-4b") if live else "fixture-reminder-proposals"
+    intents = INTENTS if live else {**INTENTS, "body-date": BODY_DATE_REQUEST}
     proposals = {}
     accepted = []
+    request_times = {}
 
     def classify(packet):
         try:
@@ -75,11 +85,15 @@ def scenario(args, prior_agent, prior_harness):
             assert system["role"] == "system" and user["role"] == "user"
             assert "current conversation" in system["content"] and "approve" in system["content"]
             data = json.loads(user["content"])
-            assert set(data) == {"request", "utc_now", "local_zone", "reminders"}
+            intent = next(key for key, prompt in intents.items() if data["request"] == prompt)
+            keys = {"request", "utc_now", "local_zone", "reminders"}
+            if intent == "create":
+                keys.add("explicit_first_at")
+                assert data["explicit_first_at"] == EXPLICIT_AT
+            assert set(data) == keys
             assert isinstance(data["local_zone"], str) and data["local_zone"]
             now = instant(data["utc_now"])
-            intent = next(key for key, prompt in INTENTS.items() if data["request"] == prompt)
-            assert intent not in accepted and list(INTENTS)[len(accepted)] == intent
+            assert intent not in accepted and list(intents)[len(accepted)] == intent
             aliases = {}
             for row in data["reminders"]:
                 assert set(row) == {"alias", "title", "next_at", "interval_seconds"}
@@ -103,6 +117,9 @@ def scenario(args, prior_agent, prior_harness):
                 proposals[intent] = proposal("update", target=aliases[PROPOSED], title=REVISED, prompt="SYNTHETIC-UPDATE-14353")
             elif intent == "cancel":
                 proposals[intent] = proposal("cancel", target=aliases[REVISED], title=REVISED, kind="at", at=AT)
+            elif intent == "body-date":
+                proposals[intent] = proposal("create", title=BODY_DATE_TITLE, prompt=BODY_DATE_TEXT, kind="after", seconds=BODY_DATE_DELAY)
+            request_times[intent] = now
             accepted.append(intent)
             return intent
         except (AssertionError, IndexError, KeyError, TypeError, ValueError, StopIteration):
@@ -142,9 +159,18 @@ def scenario(args, prior_agent, prior_harness):
                 db.execute("INSERT INTO conversations(id,title) VALUES(?,?)", (OTHER, "Separate local scope"))
                 db.commit()
             run(primary, args, "reminder-management", timeout=230 if live else 65)
-            assert events == list(INTENTS), events
+            assert events == list(intents), events
             saved = schedule(primary)
-            assert set(saved) == {OTHER_TITLE, REVISED, MANUAL}
+            expected_titles = {OTHER_TITLE, REVISED, MANUAL}
+            if not live:
+                expected_titles.add(BODY_DATE_TITLE)
+                relative = saved[BODY_DATE_TITLE]
+                first = int(relative["first"])
+                lower = int(request_times["body-date"].timestamp() * 1000) + BODY_DATE_DELAY * 1000
+                upper = int(datetime.now(timezone.utc).timestamp() * 1000) + BODY_DATE_DELAY * 1000
+                assert lower <= first <= upper and first != int(instant(AT).timestamp() * 1000)
+                assert (relative["conversation"], relative["prompt"], relative["cancelled"]) == (CONVERSATION, BODY_DATE_TEXT, False)
+            assert set(saved) == expected_titles
             assert (saved[OTHER_TITLE]["conversation"], saved[OTHER_TITLE]["prompt"]) == (OTHER, "FOREIGN-BODY-55744")
             assert (saved[MANUAL]["conversation"], saved[MANUAL]["prompt"]) == (CONVERSATION, "MANUAL-UPDATE-4279")
             assert (saved[REVISED]["conversation"], saved[REVISED]["prompt"]) == (CONVERSATION, "SYNTHETIC-UPDATE-14353")
@@ -164,11 +190,11 @@ def scenario(args, prior_agent, prior_harness):
                 seed_conversation(trial, "primary")
                 run(trial, previous, "reminder-management-legacy")
                 assert set(schedule(trial)) == {ORIGINAL} and not inbox(trial, "primary")
-            assert events == list(INTENTS), f"Unexpected cold or legacy model requests: {events}"
+            assert events == list(intents), f"Unexpected cold or legacy model requests: {events}"
 
 
 if __name__ == "__main__":
     if not __debug__:
         raise RuntimeError("Installed reminder management acceptance needs Python assertions enabled")
     scenario(sys.argv[3:], sys.argv[1], sys.argv[2])
-    print("Five scoped proposals, approved create/update/cancel, rejected edit, manual edit and cold recovery verified.")
+    print("Scoped proposals, explicitly picked UTC time, approved mutations, rejected edit and cold recovery verified.")
