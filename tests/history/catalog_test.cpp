@@ -233,6 +233,93 @@ static void workspaces()
           "ungrouped branch, hit identity or scoped receipt lost on reopen");
 }
 
+static void firstTurnTitles()
+{
+    QTemporaryDir dir;
+    check(dir.isValid(), "title history fixture");
+    HistorySubmission question{{}, "initial", QStringLiteral("  本地模型配置  "), "vllm",
+                               "qwen", "http://127.0.0.1:8000/v1/chat/completions"};
+    question.allowAutomaticTitle = true;
+    question.materials = {{"private.md", "private attachment", true, question.endpoint}};
+    HistoryAdmission generated, unconsumed;
+    {
+        HistoryStore store(dir.path());
+        const auto prompt = [&](const HistoryAdmission& admission) {
+            return store.firstTurnTitlePrompt(admission, question.model, question.endpoint);
+        };
+        const auto title = [&](const HistoryAdmission& admission, const QString& result = QStringLiteral("  模型 · 配置  ")) {
+            return store.applyFirstTurnTitle(admission, question.model, question.endpoint, result);
+        };
+        const auto submit = [&](QString key, HistoryOutcome outcome = HistoryOutcome::Completed) {
+            question.requestKey = std::move(key);
+            const auto admission = store.submit(question);
+            check(!prompt(admission), "unfinished first question is not eligible");
+            check(store.finish(admission.runId, admission.attemptId, outcome, "private answer"), "finish first turn");
+            return admission;
+        };
+
+        generated = submit("generated");
+        check(prompt(generated) == question.prompt, "title prompt contains only original question");
+        check(!store.firstTurnTitlePrompt(generated, "changed-model", question.endpoint) &&
+              !store.firstTurnTitlePrompt(generated, question.model, "http://localhost:8000/v1/chat/completions"),
+              "title prompt honored exact model and endpoint");
+        auto wrongAttempt = generated;
+        wrongAttempt.attemptId = "another-attempt";
+        check(!prompt(wrongAttempt) && !title(wrongAttempt), "foreign attempt cannot use title eligibility");
+        auto wrongConversation = generated;
+        wrongConversation.conversationId = store.createConversation("Existing manual title");
+        check(!prompt(wrongConversation) && !title(wrongConversation), "foreign conversation cannot use title eligibility");
+        const auto replay = store.submit(question);
+        check(replay.replayed && !prompt(replay) && !title(replay), "idempotent replay cannot request title");
+        check(title(generated) && store.conversation(generated.conversationId)->title == QStringLiteral("模型 · 配置")
+              && !prompt(generated) && !title(generated), "only one generated title is applied");
+
+        const auto renamed = submit("manual");
+        store.renameConversation(renamed.conversationId, question.prompt.simplified());
+        check(!prompt(renamed) && !title(renamed), "manual rename to initial text still wins");
+
+        const auto archived = submit("archived");
+        store.setArchived(archived.conversationId, true);
+        store.setArchived(archived.conversationId, false);
+        check(!prompt(archived) && !title(archived), "archive invalidates pending title after restore");
+
+        const auto moved = submit("moved");
+        question.workspaceId = store.createWorkspace("temporary workspace");
+        store.moveConversation(moved.conversationId, question.workspaceId);
+        store.moveConversation(moved.conversationId, {});
+        check(!prompt(moved) && !title(moved), "workspace move invalidates pending title after moving back");
+        const auto workspaceRemoved = submit("workspace removed");
+        store.removeWorkspace(question.workspaceId);
+        question.workspaceId.clear();
+        check(!prompt(workspaceRemoved) && !title(workspaceRemoved), "removing workspace invalidates pending title");
+
+        const auto cancelled = submit("cancelled", HistoryOutcome::Cancelled);
+        check(!prompt(cancelled) && !title(cancelled), "cancelled first answer cannot generate title");
+        const auto failed = submit("failed", HistoryOutcome::Failed);
+        const auto retry = store.retry(failed.taskId, "retry");
+        check(store.finish(retry.runId, retry.attemptId, HistoryOutcome::Completed, "retry answer") &&
+              !prompt(retry) && !title(retry), "retry cannot generate a new first title");
+
+        const auto rejectedResult = submit("invalid title");
+        check(!title(rejectedResult, QString(65, QChar('x'))) && !prompt(rejectedResult) &&
+              store.conversation(rejectedResult.conversationId)->title == question.prompt.simplified(),
+              "unusable title keeps fallback and consumes eligibility");
+        const auto discardedResult = submit("discarded");
+        check(!title(discardedResult, {}) && !prompt(discardedResult), "empty title consumes eligibility");
+        question.allowAutomaticTitle = false;
+        check(!prompt(submit("disabled")), "automatic title needs explicit opt-in");
+
+        question.allowAutomaticTitle = true;
+        question.prompt = QString(1023, QChar('q')) + QString::fromUtf8("\xF0\x9F\x98\x80");
+        unconsumed = submit("bounded prompt");
+        check(prompt(unconsumed) == QString(1023, QChar('q')), "bounded title prompt keeps UTF-16 intact");
+    }
+    HistoryStore reopened(dir.path());
+    check(reopened.conversation(generated.conversationId)->title == QStringLiteral("模型 · 配置") &&
+          !reopened.firstTurnTitlePrompt(unconsumed, question.model, question.endpoint),
+          "saved title survives reopen and pending title does not");
+}
+
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
@@ -321,6 +408,7 @@ int main(int argc, char** argv)
         workspaces();
         workspaceRootsUpgrade();
         workspaceSearchArtifacts();
+        firstTurnTitles();
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

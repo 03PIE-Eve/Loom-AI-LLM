@@ -99,11 +99,18 @@ void SessionController::selectWorkspace(std::optional<QString> workspace)
 void SessionController::catalog(const CatalogCommand& command)
 {
     if (!open_ || stopping_) return;
+    if (command.action == CatalogAction::Rename || command.action == CatalogAction::Archive ||
+        command.action == CatalogAction::MoveSession) {
+        auto title = titleJobs_.find(command.id);
+        if (title != titleJobs_.end()) title->stop.requestCancel();
+    }
     if (command.action == CatalogAction::Archive && command.enabled) {
         goalAgent_.revoke(command.id);
         revokeWorkspaceSearch({}, command.id);
     }
     if (command.action == CatalogAction::RemoveWorkspace) {
+        for (auto& title : titleJobs_)
+            if (title.workspace == command.id) title.stop.requestCancel();
         fileReview_.invalidate(command.id);
         revokeWorkspaceSearch(command.id);
     }

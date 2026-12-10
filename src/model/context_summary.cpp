@@ -1,4 +1,5 @@
 #include "context_summary.hpp"
+#include "transport.hpp"
 #include <QJsonObject>
 #include <QSet>
 
@@ -22,19 +23,6 @@ bool matches(const ContextSummaryScope& actual, const ContextSummaryScope& accep
            actual.digest == accepted.digest && actual.endpoint == accepted.endpoint && actual.model == accepted.model;
 }
 
-// QJsonObject keeps the last occurrence of a duplicate key. A one-string
-// envelope cannot contain any comma outside its JSON string literals.
-bool hasFieldSeparator(const QString& json)
-{
-    bool quoted = false;
-    for (int i = 0; i < json.size(); ++i) {
-        const auto ch = json.at(i);
-        if (quoted && ch == '\\') ++i;
-        else if (ch == '"') quoted = !quoted;
-        else if (!quoted && ch == ',') return true;
-    }
-    return false;
-}
 }
 
 ContextSummaryScope contextSummaryScope(const ContextSummaryRequest& request)
@@ -121,10 +109,9 @@ ModelResult summarizeLocalContext(const ContextSummaryRequest& input, const Canc
     if (result.status != ModelStatus::Completed) return {result.status, result.error, {}, {}};
     if (!result.toolCalls.isEmpty() || result.text.size() > 16384)
         return failed(QStringLiteral("模型未返回限定格式的摘要。"));
-    const auto object = QJsonDocument::fromJson(result.text.toUtf8()).object();
-    if (object.size() != 1 || !object.value("summary").isString() || hasFieldSeparator(result.text))
-        return failed(QStringLiteral("模型未返回有效的摘要 JSON。"));
-    const auto summary = object.value("summary").toString().trimmed();
+    const auto decoded = detail::decodeSingleStringObject(result.text, QStringLiteral("summary"));
+    if (!decoded) return failed(QStringLiteral("模型未返回有效的摘要 JSON。"));
+    const auto summary = decoded->trimmed();
     if (summary.isEmpty() || summary.size() > maximumSummaryCharacters)
         return failed(QStringLiteral("摘要为空或超过输出长度限制。"));
     if (hasInvalidControls(summary))

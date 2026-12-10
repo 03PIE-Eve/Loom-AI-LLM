@@ -13,7 +13,7 @@
 namespace loom_ai {
 
 enum class ModelProvider { Replay, Vllm };
-enum class ModelOutput { Text, Plan, ContextSummary, GoalRound, ReminderProposal };
+enum class ModelOutput { Text, Plan, ContextSummary, GoalRound, ReminderProposal, ConversationTitle };
 
 struct ModelConfig {
     ModelProvider provider = ModelProvider::Replay;
@@ -77,6 +77,10 @@ QString saveModelCredential(const QUrl& endpoint, const QString& apiKey);
 QString clearModelCredential(const QUrl& endpoint);
 bool hasModelCredential(const QUrl& endpoint);
 ModelResult runModel(const ModelRequest& request, const Cancelled& cancelled, const TextDelta& onDelta);
+inline constexpr int maximumConversationTitleCharacters = 64;
+bool supportsConversationTitle(const ModelConfig& config);
+std::optional<ModelRequest> conversationTitleRequest(const ModelConfig& config, const QString& firstPrompt);
+std::optional<QString> decodeConversationTitle(const QString& output);
 /** Measures the complete prompt on the approved local vLLM tokenizer, including an authorized current attachment. */
 std::optional<ModelTokenBudget> measureLocalContext(const ModelRequest& request, const Cancelled& cancelled);
 }

@@ -1,5 +1,6 @@
 #include "installed_chat.hpp"
 #include "installed_auto_compaction.hpp"
+#include "installed_auto_title.hpp"
 #include "installed_skills.hpp"
 #include "installed_reminders.hpp"
 #include "installed_files.hpp"
@@ -1320,7 +1321,7 @@ void child(const QStringList& original, const QString& phase, const QString& dir
         (phase == "live-agent-workspace-search" || phase == "live-agent-workspace-read" ||
          phase == "live-agent-workspace-artifact") ? 235000 : phase.startsWith("goal-") ? 155000 :
         phase == "reminder-management" ? 220000 : phase == "image-attach" ? 175000 :
-        phase.startsWith("auto-compaction-") ? 210000 :
+        phase.startsWith("auto-compaction-") ? 210000 : phase == "auto-title-live" ? 100000 :
         phase == "run-workspace-review" ? 145000 : (liveModel ? 105000 : 30000);
     if (!process.waitForFinished(timeout)) {
         process.kill();
@@ -1373,13 +1374,15 @@ int main(int argc, char** argv)
             const QStringList goalPhases{"goal-legacy", "goal-complete", "goal-crash", "goal-inspect", "goal-resume"};
             const QStringList compactionPhases{"auto-compaction-seed", "auto-compaction-reopen", "auto-compaction-reuse",
                                                "auto-compaction-cancel", "auto-compaction-incremental"};
+            const QStringList titlePhases{"auto-title-seed", "auto-title-live", "auto-title-reopen"};
             const QStringList reminderPhases{"reminder-init", "reminder-init-other", "reminder-create", "reminder-check-other",
                                             "reminder-deliver", "reminder-reopen", "calendar-old", "calendar-create",
                                             "calendar-reopen", "calendar-deliver", "calendar-final", "reminder-init-management",
                                             "reminder-management", "reminder-management-reopen", "reminder-management-legacy"};
             const QStringList artifactPhases{"live-agent-workspace-artifact", "reopen-agent-workspace-artifact",
                                              "legacy-agent-workspace-artifact", "restore-agent-workspace-artifact"};
-            verify(live.isEmpty() || compactionPhases.contains(live) || artifactPhases.contains(live) || workflowPhases.contains(live) || scheduledPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
+            verify(live.isEmpty() || compactionPhases.contains(live) || titlePhases.contains(live) ||
+                artifactPhases.contains(live) || workflowPhases.contains(live) || scheduledPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
                 live == "live-agent-workspace-search" || live == "legacy-agent-workspace-search" ||
@@ -1428,6 +1431,12 @@ int main(int argc, char** argv)
             if (compactionPhases.contains(live)) {
                 const auto shared = qEnvironmentVariable("LOOM_AI_AUTO_COMPACTION_TRIAL");
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated automatic compaction trial");
+                child(arguments, live, shared);
+                return 0;
+            }
+            if (titlePhases.contains(live)) {
+                const auto shared = qEnvironmentVariable("LOOM_AI_AUTO_TITLE_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated automatic title trial");
                 child(arguments, live, shared);
                 return 0;
             }
@@ -1733,6 +1742,18 @@ int main(int argc, char** argv)
             host.showChat();
             waitForDirectOnly(host);
             exerciseInstalledAutoCompaction(host, root, phase);
+            host.close();
+        }
+        else if (phase.startsWith("auto-title-")) {
+            const QDir trial(root);
+            InstalledHost host(input.runtime, trial.filePath("workspace"));
+            if (phase != "auto-title-reopen") {
+                install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+            }
+            host.showChat();
+            waitForDirectOnly(host);
+            exerciseInstalledAutoTitle(host, root, phase);
             host.close();
         }
         else if (phase == QStringLiteral("live-summary")) exerciseLiveSummary(input, root);

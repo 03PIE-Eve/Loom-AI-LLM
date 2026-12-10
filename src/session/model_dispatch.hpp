@@ -85,6 +85,8 @@ public:
     ports::Task evaluate(ports::GoalRoundId, plugin_runtime::CancellationToken,
                          std::shared_ptr<ports::GoalRoundReply>) override;
     ports::Task evaluate(QString id, plugin_runtime::CancellationToken, std::shared_ptr<ports::ReminderProposal>) override;
+    ports::Task generateConversationTitle(const ModelConfig&, const QString& firstPrompt, plugin_runtime::CancellationToken,
+                                          std::shared_ptr<ports::ModelReply> output);
     ports::Task shutdown();
 
 private:

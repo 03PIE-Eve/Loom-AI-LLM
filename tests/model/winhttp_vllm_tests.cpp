@@ -151,6 +151,50 @@ bool request(RequestCase scenario)
            result.status == ModelStatus::Completed && result.text == "ok" && result.usage && result.usage->totalTokens == 3;
 }
 
+bool titleWire()
+{
+    Loopback server;
+    const auto endpoint = server.endpoint(QStringLiteral("/v1/chat/completions"));
+    const ModelConfig config{ModelProvider::Vllm, QStringLiteral("title-fixture"), endpoint};
+    const QString prompt = QStringLiteral("Organize the workshop notes.");
+    const auto request = conversationTitleRequest(config, prompt);
+    if (!request) return false;
+
+    int deltas = 0;
+    std::atomic_bool stop{false};
+    auto run = std::async(std::launch::async, [&] {
+        return runModel(*request, [&] { return stop.load(); }, [&](const QString&) { ++deltas; });
+    });
+    const auto peer = server.acceptRequest();
+    const auto [headers, body] = receiveRequest(peer);
+    const auto messages = body.value("messages").toArray();
+    const auto format = body.value("response_format").toObject();
+    const auto schema = format.value("json_schema").toObject();
+    const QJsonObject user{{"role", "user"}, {"content", prompt}};
+    if (!headers.startsWith("POST /v1/chat/completions HTTP/") || messages.size() != 2 ||
+        messages.first().toObject().value("role") != "system" || messages.last().toObject() != user ||
+        body.value("model") != "title-fixture" || body.contains("tools") || body.value("max_tokens") != 128 ||
+        body.value("chat_template_kwargs").toObject().value("enable_thinking") != QJsonValue(false) ||
+        format.value("type") != "json_schema" || schema.value("name") != "loom_conversation_title" ||
+        !schema.value("strict").toBool() || schema.value("schema").toObject().value("required").toArray() != QJsonArray{"title"}) {
+        stop.store(true);
+        return false;
+    }
+
+    const QByteArray frames =
+        "data: {\"choices\":[{\"delta\":{\"content\":\"{\\\"title\\\":\\\"Workshop notes\\\"}\"}}]}\n\n"
+        "data: [DONE]\n\n";
+    const QByteArray reply = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: " +
+        QByteArray::number(frames.size()) + "\r\nConnection: close\r\n\r\n" + frames;
+    if (!sendReply(peer, reply) || run.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        stop.store(true);
+        return false;
+    }
+    const auto result = run.get();
+    return result.status == ModelStatus::Completed && decodeConversationTitle(result.text) == QStringLiteral("Workshop notes") &&
+        deltas == 0 && !server.hasConnection(0);
+}
+
 ModelRequest tokenizerRequest(const Loopback& server)
 {
     const auto endpoint = server.endpoint(QStringLiteral("/v1/chat/completions"));
@@ -281,7 +325,7 @@ int main(int argc, char** argv)
     QCoreApplication app(argc, argv);
     WSADATA data;
     if (WSAStartup(MAKEWORD(2, 2), &data)) return 1;
-    const bool ok = request(RequestCase::Text) && request(RequestCase::Redirect) && request(RequestCase::Image) &&
+    const bool ok = request(RequestCase::Text) && request(RequestCase::Redirect) && request(RequestCase::Image) && titleWire() &&
         measure(R"({"count":26,"max_model_len":4096,"tokens":[1,2,3]})", 26) &&
         measure(R"({"count":4097,"max_model_len":4096})", 4097) &&
         measure(R"({"count":58,"max_model_len":4096})", 58, TokenizerCase::Reply, TokenizerInput::Material) &&

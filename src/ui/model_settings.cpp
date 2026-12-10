@@ -56,17 +56,25 @@ void WorkbenchView::openModelSettings()
         "接近上限时摘要较早的问答。本轮附件与历史各自确认发送范围。附件计量需要模型服务支持。"), dialog);
     compactionHelp->setWordWrap(true);
     autoCompact->setAccessibleDescription(compactionHelp->text());
+    auto* autoTitle = new QCheckBox(tr("自动生成首轮会话标题"), dialog);
+    autoTitle->setObjectName(QStringLiteral("loomAiAutoTitle"));
+    autoTitle->setChecked(modelSettings_.autoTitle && modelSettings_.provider == QStringLiteral("vllm") &&
+        endpoint->text() == modelSettings_.endpoint && modelId->text() == modelSettings_.model);
+    const auto titleHelp = tr("新会话的首轮直接问答成功后，额外将首条问题的开头发送给同一本机模型生成标题。");
+    autoTitle->setToolTip(titleHelp);
+    autoTitle->setAccessibleDescription(titleHelp);
     fields->addRow(tr("提供方"), provider);
     fields->addRow(tr("模型 ID"), catalog);
     fields->addRow(tr("WSL vLLM 回环端点"), endpoint);
     fields->addRow(images);
     fields->addRow(autoCompact);
     fields->addRow(compactionHelp);
+    fields->addRow(autoTitle);
     fields->addRow(tr("API 密钥"), key);
     fields->addRow(clear);
     layout->addLayout(fields);
 
-    auto updateFields = [provider, catalog, modelId, endpoint, key, clear, images, autoCompact, saved = modelSettings_] {
+    auto updateFields = [provider, catalog, modelId, endpoint, key, clear, images, autoCompact, autoTitle, saved = modelSettings_] {
         const bool remote = provider->currentData() == QStringLiteral("vllm");
         const bool stored = remote && saved.hasApiKey && endpoint->text().trimmed() == saved.endpoint;
         const QUrl route(endpoint->text().trimmed(), QUrl::StrictMode);
@@ -74,8 +82,13 @@ void WorkbenchView::openModelSettings()
         catalog->setSource(remote, route);
         endpoint->setEnabled(remote);
         images->setEnabled(localModel);
-        autoCompact->setEnabled(localModel && route.path(QUrl::FullyEncoded) == QStringLiteral("/v1/chat/completions"));
-        if (!autoCompact->isEnabled()) autoCompact->setChecked(false);
+        const bool standardLocalChat = localModel && route.path(QUrl::FullyEncoded) == QStringLiteral("/v1/chat/completions");
+        autoCompact->setEnabled(standardLocalChat);
+        autoTitle->setEnabled(standardLocalChat);
+        if (!standardLocalChat) {
+            autoCompact->setChecked(false);
+            autoTitle->setChecked(false);
+        }
         key->setEnabled(remote && !clear->isChecked());
         key->setPlaceholderText(stored ? tr("已配置，留空保留") : tr("可选，服务启用鉴权时填写"));
         clear->setEnabled(stored);
@@ -84,9 +97,10 @@ void WorkbenchView::openModelSettings()
     connect(key, &QLineEdit::textChanged, catalog, &ModelCatalogPicker::invalidate);
     connect(clear, &QCheckBox::toggled, catalog, &ModelCatalogPicker::invalidate);
     connect(dialog, &QDialog::finished, catalog, &ModelCatalogPicker::invalidate);
-    const auto resetCapabilities = [images, autoCompact, updateFields] {
+    const auto resetCapabilities = [images, autoCompact, autoTitle, updateFields] {
         images->setChecked(false);
         autoCompact->setChecked(false);
+        autoTitle->setChecked(false);
         updateFields();
     };
     connect(provider, QOverload<int>::of(&QComboBox::currentIndexChanged), dialog, resetCapabilities);
@@ -106,7 +120,7 @@ void WorkbenchView::openModelSettings()
     connect(actions, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
     connect(dialog, &QDialog::finished, key, [key](int) { key->clear(); });
     connect(actions, &QDialogButtonBox::accepted, this,
-        [this, dialog, provider, modelId, endpoint, key, clear, images, autoCompact] {
+        [this, dialog, provider, modelId, endpoint, key, clear, images, autoCompact, autoTitle] {
             const auto id = provider->currentData().toString();
             const bool remote = id == QStringLiteral("vllm");
             const auto model = remote ? modelId->text().trimmed() : QString{};
@@ -116,7 +130,8 @@ void WorkbenchView::openModelSettings()
             const bool imageInputEnabled = images->isEnabled() && images->isChecked();
             const bool autoCompactContext = autoCompact->isEnabled() && autoCompact->isChecked();
             key->clear();
-            emit modelSettingsRequested(id, model, url, credential, clearCredential, imageInputEnabled, autoCompactContext);
+            emit modelSettingsRequested(id, model, url, credential, clearCredential, imageInputEnabled, autoCompactContext,
+                                        autoTitle->isEnabled() && autoTitle->isChecked());
             credential.fill(QChar{});
             dialog->accept();
         });
