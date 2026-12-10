@@ -15,6 +15,7 @@
 #include <QFileInfo>
 #include <QImageReader>
 #include <QImageWriter>
+#include <QJsonDocument>
 #include <QPainter>
 #include <QSettings>
 #include <QTextCodec>
@@ -232,6 +233,7 @@ std::unique_ptr<QWidget> SessionController::createPage()
     connect(page_, &View::workspaceSearchArtifactRequested, this, &SessionController::openWorkspaceSearchArtifact);
     connect(page_, &View::delegatedReviewRequested, this, &SessionController::openDelegatedReview);
     connect(page_, &View::historyImageRequested, this, &SessionController::openHistoryImage);
+    connect(page_, &View::conversationDiagnosticsRequested, this, &SessionController::openConversationDiagnostics);
     connect(page_, &View::retryRequested, this, &SessionController::retry);
     connect(page_, &View::planStepCheckRequested, this,
             [this](const QString& conversation, const QString& id, const QString& step, bool checked) {
@@ -326,6 +328,23 @@ void SessionController::openHistoryImage(const QString& conversation, const QStr
         auto image = db ? db->imageForPreview(conversation, run, archived, workspace) : std::nullopt;
         return [deliver, image = std::move(image)] { deliver(image); };
     }, [deliver](const QString&) { deliver(std::nullopt); });
+}
+
+void SessionController::openConversationDiagnostics(const QString& conversation, const QString& request)
+{
+    if (!page_ || stopping_ || !historyReady_ || request.isEmpty() || conversation.isEmpty() || conversation != selected_) return;
+    const auto workspace = filter_.workspace;
+    const bool archived = filter_.archived;
+    const auto deliver = [this, page = page_, generation = refresh_, conversation, request, workspace, archived]
+                         (const QJsonDocument& diagnostic) {
+        if (!page || page != page_ || stopping_ || !historyReady_ || generation != refresh_ || conversation != selected_ ||
+            workspace != filter_.workspace || archived != filter_.archived) return;
+        page->showConversationDiagnostics(conversation, request, diagnostic);
+    };
+    lane_.post([conversation, archived, workspace, deliver](HistoryLane::Storage& db) {
+        const auto diagnostic = db ? db->diagnostics(conversation, archived, workspace) : std::nullopt;
+        return [deliver, document = diagnostic ? diagnostic->toJson() : QJsonDocument{}] { deliver(document); };
+    }, [deliver](const QString&) { deliver({}); });
 }
 
 void SessionController::openDirectory(const QString& directory, bool remember)

@@ -7,6 +7,7 @@
 #include <loom_ai/workspace_search_artifact.hpp>
 
 #include <QByteArray>
+#include <QJsonDocument>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -104,6 +105,24 @@ enum class HistoryTurnScope { Transcript, OrdinaryContext };
 struct ConversationStatistics {
     qint64 tasks = 0, runs = 0, completedRuns = 0;
     ModelUsage usage;
+};
+
+class ConversationDiagnostics final {
+public:
+    QJsonDocument toJson() const;
+
+private:
+    friend class HistoryStore;
+
+    static constexpr int maximumRuns = 100;
+
+    struct Run {
+        QString status, mode;
+        bool inherited, retry, approvalRequested, approvalDenied, toolFailure;
+        std::optional<ModelUsage> usage;
+    };
+    QVector<Run> runs_;
+    bool truncated_ = false;
 };
 
 struct HistorySummary {
@@ -249,6 +268,8 @@ public:
                 const QStringList& references = {}, const ModelUsage& usage = {}, const QString& reviewMetadata = {},
                 const QString& searchMetadata = {}, const std::optional<HistoryWorkspaceSearchReference>& artifact = {});
     ConversationStatistics statistics(const QString& conversationId) const;
+    std::optional<ConversationDiagnostics> diagnostics(const QString& conversationId, bool archived,
+                                                        const std::optional<QString>& workspace) const;
     bool appendPublicEvent(const QString& runId, const QString& updateId, const QString& kind, const QString& text);
     void setPlanStepChecked(const QString& conversationId, const QString& runId, const QString& stepId, bool checked);
     std::optional<HistorySummary> activeSummary(const QString& conversationId) const;

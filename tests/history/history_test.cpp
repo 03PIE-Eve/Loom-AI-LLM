@@ -2,6 +2,8 @@
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QJsonArray>
+#include <QJsonObject>
 #include <QProcess>
 #include <QTemporaryDir>
 #include <sqlite3.h>
@@ -185,6 +187,134 @@ void checkUsage(const QString& directory)
     verify(seen, "Copied turn lost public usage evidence");
 }
 
+void checkDiagnostics(const QString& directory)
+{
+    QString conversation, workspace, otherWorkspace, branch, failedId;
+    const QString privateContent = QStringLiteral("DIAGNOSTIC-PRIVATE");
+    ModelUsage usage;
+    usage.completedCalls = 2;
+    usage.reportedCalls = 1;
+    usage.inputTokens = 9007199254740993LL;
+    usage.outputTokens = 4;
+    usage.totalTokens = usage.inputTokens + usage.outputTokens;
+    {
+        HistoryStore store(directory);
+        workspace = store.createWorkspace("diagnostic workspace");
+        otherWorkspace = store.createWorkspace("other diagnostic workspace");
+        conversation = store.createConversation(privateContent, workspace);
+        const auto empty = store.diagnostics(conversation, false, workspace);
+        verify(empty && empty->toJson().object().value("runs").toArray().isEmpty(),
+               "An empty scoped conversation should return an empty diagnostic snapshot");
+        verify(!store.diagnostics(conversation, false, otherWorkspace) &&
+                   !store.diagnostics(conversation, false, QString{}) &&
+                   !store.diagnostics("missing-conversation", false, std::nullopt),
+               "Diagnostics exposed a missing or out-of-scope conversation");
+
+        auto input = question(conversation);
+        input.prompt = privateContent;
+        input.model = privateContent;
+        input.endpoint = QStringLiteral("https://diagnostic-private.invalid");
+        input.materials.front().name = privateContent;
+        input.materials.front().content = privateContent.toUtf8();
+        input.materials.front().approvedEndpoint = input.endpoint;
+        const auto failed = store.submit(input);
+        failedId = failed.runId;
+        verify(store.appendPublicEvent(failed.runId, privateContent + "-request", "approval_requested", privateContent) &&
+                   store.appendPublicEvent(failed.runId, privateContent + "-deny", "decision_denied", privateContent) &&
+                   store.appendPublicEvent(failed.runId, privateContent + "-failure", "tool_failed", privateContent),
+               "Could not store public diagnostic events");
+        verify(store.finish(failed.runId, failed.attemptId, HistoryOutcome::Failed, privateContent, {}, usage),
+               "Could not settle diagnostic failure");
+        const auto retry = store.retry(failed.taskId, "retry-diagnostic");
+        verify(store.requestCancel(retry.runId), "Could not cancel diagnostic retry");
+        const auto cancelling = store.diagnostics(conversation, false, std::nullopt);
+        verify(cancelling && cancelling->toJson().object().value("runs").toArray().first().toObject().value("status") ==
+                   QStringLiteral("cancelling"), "Diagnostics lost an in-progress cancellation");
+        verify(store.finish(retry.runId, retry.attemptId, HistoryOutcome::Cancelled, privateContent),
+               "Could not settle diagnostic cancellation");
+        const auto completed = store.retry(failed.taskId, "complete-diagnostic");
+        verify(store.finish(completed.runId, completed.attemptId, HistoryOutcome::Completed, privateContent),
+               "Could not settle diagnostic completion");
+        branch = store.branchFrom(completed.runId);
+        input.requestKey = "diagnostic-interruption";
+        input.mode = privateContent;
+        const auto pending = store.submit(input);
+        const auto running = store.diagnostics(conversation, false, workspace);
+        verify(running && running->toJson().object().value("runs").toArray().first().toObject().value("status") ==
+                   QStringLiteral("running"), "Diagnostics changed an outstanding run");
+        verify(!pending.runId.isEmpty(), "Could not create an outstanding diagnostic run");
+    }
+    HistoryStore reopened(directory);
+    const auto diagnostic = reopened.diagnostics(conversation, false, workspace);
+    verify(diagnostic.has_value(), "Diagnostics could not reopen an in-scope conversation");
+    const auto document = diagnostic->toJson();
+    const auto report = document.object();
+    const auto runs = report.value("runs").toArray();
+    verify(report.keys() == QStringList{"runs", "schemaVersion", "truncated"} &&
+               report.value("schemaVersion").toInt() == 1 && !report.value("truncated").toBool() && runs.size() == 4,
+           "Diagnostics changed its versioned envelope or omitted runs");
+    const auto keys = QStringList{"approvalDenied", "approvalRequested", "index", "inherited", "mode",
+                                  "modelUsage", "retry", "status", "toolFailure"};
+    for (int index = 0; index < runs.size(); ++index) {
+        const auto run = runs.at(index).toObject();
+        verify(run.keys() == keys && run.value("index").toInt() == index + 1 && !run.value("inherited").toBool(),
+               "A diagnostic record escaped its allowlist or order");
+    }
+    const auto interrupted = runs.at(0).toObject();
+    const auto completed = runs.at(1).toObject();
+    const auto cancelled = runs.at(2).toObject();
+    const auto failed = runs.at(3).toObject();
+    verify(interrupted.value("status") == QStringLiteral("interrupted") && interrupted.value("mode") == QStringLiteral("unknown") &&
+               completed.value("status") == QStringLiteral("completed") && completed.value("retry").toBool() &&
+               cancelled.value("status") == QStringLiteral("cancelled") && cancelled.value("retry").toBool() &&
+               cancelled.value("modelUsage").isNull() && failed.value("status") == QStringLiteral("failed") &&
+               failed.value("mode") == QStringLiteral("direct") && !failed.value("retry").toBool() &&
+               failed.value("approvalRequested").toBool() && failed.value("approvalDenied").toBool() &&
+               failed.value("toolFailure").toBool(), "Diagnostics lost run status, retry, or persisted decision evidence");
+    const auto modelUsage = failed.value("modelUsage").toObject();
+    verify(modelUsage.keys() == QStringList{"completedCalls", "inputTokens", "outputTokens", "reportedCalls", "totalTokens"} &&
+               modelUsage.value("inputTokens") == QString::number(usage.inputTokens) &&
+               modelUsage.value("totalTokens") == QString::number(usage.totalTokens),
+           "Diagnostic usage changed fields or lost integer precision");
+    const auto json = document.toJson(QJsonDocument::Compact);
+    verify(!json.contains(privateContent.toUtf8()) && !json.contains("diagnostic-private.invalid") &&
+               !json.contains(conversation.toUtf8()) && !json.contains(workspace.toUtf8()) && !json.contains(failedId.toUtf8()),
+           "Diagnostic export leaked content, a route, or a stored identifier");
+
+    const auto child = reopened.diagnostics(branch, false, workspace);
+    verify(child.has_value(), "Diagnostics lost the inherited conversation");
+    const auto inherited = child->toJson().object().value("runs").toArray();
+    verify(inherited.size() == 3 && inherited.last().toObject().value("inherited").toBool() &&
+               inherited.last().toObject().value("modelUsage").isNull(), "Branch diagnostics counted copied model usage");
+    reopened.setArchived(conversation, true);
+    verify(!reopened.diagnostics(conversation, false, workspace) &&
+               reopened.diagnostics(conversation, true, workspace).has_value(), "Diagnostics ignored the archive boundary");
+}
+
+void checkDiagnosticsLimit(const QString& directory)
+{
+    HistoryStore store(directory);
+    const auto conversation = store.createConversation("diagnostic window");
+    auto input = question(conversation);
+    const auto oldest = store.submit(input);
+    verify(store.finish(oldest.runId, oldest.attemptId, HistoryOutcome::Failed, "out of window"),
+           "Could not create the first attempt");
+    for (int index = 0; index < 99; ++index) {
+        input.requestKey = QStringLiteral("fill-diagnostics-%1").arg(index);
+        const auto run = store.submit(input);
+        verify(store.finish(run.runId, run.attemptId, HistoryOutcome::Completed, "filler"),
+               "Could not fill the diagnostic window");
+    }
+    store.retry(oldest.taskId, "retry-outside-window");
+    const auto snapshot = store.diagnostics(conversation, false, std::nullopt);
+    verify(snapshot.has_value(), "Could not open the diagnostic window");
+    const auto report = snapshot->toJson().object();
+    const auto runs = report.value("runs").toArray();
+    verify(runs.size() == 100 && report.value("truncated").toBool() &&
+               runs.first().toObject().value("retry").toBool() && runs.last().toObject().value("index").toInt() == 100,
+           "Diagnostic limit lost the retry outside the latest 100 runs");
+}
+
 void checkImages(const QString& directory)
 {
     const QString endpoint("http://127.0.0.1:8000/v1/chat/completions");
@@ -334,6 +464,8 @@ int main(int argc, char** argv)
         verify(history.isValid() && crash.isValid() && images.isValid(), "Could not create test directories");
         checkHistory(history.path());
         checkUsage(history.path());
+        checkDiagnostics(history.path());
+        checkDiagnosticsLimit(history.path());
         checkCrashRecovery(crash.path());
         checkImages(images.path());
     } catch (const std::exception& error) {
