@@ -1,3 +1,4 @@
+#include "composer_menu.hpp"
 #include "workbench_view.hpp"
 #include <loom_ai/skills.hpp>
 
@@ -9,8 +10,11 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QMouseEvent>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QShortcut>
+#include <QVBoxLayout>
 #include <cstdlib>
 #include <iostream>
 
@@ -250,6 +254,108 @@ void excerptFlow(WorkbenchView& view)
     check(HistoryExcerpt{run, normalized.indexOf(selection) + 3, 1}.textFrom(answer).isEmpty(),
           "split Unicode scalar rejected");
 }
+
+void directoryFlow()
+{
+    QWidget panel;
+    auto* layout = new QVBoxLayout(&panel);
+    auto* editor = new QPlainTextEdit(&panel);
+    auto* other = new QPushButton(&panel);
+    QVector<QPair<quint64, QString>> requests;
+    int cancelled = 0, chosenStart = -1, sendCount = 0;
+    QString chosenPath, mention, action;
+    auto* menu = new ComposerMenu(editor,
+        [](QChar trigger) -> QVector<ComposerMenu::Choice> {
+            if (trigger == '@') return {{"file", "Local document…"}, {"image", "Local image…"}, {"answer", "Saved answer"}};
+            return {{"new", "/new"}};
+        }, [&](const QString& id) { action = id; },
+        [&](quint64 epoch, const QString& parent) { requests.append(qMakePair(epoch, parent)); },
+        [&] { ++cancelled; },
+        [&](int start, const QString& path, const QString& text) {
+            chosenStart = start;
+            chosenPath = path;
+            mention = text;
+            check(editor->toPlainText().mid(start, text.size()) == text, "directory callback follows editor insertion");
+        });
+    layout->addWidget(menu);
+    layout->addWidget(editor);
+    layout->addWidget(other);
+    auto* send = new QShortcut(QKeySequence(Qt::CTRL | Qt::Key_Return), editor);
+    send->setContext(Qt::WidgetShortcut);
+    QObject::connect(send, &QShortcut::activated, editor, [&] { ++sendCount; });
+    panel.resize(540, 310);
+    panel.show();
+    panel.activateWindow();
+    editor->setFocus();
+    QApplication::processEvents();
+    check(editor->hasFocus(), "directory test editor has keyboard focus");
+
+    menu->setDirectoriesAvailable(true);
+    editor->insertPlainText("@");
+    check(menu->count() == 3 && requests.size() == 1 && requests.last().second.isEmpty(), "root discovery retains local actions");
+    const auto root = requests.last().first;
+    menu->setDirectoryCandidates(root, {"allowed", "Sprint Notes", "allowed", "allowed/too-deep", "../parent"});
+    check(menu->count() == 5 && menu->currentItem()->data(Qt::UserRole + 1) == "allowed" &&
+          menu->item(2)->data(Qt::UserRole) == "file", "safe direct children lead existing actions and select the first directory");
+    editor->insertPlainText("sp");
+    check(requests.size() == 1 && menu->count() == 1 && menu->currentItem()->text() == "Sprint Notes/", "prefix filtering reuses the one-level request");
+    key(editor, Qt::Key_Return, {}, Qt::ControlModifier);
+    check(sendCount == 1 && chosenPath.isEmpty() && menu->isVisible(), "menu never consumes the existing Ctrl+Enter send shortcut");
+    key(editor, Qt::Key_Tab);
+    check(requests.size() == 2 && requests.last().second == "Sprint Notes" && chosenPath.isEmpty() &&
+          editor->toPlainText() == QStringLiteral("@\"Sprint Notes/"), "Tab drills a spaced directory without selecting it");
+    menu->setDirectoryCandidates(root, {"stale"});
+    check(menu->isHidden(), "late root results never replace a child directory request");
+    menu->setDirectoryCandidates(requests.last().first, {"Sprint Notes/Week 1", "Sprint Notes/Week 2/details", "allowed"});
+    check(menu->count() == 1 && menu->currentItem()->text() == "Week 1/", "nested results only show direct child names");
+
+    const auto click = [&](QPoint pos) {
+        QMouseEvent press(QEvent::MouseButtonPress, pos, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QApplication::sendEvent(menu->viewport(), &press);
+        QMouseEvent release(QEvent::MouseButtonRelease, pos, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(menu->viewport(), &release);
+    };
+    QApplication::processEvents();
+    click(menu->visualItemRect(menu->currentItem()).center());
+    check(chosenStart == 0 && chosenPath == "Sprint Notes/Week 1" && mention == "@\"Sprint Notes/Week 1/\"" &&
+          editor->toPlainText() == mention + ' ' && menu->isHidden(), "native row click commits a single quoted relative mention with separator");
+
+    editor->setPlainText("before @a suffix");
+    auto cursor = editor->textCursor();
+    cursor.setPosition(9);
+    editor->setTextCursor(cursor);
+    menu->setDirectoryCandidates(requests.last().first, {"allowed"});
+    QApplication::processEvents();
+    const auto row = menu->visualItemRect(menu->currentItem());
+    click(QPoint(row.right() - 3, row.center().y()));
+    check(editor->toPlainText() == "before @allowed/ suffix" && requests.last().second == "allowed" &&
+          chosenPath == "Sprint Notes/Week 1", "row-end chevron drills while preserving the following draft");
+    menu->setDirectoryCandidates(requests.last().first, {"allowed/manual"});
+    key(editor, Qt::Key_Return);
+    check(chosenStart == 7 && chosenPath == "allowed/manual" && mention == "@allowed/manual/" &&
+          editor->toPlainText() == "before @allowed/manual/ suffix", "Enter preserves an existing separator and reports the exact insertion range");
+
+    editor->clear();
+    editor->insertPlainText("@old/");
+    const auto last = requests.last().first;
+    const int beforeFocus = cancelled;
+    other->setFocus();
+    check(cancelled == beforeFocus + 1, "focus invalidates hidden in-flight directory discovery");
+    menu->setDirectoryCandidates(last, {"old/ignored"});
+    check(menu->count() == 0 && menu->isHidden(), "focus loss wipes old candidate rows");
+    editor->setFocus();
+    check(requests.last().first > last, "new focus reads the active scope anew");
+    const auto previousScope = requests.last().first;
+    menu->setDirectoriesAvailable(true);
+    menu->setDirectoryCandidates(previousScope, {"old/ignored"});
+    check(menu->count() == 0 && menu->isHidden(), "same availability on a new scope invalidates old epochs");
+    menu->setDirectoriesAvailable(false);
+    editor->clear();
+    editor->insertPlainText("@");
+    check(menu->count() == 3 && requests.last().first == previousScope, "disabled scope keeps document, image, and answer actions");
+    key(editor, Qt::Key_Return);
+    check(action == "file" && editor->toPlainText().isEmpty(), "existing document action still removes trigger and activates");
+}
 }
 
 int main(int argc, char** argv)
@@ -263,5 +369,6 @@ int main(int argc, char** argv)
     commandFlow(view);
     skillFlow(view);
     excerptFlow(view);
+    directoryFlow();
     std::cout << "composer interactions passed\n";
 }

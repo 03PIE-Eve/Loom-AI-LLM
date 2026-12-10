@@ -67,6 +67,9 @@ private:
     void openDelegatedReview(const QString& conversation, const QString& run, const QString& child);
     void openHistoryImage(const QString& conversation, const QString& run);
     void openConversationDiagnostics(const QString& conversation, const QString& request);
+    void requestDirectoryCandidates(quint64 request, const QString& workspace, const ports::WorkspaceRoot& root,
+                                    const QString& relativeParent);
+    void cancelDirectoryCandidates();
     void retry(const QString& taskId);
     void render();
     void showError(const QString& message);
@@ -78,6 +81,10 @@ private:
     void submit(const QString& text, const QString& path, bool upload, bool agentMode, const QString& submissionId,
                 const QString& presetId, bool image = false, const QByteArray& sourceSha256 = {});
     void admit(std::shared_ptr<Run> run, const QString& path, bool upload, const QString& retryTask = {});
+    void verifyDirectoryReferences(std::shared_ptr<Run>, const QString& path, bool upload, int index = 0);
+    void prepareAdmission(std::shared_ptr<Run>, const QString& path, bool upload, const QString& retryTask);
+    bool directoryReferencesCurrent(const Run&) const;
+    void revokeDirectoryReferences(const QString& conversation, const QString& workspace = {});
     static void captureAdmissionInput(HistoryStore&, Run&, const QString& path, bool upload);
     bool compactionCurrent(const Run&) const;
     void startCompaction(const std::shared_ptr<Run>&, QVector<ContextSummaryTurn>);
@@ -125,6 +132,7 @@ private:
     quint64 refresh_ = 0;
     quint64 searchGeneration_ = 0;
     plugin_runtime::CancellationSource historySearchStop_;
+    plugin_runtime::CancellationSource directoryCandidatesStop_;
     quint64 imagePreviewGeneration_ = 0;
     quint64 titlePolicyGeneration_ = 0;
     std::optional<SearchJump> jump_;

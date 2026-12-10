@@ -386,7 +386,7 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
     prompt_ = new QPlainTextEdit(composer);
     prompt_->setObjectName(QStringLiteral("loomAiPrompt"));
     prompt_->setAccessibleName(tr("消息"));
-    prompt_->setPlaceholderText(tr("输入消息，键入 / 选择操作，@ 引用资料"));
+    prompt_->setPlaceholderText(tr("输入消息，键入 / 选择操作，@ 引用目录或资料"));
     prompt_->setMaximumHeight(112);
     prompt_->setMinimumHeight(58);
     prompt_->setTabChangesFocus(true);
@@ -441,7 +441,13 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
                 [&](const Message& m) { return m.kind == Message::Kind::Assistant && m.runId == action; });
             if (found != messages_.cend()) chooseExcerpt(*found);
         }
-    });
+    }, [this](quint64 request, const QString& relative) {
+        if (fileScope_.available && !historyRequired_ && !historyLoading_ && !delegatedReviewPage_)
+            emit directoryCandidatesRequested(request, fileScope_.workspaceId, fileScope_.root, relative);
+        else composerMenu_->setDirectoryCandidates(request, {});
+    }, [this] { emit directoryCandidatesCancelled(); },
+       [this](int start, const QString& relative, const QString& mention) { chooseDirectoryMention(start, relative, mention); });
+    buildDirectoryPresentation();
     box->addWidget(composerMenu_);
     box->addWidget(prompt_);
     reviewTurn_ = new QCheckBox(tr("记录本轮文件变更"), composer);
@@ -507,6 +513,7 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
         auto& draft = drafts_[activeId_];
         draft.text = prompt_->toPlainText();
         ++draft.revision;
+        updateDirectoryDraftHighlights();
         updateControls();
     });
     connect(model_, &QPushButton::clicked, this, &WorkbenchView::openModelSettings);
@@ -566,9 +573,12 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
         navigation_->resetConversation();
         pressedApproval_.clear();
         upload_->setDown(false);
-        composerMenu_->hide();
-        const QSignalBlocker inputBlocker(prompt_);
-        prompt_->setPlainText(drafts_.value(activeId_).text);
+        composerMenu_->cancelDirectoryLookup();
+        {
+            const QSignalBlocker inputBlocker(prompt_);
+            prompt_->setPlainText(drafts_.value(activeId_).text);
+        }
+        updateDirectoryDraftHighlights();
         showStatus({});
         followEndAfterLayout();
     }
@@ -640,6 +650,7 @@ void WorkbenchView::setHistoryRequired(bool required, bool canChoose)
     }
     historyRequired_ = required;
     historyChoiceAllowed_ = canChoose;
+    if (changed) updateDirectoryCompletionAvailability();
     if (required) closeConversationStatistics();
     updateDelegatedReviewActions();
     if (changed) updateDeliverables();
@@ -749,6 +760,7 @@ void WorkbenchView::setHistoryLoading(bool loading)
         delegatedReviewsMenu_->close();
     }
     historyLoading_ = loading;
+    updateDirectoryCompletionAvailability();
     setConversationStatistics({}, {});
     updateDelegatedReviewActions();
     updateDeliverables();
@@ -1068,6 +1080,7 @@ void WorkbenchView::setFileScope(const QString& workspace, const files::Workspac
         fileScope_.root.identity == root.identity && fileScope_.available == available) return;
     dismissWorkspaceSearchArtifact();
     fileScope_ = {workspace, root, available, fileScope_.revision + 1};
+    updateDirectoryCompletionAvailability();
     contributedDirectory_.clear();
     if (!contributedBrowser_) fileBrowser_->setScope(workspace, root, available);
     else if (!contributedBrowserLifetime_.isCancellationRequested()) {
@@ -1178,11 +1191,15 @@ void WorkbenchView::submit()
         ? workspaceSearchRoot_ : loom_ai::ports::WorkspaceSearchScope{};
     if (!search.workspaceId.isEmpty() && workspaceSearchScope_->currentIndex() == 1)
         search.relativeDirectory = selectedFileDirectory(search);
+    QVector<WorkspaceDirectoryReference> directories;
+    directories.reserve(draft.directories.size());
+    for (const auto& mention : draft.directories) directories.append(mention.reference);
     submissions_.insert(activeId_, {token, draft.revision, onlyMessages && draft.hasMaterial(),
                                     onlyMessages ? HistoryExcerpt{} : draft.excerpt, onlyMessages ? WorkspaceFileDraft{} : draft.file,
                                     reviewTurn_->isChecked() ? reviewRoot_ : WorkspaceReviewScope{},
                                     enhanced && preset_->currentData() == "skill-routing" ? routingSkills_ : QVector<loom_ai::ports::AgentPreset>{},
-                                    std::move(search), !enhanced && modelSettings_.autoCompactContext && draft.hasMaterial()});
+                                    std::move(search), !enhanced && modelSettings_.autoCompactContext && draft.hasMaterial(),
+                                    std::move(directories)});
     updateControls();
     if (!draft.imagePath.isEmpty()) {
         emit imageSendRequested(draft.text.trimmed(), draft.imagePath, draft.upload, token, draft.imageSha256);
@@ -1206,6 +1223,7 @@ void WorkbenchView::acceptSend(const QString& originSession, const QString& subm
         if (keptMaterial) {
             auto& draft = drafts_[originSession];
             draft.text.clear();
+            draft.directories.clear();
             draft.upload = false;
             ++draft.revision;
             if (originSession.isEmpty() && !admittedSession.isEmpty() && !drafts_.contains(admittedSession)) {
@@ -1219,6 +1237,7 @@ void WorkbenchView::acceptSend(const QString& originSession, const QString& subm
         if (activeId_ == originSession) {
             const QSignalBlocker blocker(prompt_);
             prompt_->clear();
+            updateDirectoryDraftHighlights();
         }
     }
     updateControls();

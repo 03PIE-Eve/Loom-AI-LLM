@@ -16,6 +16,8 @@ void exerciseInstalledMedia(InstalledHost& host, const QString& trial, const QSt
 
 void exerciseInstalledFiles(InstalledHost& host, const QString& filesPackage, const QString& trial,
                             const QString& evidence, bool reopen);
+void exerciseInstalledDirectoryReference(InstalledHost& host, const QString& filesPackage, const QString& trial,
+                                         const QString& evidence, const QString& phase);
 
 void exerciseInstalledFileSearch(InstalledHost& host, const QString& currentFiles, const QString& earlierFiles,
                                  const QString& trial, const QString& evidence, bool reopen);
