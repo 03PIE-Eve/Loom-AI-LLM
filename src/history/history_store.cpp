@@ -1,7 +1,6 @@
 #include "history_store.hpp"
 #include "../image_input_limits.hpp"
 #include "workspace_review_metadata.hpp"
-#include "../context_scope.hpp"
 
 #include <QCryptographicHash>
 #include <QDataStream>
@@ -1582,7 +1581,26 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
     return branch;
 }
 
-HistoryAdmission HistoryStore::submit(const HistorySubmission& input)
+std::optional<QVector<ContextSummaryTurn>> plainContextTurns(const QVector<HistoryTurn>& history,
+                                                           const HistorySubmission& input)
+{
+    if (input.mode != "direct" || !localModelRouteValid({input.provider, input.model, input.endpoint}) ||
+        input.image || !input.materials.isEmpty())
+        return {};
+    QVector<ContextSummaryTurn> turns;
+    for (const auto& turn : history) {
+        if (turn.status != "completed" || turn.mode == "goal") continue;
+        if (turn.mode != "direct" || turn.provider != input.provider || turn.model != input.model ||
+            turn.endpoint != input.endpoint || turn.image || !turn.materials.isEmpty() ||
+            turn.prompt.trimmed().isEmpty() || turn.text.trimmed().isEmpty())
+            return {};
+        turns.append({turn.runId, turn.prompt, turn.text});
+    }
+    return turns;
+}
+
+HistoryAdmission HistoryStore::submit(const HistorySubmission& input, const std::optional<HistorySummaryUpdate>& summary,
+                                      const std::function<bool()>& cancelled)
 {
     require(!input.requestKey.isEmpty() && !input.prompt.trimmed().isEmpty(), "Missing request key or prompt");
     require(input.mode != "goal", "Goal rounds require a current conversation goal");
@@ -1615,7 +1633,18 @@ HistoryAdmission HistoryStore::submit(const HistorySubmission& input)
         }
     }
     const auto admitted = submitInConversation(db, input, conversation, hash);
+    if (!admitted.replayed && summary) {
+        const auto& replacement = summary->replacement;
+        const auto turns = plainContextTurns(this->turns(conversation), input);
+        require(input.conversationId == conversation && replacement.conversationId == conversation &&
+                replacement.model == input.model && replacement.endpoint == input.endpoint &&
+                activeSummary(conversation) == summary->expected && turns &&
+                contextSummaryDigest(conversation, *turns) == summary->contextDigest,
+                "The conversation context changed before sending. Please try again.");
+        writeSummary(replacement);
+    }
     if (!admitted.replayed && !input.presetId.isEmpty()) setPreferredPreset(conversation, input.presetId);
+    require(!cancelled || !cancelled(), "The automatic context preparation was cancelled.");
     transaction.commit();
     return admitted;
 }
@@ -2110,10 +2139,16 @@ std::optional<HistorySummary> HistoryStore::activeSummary(const QString& convers
 
 void HistoryStore::applySummary(const HistorySummary& summary)
 {
+    Transaction transaction(database_->handle);
+    writeSummary(summary);
+    transaction.commit();
+}
+
+void HistoryStore::writeSummary(const HistorySummary& summary)
+{
     require(!summary.digest.isEmpty() && !summary.text.trimmed().isEmpty() && !summary.endpoint.trimmed().isEmpty()
             && !summary.model.trimmed().isEmpty(), "Incomplete conversation summary");
     auto* db = database_->handle;
-    Transaction transaction(db);
     Statement rows(db, R"sql(SELECT r.id,t.prompt,r.text FROM runs r JOIN tasks t ON t.id=r.task
         WHERE r.conversation=? AND r.status='completed' AND t.mode<>'goal' ORDER BY r.rowid)sql");
     rows.bind(1, summary.conversationId);
@@ -2135,7 +2170,6 @@ void HistoryStore::applySummary(const HistorySummary& summary)
     save.bind(5, summary.model);
     save.bind(6, summary.digest);
     save.next();
-    transaction.commit();
 }
 
 void HistoryStore::restoreFullHistory(const QString& conversationId)

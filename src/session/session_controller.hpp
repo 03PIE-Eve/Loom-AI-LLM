@@ -57,10 +57,12 @@ private:
     void retry(const QString& taskId);
     void render();
     void showError(const QString& message);
-    void saveSettings(QString provider, QString model, QString endpoint, const QString& key, bool clearKey, bool imageInputEnabled);
+    void saveSettings(QString provider, QString model, QString endpoint, const QString& key, bool clearKey,
+                      bool imageInputEnabled, bool autoCompactContext);
     void submit(const QString& text, const QString& path, bool upload, bool agentMode, const QString& submissionId,
                 const QString& presetId, bool image = false, const QByteArray& sourceSha256 = {});
     void admit(std::shared_ptr<Run> run, const QString& path, bool upload, const QString& retryTask = {});
+    void pollCompaction(const std::shared_ptr<Run>&);
     void commitAdmission(std::shared_ptr<Run> run, const QString& path, bool upload, const QString& retryTask);
     void rejectAdmission(const QString& before, const QString& token, const QString& reason);
     void dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> history);

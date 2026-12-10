@@ -15,6 +15,7 @@ public:
     void setHistory(QString conversation, const QVector<HistoryTurn>& history, std::optional<HistorySummary> stored);
     void setRoute(const Settings& settings, bool ready);
     QVector<ModelMessage> messagesForRun() const;
+    const std::optional<HistorySummary>& storedSummary() const { return stored_; }
     bool usesStoredSummary() const;
     void poll();
     void closeDialog();

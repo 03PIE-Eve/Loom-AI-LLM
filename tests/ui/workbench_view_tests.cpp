@@ -442,25 +442,59 @@ void modelSettingsFlow(WorkbenchView& view)
 {
     const auto id = QStringLiteral("example-chat");
     const auto endpoint = QStringLiteral("http://127.0.0.1:8000/v1/chat/completions");
+    auto* modelSettings = item<QPushButton>(view, "loomAiModel");
     view.setModelSettings({QStringLiteral("vllm"), id, endpoint, true, true});
-    item<QPushButton>(view, "loomAiModel")->click();
+    modelSettings->click();
+    auto* defaultDialog = item<QDialog>(view, "loomAiModelSettings");
+    auto* defaultCompaction = item<QCheckBox>(*defaultDialog, "loomAiAutoCompactContext");
+    require(defaultCompaction->isEnabled() && !defaultCompaction->isChecked(),
+        "automatic compaction is available for standard loopback vLLM and off by default");
+    defaultDialog->reject();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+    view.setModelSettings({QStringLiteral("vllm"), id, endpoint, true, true, true});
+    modelSettings->click();
     auto* dialog = item<QDialog>(view, "loomAiModelSettings");
     auto* field = item<QLineEdit>(*dialog, "loomAiApiKey");
     auto* model = item<QLineEdit>(*dialog, "loomAiModelId");
     auto* imageInput = item<QCheckBox>(*dialog, "loomAiEnableImageInput");
+    auto* autoCompact = item<QCheckBox>(*dialog, "loomAiAutoCompactContext");
+    auto* server = item<QLineEdit>(*dialog, "loomAiEndpoint");
+    auto* providerPicker = item<QComboBox>(*dialog, "loomAiProvider");
     require(field->text().isEmpty() && field->echoMode() == QLineEdit::Password,
         "a saved credential is never returned and entry is masked");
     bool saved = false;
     QObject calls;
     QObject::connect(&view, &WorkbenchView::modelSettingsRequested, &calls,
-        [&](const QString& provider, const QString& savedModel, const QString& url, const QString& key, bool clear, bool images) {
+        [&](const QString& provider, const QString& savedModel, const QString& url, const QString& key,
+            bool clear, bool images, bool compaction) {
             saved = provider == QStringLiteral("vllm") && savedModel == id && url == endpoint
-                && key == QStringLiteral("test-value") && !clear && images;
+                && key == QStringLiteral("test-value") && !clear && images && compaction;
         });
     require(imageInput->isEnabled() && imageInput->isChecked(), "stored image capability applies to the same vLLM route");
+    require(autoCompact->isEnabled() && autoCompact->isChecked() &&
+        autoCompact->accessibleDescription().contains(QStringLiteral("计算 Token 数")),
+        "saved compaction is available on its model and discloses local token measurement");
     model->setText("different-model");
-    require(!imageInput->isChecked(), "editing the model clears opt-in for the old route");
+    require(!imageInput->isChecked() && autoCompact->isEnabled() && !autoCompact->isChecked(),
+        "editing the model clears opt-in for the old route");
     model->setText(id);
+    autoCompact->click();
+    server->setText("http://127.0.0.1:8001/v1/chat/completions");
+    require(autoCompact->isEnabled() && !autoCompact->isChecked(),
+        "changing the local service clears old compaction consent");
+    server->setText("http://127.0.0.1:8001/custom/v1/chat/completions");
+    require(!autoCompact->isEnabled(), "custom chat paths cannot use automatic compaction");
+    server->setText("http://192.0.2.1:8000/v1/chat/completions");
+    require(!autoCompact->isEnabled(), "non-loopback chat endpoints cannot use automatic compaction");
+    server->setText(endpoint);
+    autoCompact->click();
+    providerPicker->setCurrentIndex(providerPicker->findData("replay"));
+    require(!autoCompact->isEnabled() && !autoCompact->isChecked(), "changing provider clears compaction consent");
+    providerPicker->setCurrentIndex(providerPicker->findData("vllm"));
+    require(autoCompact->isEnabled() && !autoCompact->isChecked(),
+        "returning to the old route in the editor requires fresh compaction consent");
+    autoCompact->click();
     imageInput->click();
     field->setText(QStringLiteral("test-value"));
     item<QDialogButtonBox>(*dialog, "loomAiModelActions")->button(QDialogButtonBox::Save)->click();

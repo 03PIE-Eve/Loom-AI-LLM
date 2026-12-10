@@ -1,4 +1,5 @@
 #include "session_controller.hpp"
+#include "context_compaction.hpp"
 #include "history_location.hpp"
 #include "../skill_scope.hpp"
 #include "transcript.hpp"
@@ -17,6 +18,8 @@
 #include <QTextCodec>
 #include <QUuid>
 #include <algorithm>
+#include <chrono>
+#include <future>
 #include <stdexcept>
 
 namespace loom_ai {
@@ -101,6 +104,13 @@ bool imageRouteMatches(const ui::ModelSettings& settings, const HistorySubmissio
            request.endpoint == settings.endpoint && request.mode == "direct";
 }
 
+bool automaticContextRoute(const ui::ModelSettings& settings)
+{
+    const QUrl endpoint(settings.endpoint);
+    return usesEndpoint(settings) && !settings.model.trimmed().isEmpty() && isLocalModelEndpoint(endpoint) &&
+        endpoint.path(QUrl::FullyEncoded) == QStringLiteral("/v1/chat/completions");
+}
+
 }
 
 struct SessionController::Run {
@@ -127,6 +137,9 @@ struct SessionController::Run {
     bool attachesImage = false;
     QByteArray imageSourceSha256;
     QVector<ModelMessage> previous;
+    std::optional<std::future<ContextCompactionResult>> compaction;
+    std::optional<HistorySummaryUpdate> summaryUpdate;
+    ModelUsage summaryUsage;
     pr::CancellationSource stop;
     QString draft;
     ui::Approval approval;
@@ -299,6 +312,9 @@ void SessionController::openDirectory(const QString& directory, bool remember)
             isLocalModelEndpoint(QUrl(settings.endpoint)) &&
             prefs.value("imageInputModel").toString() == settings.model &&
             prefs.value("imageInputEndpoint").toString() == settings.endpoint;
+        settings.autoCompactContext = automaticContextRoute(settings) &&
+            prefs.value("autoCompactModel").toString() == settings.model &&
+            prefs.value("autoCompactEndpoint").toString() == settings.endpoint;
         const auto reminderScope = db->reminderScope();
         const auto scheduleScope = db->scheduledWorkflowScope();
         const auto recurringScope = db->recurringWorkflowScope();
@@ -320,7 +336,7 @@ void SessionController::openDirectory(const QString& directory, bool remember)
 }
 
 void SessionController::saveSettings(QString provider, QString model, QString endpoint, const QString& key, bool clearKey,
-                                     bool imageInputEnabled)
+                                     bool imageInputEnabled, bool autoCompactContext)
 {
     if (!open_ || stopping_) return;
     if (provider != "vllm" && provider != "replay") { showError(tr("未知模型提供方")); return; }
@@ -340,13 +356,21 @@ void SessionController::saveSettings(QString provider, QString model, QString en
     const bool images = provider == "vllm" && imageInputEnabled;
     prefs.setValue("imageInputModel", images ? model.trimmed() : QString{});
     prefs.setValue("imageInputEndpoint", images ? url.toString() : QString{});
+    Settings saved{provider, model.trimmed(), url.toString(), hasModelCredential(url), images};
+    saved.autoCompactContext = autoCompactContext && automaticContextRoute(saved);
+    prefs.setValue("autoCompactModel", saved.autoCompactContext ? saved.model : QString{});
+    prefs.setValue("autoCompactEndpoint", saved.autoCompactContext ? saved.endpoint : QString{});
     prefs.sync();
     if (prefs.status() != QSettings::NoError) { showError(tr("无法保存模型设置")); return; }
-    const Settings saved{provider, model.trimmed(), url.toString(), hasModelCredential(url), images};
-    if (settings_.provider != saved.provider || settings_.model != saved.model || settings_.endpoint != saved.endpoint ||
-        !key.isEmpty() || clearKey) {
+    const bool routeChanged = settings_.provider != saved.provider || settings_.model != saved.model ||
+        settings_.endpoint != saved.endpoint || !key.isEmpty() || clearKey;
+    if (routeChanged) {
         goalAgent_.revoke(selected_);
         revokeWorkspaceSearch();
+    }
+    if (routeChanged || !saved.autoCompactContext) {
+        for (const auto& run : admitting_)
+            if (run->compaction) run->stop.requestCancel();
     }
     settings_ = saved;
     lastError_.clear();
@@ -446,11 +470,16 @@ void SessionController::render()
     }
     page_->setPresets(choices, selected_.isEmpty() ? draftPreset_ : selectedPreset_);
     auto run = runs_.value(selected_);
+    const auto admitting = admitting_.value(selected_);
     page_->setTranscript(transcript_, run ? run->draft : QString{});
-    page_->setRunState(goalBusy || bool(run) || admitting_.contains(selected_) || schedules_.busyFor(selected_), run && (run->stop.token().isCancellationRequested() ||
-        (run->settling && run->review && run->review->stop.token().isCancellationRequested())));
+    page_->setRunState(goalBusy || bool(run) || bool(admitting) || schedules_.busyFor(selected_),
+        (admitting && admitting->compaction && admitting->stop.token().isCancellationRequested()) ||
+        (run && (run->stop.token().isCancellationRequested() ||
+        (run->settling && run->review && run->review->stop.token().isCancellationRequested()))));
     page_->setApproval(run ? run->approval : ui::Approval{});
     QString status = lastError_;
+    if (status.isEmpty() && admitting && admitting->compaction && admitting->compaction->valid())
+        status = tr("正在检查上下文预算，必要时压缩较早的问答…");
     if (status.isEmpty() && statistics_.usage.completedCalls) {
         const auto& u = statistics_.usage;
         status = tr("模型调用 %1 次，%2 次返回用量").arg(u.completedCalls).arg(u.reportedCalls);
@@ -642,8 +671,25 @@ void SessionController::admit(std::shared_ptr<Run> run, const QString& path, boo
     summaries_.closeDialog();
     admitting_.insert(before, run);
     lastError_.clear();
-    render();
     run->originFilter = filter_;
+    if (run->settings.autoCompactContext && retryTask.isEmpty() && !before.isEmpty() && before == selected_ &&
+        !run->previous.isEmpty() && path.isEmpty() && run->file.digest.isEmpty() && !run->attachesImage && !run->review) {
+        if (auto turns = plainContextTurns(turns_, run->input); turns && !turns->isEmpty()) {
+            try {
+                run->compaction.emplace(std::async(std::launch::async,
+                    [input = run->input, turns = std::move(*turns), expected = summaries_.storedSummary(),
+                     token = run->stop.token()] {
+                        return compactContext(input, turns, expected, [&] { return token.isCancellationRequested(); });
+                    }));
+            } catch (const std::exception& error) {
+                rejectAdmission(before, run->input.requestKey, QString::fromUtf8(error.what()));
+                return;
+            }
+            render();
+            return;
+        }
+    }
+    render();
     if (run->file.digest.isEmpty()) return commitAdmission(run, path, upload, retryTask);
     files_.snapshot(run->file, run->stop, [this, run, before, upload](QString error, ports::WorkspaceText text) {
         if (stopping_ || run->stop.token().isCancellationRequested()) error = tr("本轮发送已取消");
@@ -651,6 +697,29 @@ void SessionController::admit(std::shared_ptr<Run> run, const QString& path, boo
         run->workspaceBytes = std::move(text.utf8);
         commitAdmission(run, {}, upload, {});
     });
+}
+
+void SessionController::pollCompaction(const std::shared_ptr<Run>& run)
+{
+    if (!run->compaction || !run->compaction->valid() ||
+        run->compaction->wait_for(std::chrono::seconds(0)) != std::future_status::ready) return;
+    ContextCompactionResult result;
+    try {
+        result = run->compaction->get();
+    } catch (const std::exception& error) {
+        result.error = QString::fromUtf8(error.what());
+    } catch (...) {
+        result.error = tr("无法完成自动压缩");
+    }
+    if (stopping_ || run->stop.token().isCancellationRequested()) result.error = tr("本轮发送已取消");
+    if (!result.error.isEmpty())
+        return rejectAdmission(run->input.conversationId, run->input.requestKey, result.error);
+    if (result.summary) {
+        run->previous = std::move(result.previous);
+        run->summaryUpdate = std::move(result.summary);
+        run->summaryUsage = result.usage;
+    }
+    commitAdmission(run, {}, false, {});
 }
 
 void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString& path, bool upload, const QString& retryTask)
@@ -690,7 +759,11 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
             run->input.image = std::move(saved);
         }
         const auto approvedImage = run->input.image ? run->input.image->sha256 : QByteArray{};
-        run->admission = retryTask.isEmpty() ? db->submit(run->input) : db->retry(retryTask, run->input.requestKey, approvedImage);
+        const std::function<bool()> cancelled = run->compaction
+            ? std::function<bool()>{[token = run->stop.token()] { return token.isCancellationRequested(); }}
+            : std::function<bool()>{};
+        run->admission = retryTask.isEmpty() ? db->submit(run->input, run->summaryUpdate, cancelled)
+                                            : db->retry(retryTask, run->input.requestKey, approvedImage);
         auto history = db->turns(run->admission.conversationId, HistoryTurnScope::OrdinaryContext);
         if (run->presetId == "material-workflow") {
             run->workflow.taskId = run->admission.taskId;
@@ -1086,7 +1159,12 @@ void SessionController::finish(const std::shared_ptr<Run>& run)
             }
         }
     }
-    const auto usage = model_->usage(run->admission.runId);
+    auto usage = model_->usage(run->admission.runId);
+    usage.completedCalls += run->summaryUsage.completedCalls;
+    usage.reportedCalls += run->summaryUsage.reportedCalls;
+    usage.inputTokens += run->summaryUsage.inputTokens;
+    usage.outputTokens += run->summaryUsage.outputTokens;
+    usage.totalTokens += run->summaryUsage.totalTokens;
     model_->release(run->admission.runId);
     if (run->review && outcome == HistoryOutcome::Completed) {
         fileReview_.end(run->review, [this, run, outcome, text, usage](auto report) {
@@ -1142,6 +1220,7 @@ void SessionController::poll()
     if (!stopping_ && lifetime_.isCancellationRequested()) stop();
     if (agent_ && agentLifetime_.isCancellationRequested()) detachAgent();
     goalAgent_.poll();
+    for (const auto& run : admitting_.values()) pollCompaction(run);
     for (const auto& run : runs_.values()) {
         if (run->scheduledExpiry && !scheduledWorkflowCurrent(*run)) run->stop.requestCancel();
         if (!run->searchScope.workspaceId.isEmpty() && !workspaceSearchCurrent(*run)) run->stop.requestCancel();

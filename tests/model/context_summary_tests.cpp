@@ -29,6 +29,7 @@ void test()
     };
     rejected(request);
     request.consent = contextSummaryScope(request);
+    CHECK(request.consent->digest == contextSummaryDigest(request.conversationId, request.turns));
     auto changed = request; changed.turns[0].answer += "private addition"; rejected(changed);
     changed = request; changed.config.model = "different"; rejected(changed);
     changed = request; changed.config.endpoint.setPath("/changed"); rejected(changed);
@@ -41,7 +42,26 @@ void test()
     changed = request; changed.turns[1].runId = changed.turns[0].runId;
     changed.consent = contextSummaryScope(changed); rejected(changed);
     CHECK(summarizeLocalContext(request, [] { return true; }).status == ModelStatus::Cancelled);
+    QString preparationError = "outdated error";
+    CHECK(!prepareContextSummary(request, [] { return true; }, preparationError) && preparationError.isEmpty());
     CHECK(!server.waitForNewConnection(0));
+
+    auto incremental = request;
+    incremental.priorSummary = QStringLiteral("以前确认：Blue Water station will keep the notebooks and send a report.");
+    rejected(incremental); // The manual consent covers only the raw turns.
+    incremental.consent = contextSummaryScope(incremental);
+    CHECK(incremental.consent->runIds == request.consent->runIds && incremental.consent->digest != request.consent->digest);
+    changed = incremental; changed.priorSummary += " Changed notes."; rejected(changed);
+    changed = incremental; changed.priorSummary.clear(); rejected(changed);
+    changed = incremental; changed.turns[0].answer += " Changed answer."; rejected(changed);
+    changed = incremental; changed.priorSummary = QString(8193, QLatin1Char('x'));
+    changed.consent = contextSummaryScope(changed); rejected(changed);
+    changed = incremental; changed.priorSummary.append(QChar::Null);
+    changed.consent = contextSummaryScope(changed); rejected(changed);
+    changed = incremental; changed.turns[0].prompt = QString(256 * 1024, QLatin1Char('x'));
+    changed.consent = contextSummaryScope(changed); rejected(changed);
+    changed = incremental; changed.turns[0].prompt = QString(140 * 1024, QLatin1Char('"'));
+    changed.consent = contextSummaryScope(changed); rejected(changed);
 
     auto serve = [&](const QString& answer, bool cancel = false) {
         std::atomic_bool stop{false};
@@ -63,7 +83,19 @@ void test()
         CHECK(body.value("response_format").toObject().value("json_schema").toObject().value("name") == "loom_context_summary");
         const auto messages = body.value("messages").toArray();
         CHECK(messages.size() == 2 && messages.at(1).toObject().value("role") == "user" && !body.contains("tools"));
-        const auto records = QJsonDocument::fromJson(messages.at(1).toObject().value("content").toString().toUtf8()).array();
+        const auto prepared = prepareContextSummary(request, {}, preparationError);
+        CHECK(prepared && preparationError.isEmpty() && prepared->messages.size() == 2 &&
+              prepared->messages[1].content == messages.at(1).toObject().value("content").toString());
+        const auto payload = QJsonDocument::fromJson(prepared->messages[1].content.toUtf8());
+        QJsonArray records;
+        if (request.priorSummary.isEmpty()) {
+            CHECK(payload.isArray());
+            records = payload.array();
+        } else {
+            const auto object = payload.object();
+            CHECK(object.size() == 2 && object.value("previous_summary") == request.priorSummary);
+            records = object.value("turns").toArray();
+        }
         CHECK(records.size() == 2 && records.at(1).toObject().size() == 2 &&
               records.at(1).toObject().value("answer") == request.turns[1].answer);
         CHECK(!data.contains("private-session-id") && !data.contains("private-run-id") && !data.contains(request.consent->digest));
@@ -91,6 +123,19 @@ void test()
     CHECK(serve(QStringLiteral("{\"summary\":\"") + QString(8193, 'x') + "\"}").status == ModelStatus::Failed);
     CHECK(serve(QStringLiteral("{\"summary\":\"") + QString(500, 'x') + "\"}").status == ModelStatus::Failed);
     CHECK(serve({}, true).status == ModelStatus::Cancelled);
+
+    request = std::move(incremental);
+    ok = serve(R"({"summary":"Blue Water keeps the notebooks, checks covers before Friday, and will report."})");
+    CHECK(ok.status == ModelStatus::Completed && ok.text == "Blue Water keeps the notebooks, checks covers before Friday, and will report.");
+    int rawBytes = 0;
+    for (const auto& turn : request.turns)
+        rawBytes += turn.prompt.toUtf8().size() + turn.answer.toUtf8().size();
+    const auto outputOfSize = [](int length) {
+        return QString::fromUtf8(QJsonDocument(QJsonObject{{"summary", QString(length, QLatin1Char('x'))}})
+                                     .toJson(QJsonDocument::Compact));
+    };
+    CHECK(serve(outputOfSize(rawBytes)).status == ModelStatus::Completed);
+    CHECK(serve(outputOfSize(rawBytes + request.priorSummary.toUtf8().size())).status == ModelStatus::Failed);
 }
 }
 int main(int argc, char** argv)

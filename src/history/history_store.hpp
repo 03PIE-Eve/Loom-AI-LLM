@@ -1,4 +1,5 @@
 #pragma once
+#include "../context_scope.hpp"
 #include "../model_usage.hpp"
 #include <loom_ai/conversation_goal.hpp>
 #include <loom_ai/scheduled_workflow.hpp>
@@ -9,6 +10,7 @@
 #include <QString>
 #include <QStringList>
 #include <QVector>
+#include <functional>
 #include <memory>
 #include <optional>
 
@@ -102,7 +104,22 @@ struct ConversationStatistics {
 struct HistorySummary {
     QString conversationId, endRunId, text, endpoint, model;
     QByteArray digest;
+
+    bool operator==(const HistorySummary& other) const
+    {
+        return conversationId == other.conversationId && endRunId == other.endRunId && text == other.text &&
+            endpoint == other.endpoint && model == other.model && digest == other.digest;
+    }
 };
+
+struct HistorySummaryUpdate {
+    HistorySummary replacement;
+    std::optional<HistorySummary> expected;
+    QByteArray contextDigest;
+};
+
+// Automatic summaries may only replace a plain-text prefix from the same approved model route.
+std::optional<QVector<ContextSummaryTurn>> plainContextTurns(const QVector<HistoryTurn>&, const HistorySubmission&);
 
 struct HistoryReminder {
     QString id, conversationId, title, prompt;
@@ -215,7 +232,8 @@ public:
     void setArchived(const QString& id, bool archived);
     void setPreferredPreset(const QString& id, const QString& presetId);
     QString branchFrom(const QString& completedRunId, const QString& title = {});
-    HistoryAdmission submit(const HistorySubmission& submission);
+    HistoryAdmission submit(const HistorySubmission& submission, const std::optional<HistorySummaryUpdate>& = {},
+                            const std::function<bool()>& cancelled = {});
     HistoryAdmission retry(const QString& taskId, const QString& requestKey, const QByteArray& approvedImageSha256 = {});
     std::optional<HistoryImage> imageForRetry(const QString& conversationId, const QString& taskId,
                                               const QString& model, const QString& endpoint) const;
@@ -271,6 +289,7 @@ public:
                          const QString& text, ports::GoalDisposition disposition, const ModelUsage& usage = {});
 
 private:
+    void writeSummary(const HistorySummary& summary);
     struct Database;
     std::unique_ptr<Database> database_;
 };

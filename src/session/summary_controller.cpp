@@ -1,6 +1,5 @@
 #include "summary_controller.hpp"
-#include <QJsonDocument>
-#include <QJsonObject>
+#include "context_compaction.hpp"
 #include <QUuid>
 #include <algorithm>
 #include <utility>
@@ -153,17 +152,7 @@ bool SummaryController::usesStoredSummary() const
 
 QVector<ModelMessage> SummaryController::messagesForRun() const
 {
-    QVector<ModelMessage> result;
-    int begin = 0;
-    if (usesStoredSummary()) {
-        const auto quoted = QJsonDocument(QJsonObject{{"conversation_summary", stored_->text}}).toJson(QJsonDocument::Compact);
-        result.append({"user", tr("以下是先前问答的摘要，供本轮参考。\n") + QString::fromUtf8(quoted)});
-        begin = storedPrefix_;
-    }
-    for (int i = begin; i < turns_.size(); ++i) {
-        result.append({"user", turns_[i].prompt});
-        result.append({"assistant", turns_[i].answer});
-    }
-    return result;
+    if (usesStoredSummary()) return summaryContextMessages(turns_, storedPrefix_, stored_->text);
+    return summaryContextMessages(turns_, 0);
 }
 }

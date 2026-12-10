@@ -1,4 +1,5 @@
 #include "model_gateway.hpp"
+#include "context_summary.hpp"
 #include "reminder_proposal_request.hpp"
 #include "transport.hpp"
 #include <QJsonDocument>
@@ -112,7 +113,7 @@ ModelResult runModel(const ModelRequest& input, const Cancelled& stopped, const 
     for (const auto& msg : request.messages) {
         if (msg.role != "system" && msg.role != "user" && msg.role != "assistant" && msg.role != "tool")
             return failure(QStringLiteral("Invalid message role."));
-        QJsonObject item{{"role", msg.role}, {"content", msg.content}};
+        auto item = detail::chatMessage(msg);
         if (msg.role == "tool") {
             if (msg.toolCallId.isEmpty()) return failure(QStringLiteral("Missing tool call identifier."));
             item.insert("tool_call_id", msg.toolCallId);
@@ -172,7 +173,7 @@ ModelResult runModel(const ModelRequest& input, const Cancelled& stopped, const 
             {"properties",QJsonObject{{"summary",QJsonObject{{"type","string"}}}}}};
         payload.insert("response_format", QJsonObject{{"type","json_schema"},
             {"json_schema",QJsonObject{{"name","loom_context_summary"}, {"strict",true}, {"schema",schema}}}});
-        payload.insert("max_tokens", 1024);
+        payload.insert("max_tokens", contextSummaryMaxOutputTokens);
     } else if (request.output == ModelOutput::ReminderProposal) {
         payload.insert("response_format", QJsonObject{{"type", "json_schema"},
             {"json_schema", QJsonObject{{"name", "loom_reminder_proposal"}, {"strict", true}, {"schema", reminderProposalSchema()}}}});
