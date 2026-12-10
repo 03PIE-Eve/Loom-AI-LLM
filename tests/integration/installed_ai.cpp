@@ -40,6 +40,7 @@
 #include <QLabel>
 #include <QLibrary>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QProcess>
 #include <QPushButton>
 #include <QScrollArea>
@@ -610,6 +611,23 @@ void verifyDelegatedReviewNavigation(InstalledHost& host, const QDir& trial, con
     verify(sessions->currentItem(), "the parent conversation was not selected");
     const auto parent = sessions->currentItem()->data(0, Qt::UserRole).toString();
     verify(!parent.isEmpty(), "the parent conversation has no identity");
+
+    auto* composer = control<QPlainTextEdit>(host, "loomAiPrompt");
+    control<QPushButton>(host, "loomAiFindToggle")->setChecked(true);
+    auto* outline = control<QComboBox>(host, "loomAiOutline");
+    int ordinaryAnswer = -1;
+    for (int i = 0; i < outline->count(); ++i) {
+        if (!outline->itemData(i).toString().startsWith(QStringLiteral("question-")) &&
+            outline->itemText(i).contains(QStringLiteral("marigold"), Qt::CaseInsensitive)) {
+            ordinaryAnswer = i;
+            break;
+        }
+    }
+    verify(ordinaryAnswer >= 0 && QMetaObject::invokeMethod(outline, "activated", Q_ARG(int, ordinaryAnswer)),
+           "could not anchor the transcript to the preceding unrelated answer");
+    const auto previousRun = outline->itemData(ordinaryAnswer).toString();
+    verify(outline->currentData() == previousRun, "the competing transcript anchor was not selected");
+
     auto* catalog = control<QPushButton>(host, "loomAiDelegatedReviews");
     verify(catalog->isVisible(), "the parent conversation has no delegated-review catalog");
     if (reopen) {
@@ -622,22 +640,25 @@ void verifyDelegatedReviewNavigation(InstalledHost& host, const QDir& trial, con
         verify(open->isVisible() && open->isEnabled(), "the delegated answer has no enabled child-session action");
         open->click();
     }
-    auto* dialog = control<QDialog>(host, "loomAiDelegatedReview");
-    verify(dialog->isVisible() && dialog->windowTitle() == QStringLiteral("委派文字审阅"),
-           "opening a delegated review did not show its child session heading");
-    const auto* prompt = dialog->findChild<QPlainTextEdit*>("loomAiDelegatedReviewPrompt");
-    const auto* report = dialog->findChild<QTextBrowser*>("loomAiDelegatedReviewReport");
+    const QPointer<QWidget> child = control<QWidget>(host, "loomAiDelegatedReview");
+    until([&] { return child && child->isVisible() && !composer->isVisible(); },
+          "opening the delegated session did not replace the parent composer with the read-only page");
+    const auto* title = child->findChild<QLabel*>("loomAiDelegatedReviewTitle");
+    verify(!child->isWindow() && title && title->text() == QStringLiteral("委派文字审阅"),
+           "the delegated review was not presented as an inline child session");
+    const auto* prompt = child->findChild<QPlainTextEdit*>("loomAiDelegatedReviewPrompt");
+    const auto* report = child->findChild<QTextBrowser*>("loomAiDelegatedReviewReport");
     verify(prompt && prompt->isReadOnly() && prompt->toPlainText() == delegatedQuestion,
            "the child session did not show its exact read-only task");
     verify(report && report->isReadOnly() && report->toPlainText().contains("blue", Qt::CaseInsensitive),
            "the child session did not show its persisted read-only report");
-    verify(dialog->grab().save(evidence.filePath(reopen ? "delegated-child-reopened.png" : "delegated-child.png")),
+    verify(child->grab().save(evidence.filePath(reopen ? "delegated-child-reopened.png" : "delegated-child.png")),
            "could not capture the child session");
 
-    auto* exportAction = dialog->findChild<QPushButton*>("loomAiExportDelegatedReview");
+    auto* exportAction = child->findChild<QPushButton*>("loomAiExportDelegatedReview");
     verify(exportAction && exportAction->isEnabled(), "the child session has no report export action");
     exportAction->click();
-    auto* preview = dialog->findChild<QDialog*>("loomAiReportPreview");
+    auto* preview = child->findChild<QDialog*>("loomAiReportPreview");
     verify(preview && preview->isVisible(), "the child report export did not open the preview");
     auto* save = preview->findChild<QPushButton*>("loomAiExport");
     verify(save, "the report preview has no Markdown save action");
@@ -648,10 +669,16 @@ void verifyDelegatedReviewNavigation(InstalledHost& host, const QDir& trial, con
            QFileInfo(exportPath).size() > 0, "the child report could not be exported to Markdown");
     picker->reject();
     preview->reject();
-    auto* back = dialog->findChild<QPushButton*>("loomAiReturnFromDelegatedReview");
+    auto* back = child->findChild<QPushButton*>("loomAiReturnFromDelegatedReview");
     verify(back, "the child session has no parent return action");
     back->click();
-    verify(!dialog->isVisible(), "return did not close the child session");
+    until([&] {
+        const auto run = outline->currentData().toString();
+        return (!child || !child->isVisible()) && composer->isVisible() && outline->isVisible() &&
+               !run.isEmpty() && run != previousRun && !run.startsWith(QStringLiteral("question-"));
+    }, "return did not navigate from the unrelated answer to the original parent answer");
+    writeFixtureFile(trial, reopen ? "delegated-return-reopened.txt" : "delegated-return.txt",
+                     outline->currentData().toString().toUtf8());
     verify(sessions->currentItem() && sessions->currentItem()->data(0, Qt::UserRole).toString() == parent,
            "return changed the selected parent conversation");
     const auto answers = control<QScrollArea>(host, "loomAiTranscriptScroll")->findChildren<QTextBrowser*>();

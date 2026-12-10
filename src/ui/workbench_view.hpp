@@ -32,6 +32,7 @@ class QTreeWidget;
 class QTreeWidgetItem;
 class QUrl;
 class QScrollArea;
+class QStackedWidget;
 class QVBoxLayout;
 
 namespace loom_ai {
@@ -327,10 +328,13 @@ private:
     void showMarkdownReport(QString markdown, QWidget* owner);
     void openDeliverables();
     void updateDeliverables();
-    void openDelegatedReviewCatalog();
+    void openDelegatedReviewCatalog(QPushButton* anchor);
     void updateDelegatedReviewActions();
+    void updateDelegatedReviewParentTitle();
     void requestDelegatedReview(const QString& conversation, const QString& run, const QString& childId, QWidget* origin);
     bool delegatedReviewCurrent(const QString& conversation, const QString& run, const QString& childId) const;
+    void retireDelegatedReviewPage(QWidget* page);
+    void returnFromDelegatedReview();
     void removeWorkspaceBrowser();
     void invalidateWorkspaceBrowserSelection();
     void showFiles();
@@ -387,6 +391,8 @@ private:
     QPushButton* newSession_ = nullptr;
     QPushButton* openHistory_ = nullptr;
     QLabel* title_ = nullptr;
+    QStackedWidget* conversationStack_ = nullptr;
+    QWidget* parentConversationPage_ = nullptr;
     QScrollArea* scroll_ = nullptr;
     QPushButton* delegatedReviewsButton_ = nullptr;
     QPushButton* deliverablesButton_ = nullptr;
@@ -400,9 +406,13 @@ private:
     struct DelegatedReviewSelection {
         QString conversation, run, childId;
         QPointer<QWidget> origin;
+        int parentScroll = 0;
     };
     std::optional<DelegatedReviewSelection> delegatedReview_;
-    QPointer<QDialog> delegatedReviewDialog_;
+    std::optional<DelegatedReviewSelection> pendingDelegatedReview_;
+    QPointer<QWidget> delegatedReviewPage_;
+    QPushButton* delegatedReviewParentButton_ = nullptr;
+    QPushButton* delegatedReviewCatalogButton_ = nullptr;
     QPushButton* summaryButton_ = nullptr;
     QPushButton* goalButton_ = nullptr;
     QPointer<QDialog> goalDialog_;

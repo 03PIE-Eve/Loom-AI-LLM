@@ -708,6 +708,7 @@ void WorkbenchView::setHistorySearchResults(const QString& request, const QVecto
 void WorkbenchView::revealHistoryHit(const QString& session, const QString& run, bool answer)
 {
     if (activeId_ != session || transcriptSession_ != session) return;
+    closeDelegatedReview();
     revealCatalogSession(session);
     auto* find = findChild<QPushButton*>("loomAiFindToggle");
     find->setChecked(true);

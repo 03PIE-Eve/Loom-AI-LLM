@@ -37,6 +37,7 @@
 #include <QSet>
 #include <QShortcut>
 #include <QSignalBlocker>
+#include <QStackedWidget>
 #include <QTextBrowser>
 #include <QTextDocument>
 #include <QTimer>
@@ -198,7 +199,8 @@ void WorkbenchView::buildPage()
     navigation->addWidget(openHistory_);
     split->addWidget(sidebar);
 
-    auto* main = new QWidget(this);
+    conversationStack_ = new QStackedWidget(this);
+    auto* main = parentConversationPage_ = new QWidget(conversationStack_);
     auto* pane = new QVBoxLayout(main);
     pane->setContentsMargins(24, 14, 24, 14);
     pane->setSpacing(8);
@@ -231,14 +233,14 @@ void WorkbenchView::buildPage()
     summaryButton_->hide();
     header->addWidget(summaryButton_);
     connect(summaryButton_, &QPushButton::clicked, this, [this] { emit contextSummaryOpenRequested(activeId_); });
-    delegatedReviewsButton_ = new QPushButton(tr("委派审阅"), main);
+    delegatedReviewsButton_ = new QPushButton(tr("子会话"), main);
     delegatedReviewsButton_->setObjectName(QStringLiteral("loomAiDelegatedReviews"));
-    delegatedReviewsButton_->setToolTip(tr("查看当前会话的委派审阅"));
+    delegatedReviewsButton_->setToolTip(tr("查看当前会话的子会话"));
     delegatedReviewsButton_->hide();
-    delegatedReviewsMenu_ = new QMenu(delegatedReviewsButton_);
+    delegatedReviewsMenu_ = new QMenu(this);
     delegatedReviewsMenu_->setObjectName(QStringLiteral("loomAiDelegatedReviewCatalog"));
     header->addWidget(delegatedReviewsButton_);
-    connect(delegatedReviewsButton_, &QPushButton::clicked, this, &WorkbenchView::openDelegatedReviewCatalog);
+    connect(delegatedReviewsButton_, &QPushButton::clicked, this, [this] { openDelegatedReviewCatalog(delegatedReviewsButton_); });
     deliverablesButton_ = new QPushButton(tr("交付物"), main);
     deliverablesButton_->setObjectName(QStringLiteral("loomAiDeliverables"));
     deliverablesButton_->setToolTip(tr("查看当前会话中的计划和资料摘要"));
@@ -270,6 +272,7 @@ void WorkbenchView::buildPage()
     auto* findShortcut = new QShortcut(QKeySequence::Find, this);
     findShortcut->setContext(Qt::WidgetWithChildrenShortcut);
     connect(findShortcut, &QShortcut::activated, this, [this, find] {
+        if (delegatedReviewPage_) return;
         find->setChecked(true);
         navigation_->focusQuery();
     });
@@ -302,7 +305,8 @@ void WorkbenchView::buildPage()
     pane->addWidget(status_);
     buildApproval(*pane);
     buildComposer(*pane);
-    split->addWidget(main, 2);
+    conversationStack_->addWidget(main);
+    split->addWidget(conversationStack_, 2);
     fileBrowser_ = new WorkspaceBrowser(this);
     split->addWidget(fileBrowser_, 1);
     connect(fileBrowser_, &WorkspaceBrowser::directorySelectionChanged, this, &WorkbenchView::updateControls);
@@ -568,6 +572,7 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
         showStatus({});
         followEndAfterLayout();
     }
+    updateDelegatedReviewParentTitle();
     updateControls();
 }
 
@@ -578,6 +583,9 @@ void WorkbenchView::setTranscript(const QVector<Message>& messages, const QStrin
     if (switched || !sameTranscript(messages_, messages)) {
         messages_ = messages;
         delegatedReviewsMenu_->close();
+        if (pendingDelegatedReview_ && !delegatedReviewCurrent(pendingDelegatedReview_->conversation, pendingDelegatedReview_->run,
+                                                               pendingDelegatedReview_->childId))
+            pendingDelegatedReview_.reset();
         if (delegatedReview_ && !delegatedReviewCurrent(delegatedReview_->conversation, delegatedReview_->run, delegatedReview_->childId))
             closeDelegatedReview();
         if (historyImage_ && !historyImageCurrent(historyImage_->conversation, historyImage_->run, historyImage_->name))
@@ -604,6 +612,7 @@ void WorkbenchView::setStreamingDraft(const QString& draft)
 
 void WorkbenchView::followEndAfterLayout()
 {
+    if (delegatedReviewPage_) return;
     auto* bar = scroll_->verticalScrollBar();
     const int initial = bar->value();
     QTimer::singleShot(0, this, [this, bar, initial, revision = scrollRevision_] {
@@ -1155,7 +1164,7 @@ HistoryExcerpt WorkbenchView::submittedExcerpt(const QString& originSession, con
 
 void WorkbenchView::submit()
 {
-    if (historyLoading_ || !send_->isEnabled()) return;
+    if (historyLoading_ || delegatedReviewPage_ || !send_->isEnabled()) return;
     const auto draft = drafts_.value(activeId_);
     if (draft.text.trimmed() == QStringLiteral("/goal")) {
         if (goalState_.visible) openGoal();
@@ -1301,7 +1310,7 @@ TranscriptEntry WorkbenchView::addMessage(const Message& message, int index)
         auto* actions = new QHBoxLayout;
         actions->addWidget(report);
         if (hasDelegatedReview(message)) {
-            auto* review = new QPushButton(tr("查看委派审阅"), body);
+            auto* review = new QPushButton(tr("打开子会话"), body);
             review->setObjectName(QStringLiteral("loomAiOpenDelegatedReview"));
             connect(review, &QPushButton::clicked, this, [this, review, conversation = activeId_, run = message.runId,
                     childId = message.delegatedReviewChildId] { requestDelegatedReview(conversation, run, childId, review); });
@@ -1382,95 +1391,174 @@ bool WorkbenchView::delegatedReviewCurrent(const QString& conversation, const QS
 
 void WorkbenchView::updateDelegatedReviewActions()
 {
+    const int count = int(std::count_if(messages_.cbegin(), messages_.cend(), hasDelegatedReview));
     const bool available = !historyRequired_ && !historyLoading_ && !activeId_.isEmpty() &&
-        transcriptSession_ == activeId_ && std::any_of(messages_.cbegin(), messages_.cend(), hasDelegatedReview);
+        transcriptSession_ == activeId_ && count > 0;
+    const auto label = tr("子会话（%1）").arg(count);
+    delegatedReviewsButton_->setText(label);
     delegatedReviewsButton_->setVisible(available);
+    if (delegatedReviewCatalogButton_) {
+        delegatedReviewCatalogButton_->setText(label);
+        delegatedReviewCatalogButton_->setEnabled(available);
+    }
     for (auto* action : scroll_->findChildren<QPushButton*>(QStringLiteral("loomAiOpenDelegatedReview")))
         action->setEnabled(available);
 }
 
-void WorkbenchView::openDelegatedReviewCatalog()
+void WorkbenchView::updateDelegatedReviewParentTitle()
 {
-    if (!delegatedReviewsButton_->isVisible()) return;
+    if (!delegatedReviewParentButton_) return;
+    const auto parentTitle = title_->text();
+    auto visibleTitle = delegatedReviewParentButton_->fontMetrics().elidedText(parentTitle, Qt::ElideRight, 200);
+    visibleTitle.replace('&', QStringLiteral("&&"));
+    delegatedReviewParentButton_->setText(tr("← %1").arg(visibleTitle));
+    delegatedReviewParentButton_->setAccessibleName(tr("返回父会话 · %1").arg(parentTitle));
+    delegatedReviewParentButton_->setToolTip(tr("返回父会话 · %1").arg(parentTitle));
+}
+
+void WorkbenchView::openDelegatedReviewCatalog(QPushButton* anchor)
+{
+    if (historyLoading_ || !anchor->isVisible() || !anchor->isEnabled()) return;
     delegatedReviewsMenu_->clear();
     for (const auto& message : messages_) {
         if (!hasDelegatedReview(message)) continue;
         auto title = delegatedReviewsMenu_->fontMetrics().elidedText(message.text.simplified(), Qt::ElideRight, 340);
         title.replace('&', QStringLiteral("&&"));
         auto* action = delegatedReviewsMenu_->addAction(title);
+        if (delegatedReview_ && delegatedReview_->run == message.runId && delegatedReview_->childId == message.delegatedReviewChildId) {
+            action->setCheckable(true);
+            action->setChecked(true);
+        }
         connect(action, &QAction::triggered, this, [this, conversation = activeId_, run = message.runId,
-                childId = message.delegatedReviewChildId] {
-            requestDelegatedReview(conversation, run, childId, delegatedReviewsButton_);
+                childId = message.delegatedReviewChildId, origin = QPointer<QPushButton>{anchor}] {
+            if (origin && origin->isVisible()) requestDelegatedReview(conversation, run, childId, origin);
         });
     }
     if (!delegatedReviewsMenu_->isEmpty())
-        delegatedReviewsMenu_->popup(delegatedReviewsButton_->mapToGlobal(QPoint(0, delegatedReviewsButton_->height())));
+        delegatedReviewsMenu_->popup(anchor->mapToGlobal(QPoint(0, anchor->height())));
 }
 
 void WorkbenchView::requestDelegatedReview(const QString& conversation, const QString& run, const QString& childId, QWidget* origin)
 {
     if (historyLoading_ || !delegatedReviewCurrent(conversation, run, childId)) return;
-    closeDelegatedReview();
-    delegatedReview_ = DelegatedReviewSelection{conversation, run, childId, origin};
+    delegatedReviewsMenu_->close();
+    if (delegatedReview_ && delegatedReview_->run == run && delegatedReview_->childId == childId) {
+        pendingDelegatedReview_.reset();
+        return;
+    }
+    const int parentScroll = delegatedReview_ ? delegatedReview_->parentScroll : scroll_->verticalScrollBar()->value();
+    pendingDelegatedReview_ = DelegatedReviewSelection{conversation, run, childId,
+        origin == delegatedReviewCatalogButton_ ? nullptr : origin, parentScroll};
     emit delegatedReviewRequested(conversation, run, childId);
 }
 
 void WorkbenchView::closeDelegatedReview()
 {
     delegatedReviewsMenu_->close();
+    pendingDelegatedReview_.reset();
     delegatedReview_.reset();
-    const auto dialog = delegatedReviewDialog_;
-    delegatedReviewDialog_.clear();
-    if (dialog) dialog->reject();
+    if (!delegatedReviewPage_) return;
+    const auto page = delegatedReviewPage_;
+    delegatedReviewPage_.clear();
+    delegatedReviewParentButton_ = nullptr;
+    delegatedReviewCatalogButton_ = nullptr;
+    conversationStack_->setCurrentWidget(parentConversationPage_);
+    retireDelegatedReviewPage(page);
+}
+
+void WorkbenchView::retireDelegatedReviewPage(QWidget* page)
+{
+    if (!page) return;
+    page->hide();
+    for (auto* preview : page->findChildren<QDialog*>(QStringLiteral("loomAiReportPreview"), Qt::FindDirectChildrenOnly))
+        preview->reject();
+    conversationStack_->removeWidget(page);
+    page->setObjectName({});
+    page->deleteLater();
+}
+
+void WorkbenchView::returnFromDelegatedReview()
+{
+    if (!delegatedReview_) return;
+    const auto selection = *delegatedReview_;
+    closeDelegatedReview();
+    if (!delegatedReviewCurrent(selection.conversation, selection.run, selection.childId)) return;
+
+    conversationStack_->layout()->activate();
+    parentConversationPage_->layout()->activate();
+    if (selection.origin && selection.origin->isVisible() && selection.origin->isEnabled()) selection.origin->setFocus();
+    else if (delegatedReviewsButton_->isVisible()) delegatedReviewsButton_->setFocus();
+    else prompt_->setFocus();
+    scroll_->verticalScrollBar()->setValue(selection.parentScroll);
+    navigation_->scrollToEntry(selection.run, true);
 }
 
 void WorkbenchView::showDelegatedReview(const QString& conversation, const QString& run, const QString& childId,
                                        const QString& prompt, const QString& report, const QString& model, bool copied)
 {
-    if (historyLoading_ || !delegatedReview_ || delegatedReviewDialog_ || delegatedReview_->conversation != conversation ||
-        delegatedReview_->run != run || delegatedReview_->childId != childId ||
+    if (historyLoading_ || !pendingDelegatedReview_ || pendingDelegatedReview_->conversation != conversation ||
+        pendingDelegatedReview_->run != run || pendingDelegatedReview_->childId != childId ||
         !delegatedReviewCurrent(conversation, run, childId) || prompt.trimmed().isEmpty() || report.trimmed().isEmpty()) return;
 
-    auto* dialog = new QDialog(this);
-    delegatedReviewDialog_ = dialog;
-    dialog->setAttribute(Qt::WA_DeleteOnClose);
-    dialog->setObjectName(QStringLiteral("loomAiDelegatedReview"));
-    dialog->setWindowTitle(tr("委派文字审阅"));
-    dialog->resize(650, 510);
-    auto* box = new QVBoxLayout(dialog);
-    box->addWidget(plainLabel(tr("角色 · 文字审阅者    模型 · %1").arg(model.isEmpty() ? tr("未记录") : model), dialog));
-    if (copied) box->addWidget(plainLabel(tr("随分支复制的审阅记录"), dialog));
-    box->addWidget(plainLabel(tr("审阅任务"), dialog));
-    auto* input = new QPlainTextEdit(prompt, dialog);
+    const auto previous = delegatedReviewPage_;
+    auto* page = new QWidget(conversationStack_);
+    delegatedReviewPage_ = page;
+    delegatedReview_ = std::move(pendingDelegatedReview_);
+    pendingDelegatedReview_.reset();
+    page->setObjectName(QStringLiteral("loomAiDelegatedReview"));
+    page->setWindowTitle(tr("委派文字审阅"));
+    page->setAccessibleName(page->windowTitle());
+    auto* box = new QVBoxLayout(page);
+    box->setContentsMargins(24, 14, 24, 14);
+    box->setSpacing(8);
+    auto* header = new QHBoxLayout;
+    auto* back = delegatedReviewParentButton_ = new QPushButton(page);
+    back->setObjectName(QStringLiteral("loomAiReturnFromDelegatedReview"));
+    updateDelegatedReviewParentTitle();
+    header->addWidget(back);
+    auto* heading = plainLabel(page->windowTitle(), page);
+    heading->setObjectName(QStringLiteral("loomAiDelegatedReviewTitle"));
+    auto font = heading->font();
+    font.setBold(true);
+    heading->setFont(font);
+    header->addWidget(heading, 1);
+    auto* catalog = delegatedReviewCatalogButton_ = new QPushButton(page);
+    catalog->setObjectName(QStringLiteral("loomAiChildSessionCatalogButton"));
+    catalog->setToolTip(tr("查看同一父会话的其他子会话"));
+    updateDelegatedReviewActions();
+    header->addWidget(catalog);
+    box->addLayout(header);
+    connect(back, &QPushButton::clicked, this, &WorkbenchView::returnFromDelegatedReview);
+    connect(catalog, &QPushButton::clicked, this, [this, catalog] { openDelegatedReviewCatalog(catalog); });
+    auto* escape = new QShortcut(QKeySequence(Qt::Key_Escape), page);
+    escape->setContext(Qt::WidgetWithChildrenShortcut);
+    connect(escape, &QShortcut::activated, this, &WorkbenchView::returnFromDelegatedReview);
+
+    box->addWidget(plainLabel(tr("角色 · 文字审阅者    模型 · %1").arg(model.isEmpty() ? tr("未记录") : model), page));
+    if (copied) box->addWidget(plainLabel(tr("随分支复制的审阅记录"), page));
+    box->addWidget(plainLabel(tr("审阅任务"), page));
+    auto* input = new QPlainTextEdit(prompt, page);
     input->setObjectName(QStringLiteral("loomAiDelegatedReviewPrompt"));
     input->setAccessibleName(tr("审阅任务"));
     input->setReadOnly(true);
     input->setMaximumHeight(130);
     box->addWidget(input);
-    box->addWidget(plainLabel(tr("审阅结果"), dialog));
-    auto* result = new LocalMarkdownBrowser(dialog);
+    box->addWidget(plainLabel(tr("审阅结果"), page));
+    auto* result = new LocalMarkdownBrowser(page);
     result->setObjectName(QStringLiteral("loomAiDelegatedReviewReport"));
     result->setAccessibleName(tr("审阅结果"));
     result->showMarkdown(report);
     box->addWidget(result, 1);
-    auto* actions = new QDialogButtonBox(dialog);
-    auto* exportReport = actions->addButton(tr("预览或导出 Markdown…"), QDialogButtonBox::ActionRole);
+    auto* exportReport = new QPushButton(tr("预览或导出 Markdown…"), page);
     exportReport->setObjectName(QStringLiteral("loomAiExportDelegatedReview"));
-    connect(exportReport, &QPushButton::clicked, dialog, [this, dialog, report] { showMarkdownReport(report, dialog); });
-    auto* back = actions->addButton(tr("返回父会话"), QDialogButtonBox::RejectRole);
-    back->setObjectName(QStringLiteral("loomAiReturnFromDelegatedReview"));
-    connect(actions, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
-    box->addWidget(actions);
-    connect(dialog, &QDialog::finished, this, [this, dialog] {
-        if (delegatedReviewDialog_ != dialog || !delegatedReview_) return;
-        const auto origin = delegatedReview_->origin;
-        delegatedReviewDialog_.clear();
-        delegatedReview_.reset();
-        if (origin && origin->isVisible() && origin->isEnabled()) origin->setFocus();
-        else if (delegatedReviewsButton_->isVisible()) delegatedReviewsButton_->setFocus();
-        else prompt_->setFocus();
-    });
-    dialog->open();
+    connect(exportReport, &QPushButton::clicked, page, [this, page, report] { showMarkdownReport(report, page); });
+    box->addWidget(exportReport, 0, Qt::AlignRight);
+
+    ++scrollRevision_;
+    conversationStack_->addWidget(page);
+    conversationStack_->setCurrentWidget(page);
+    retireDelegatedReviewPage(previous);
+    back->setFocus();
 }
 
 void WorkbenchView::showReference(const Reference& reference)

@@ -45,6 +45,9 @@ def check_history(trial):
                 review[4:7] != ("agent", "delegated-review", QUESTION) or review[7] != parent[7]):
             raise AssertionError("the delegated result was not saved on the expected task and conversation")
         run, task = review[:2]
+        for name in ("delegated-return.txt", "delegated-return-reopened.txt"):
+            if (Path(trial) / name).read_text(encoding="utf-8") != run:
+                raise AssertionError(f"{name} did not return to the exact stored parent answer Run")
         if db.execute("SELECT COUNT(*) FROM materials WHERE task=?", (task,)).fetchone()[0] != 0:
             raise AssertionError("message-only delegated task admitted a material")
         child = hashlib.sha256(("loom.ai.delegated-review/v1/" + run).encode()).hexdigest()
@@ -72,4 +75,5 @@ if __name__ == "__main__":
         if events != ["parent", "reviewer"]:
             raise AssertionError(f"unexpected model calls: {events}")
         check_history(trial)
-        print("Two scoped requests, one public child lifecycle, child navigation and export verified in both hosts.")
+        print("Two scoped requests, one public child lifecycle, read-only navigation, exact parent Run, "
+              "and export verified in both hosts.")

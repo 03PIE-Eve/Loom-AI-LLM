@@ -458,7 +458,7 @@ void catalogActions(WorkbenchView& view)
         QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
         const auto p = list->visualItemRect(list->topLevelItem(0)).center();
         QMetaObject::invokeMethod(list,"customContextMenuRequested",Q_ARG(QPoint,p));
-        return view.findChild<QMenu*>();
+        return qobject_cast<QMenu*>(item<QAction>(view, "loomAiPin")->parent());
     };
     auto* menu = context();
     require(menu != nullptr,"catalog context menu");
@@ -530,7 +530,7 @@ void sessionCatalogOrganization()
 
     const auto point = tree->visualItemRect(parent).center();
     QMetaObject::invokeMethod(tree, "customContextMenuRequested", Q_ARG(QPoint, point));
-    auto* menu = view.findChild<QMenu*>();
+    auto* menu = qobject_cast<QMenu*>(item<QAction>(view, "loomAiRenameWorkspace")->parent());
     require(menu != nullptr, "workspace row opens the existing management menu");
     item<QAction>(*menu, "loomAiRenameWorkspace")->trigger();
     menu->close();
@@ -652,7 +652,7 @@ void sessionCatalogOrdering()
         require(false, "catalog keyboard shortcut exists");
     };
     shortcut(QKeySequence(Qt::SHIFT | Qt::Key_F10));
-    auto* menu = view.findChild<QMenu*>();
+    auto* menu = qobject_cast<QMenu*>(item<QAction>(view, "loomAiMoveSessionDown")->parent());
     require(menu != nullptr, "keyboard opens the focused session's row menu");
     auto* moveDown = item<QAction>(*menu, "loomAiMoveSessionDown");
     require(!item<QAction>(*menu, "loomAiMoveSessionUp")->isEnabled() && moveDown->isEnabled() &&
@@ -1595,6 +1595,7 @@ void scheduledWorkflowReviewFlow()
 void delegatedReviewScope()
 {
     WorkbenchView view;
+    view.resize(980, 660);
     view.show();
     view.setSessions({{"parent", "Original conversation"}}, "parent");
     Message review{Message::Kind::Assistant, "First review"};
@@ -1609,25 +1610,96 @@ void delegatedReviewScope()
         view.showDelegatedReview(conversation, run, childId, "Review this text", review.text, "fixture", false);
     });
     item<QPushButton>(view, "loomAiOpenDelegatedReview")->click();
-    QPointer<QDialog> dialog = item<QDialog>(view, "loomAiDelegatedReview");
-    item<QPushButton>(*dialog, "loomAiExportDelegatedReview")->click();
-    QPointer<QDialog> preview = item<QDialog>(*dialog, "loomAiReportPreview");
+    QPointer<QWidget> child = item<QWidget>(view, "loomAiDelegatedReview");
+    item<QPushButton>(*child, "loomAiExportDelegatedReview")->click();
+    QPointer<QDialog> preview = item<QDialog>(*child, "loomAiReportPreview");
 
     view.setHistoryLoading(true);
-    require(dialog->isVisible() && preview->isVisible(), "refresh dismissed the selected delegated report");
+    require(child->isVisible() && preview->isVisible(), "refresh dismissed the selected delegated report");
     require(!item<QPushButton>(view, "loomAiOpenDelegatedReview")->isEnabled(), "loading left stale entries actionable");
     Message later{Message::Kind::Assistant, "A later reply"};
     view.setTranscript({review, later});
     view.setHistoryLoading(false);
-    require(dialog->isVisible() && preview->isVisible() && requests == 1,
+    require(child->isVisible() && preview->isVisible() && requests == 1,
             "an unchanged review disappeared after its transcript refreshed");
 
     view.setWorkspaces({{"elsewhere", "Another workspace"}}, "elsewhere", false);
-    require((!dialog || !dialog->isVisible()) && (!preview || !preview->isVisible()),
+    require((!child || !child->isVisible()) && (!preview || !preview->isVisible()),
             "switching workspace left the child or its export open");
     QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     view.showDelegatedReview("parent", "run", "child", "Late prompt", "Late report", "fixture", false);
-    require(!dialog && !view.findChild<QDialog*>("loomAiDelegatedReview"), "late review recreated a dismissed child");
+    require(!child && !view.findChild<QWidget*>("loomAiDelegatedReview"), "late review recreated a dismissed child");
+}
+
+void delegatedReviewNavigation()
+{
+    WorkbenchView view;
+    view.resize(980, 660);
+    view.show();
+    view.setModelSettings({"replay", {}, {}, false});
+    const QVector<SessionSummary> sessions{{"parent", "Original conversation"}, {"other", "Another conversation"}};
+    view.setSessions(sessions, "parent");
+    Message earlier{Message::Kind::Assistant, "Earlier answer"};
+    earlier.runId = "earlier";
+    Message first{Message::Kind::Assistant, "First delegated report"};
+    first.runId = "review-a";
+    first.delegatedReviewChildId = "child-a";
+    Message second{Message::Kind::Assistant, "Second delegated report"};
+    second.runId = "review-b";
+    second.delegatedReviewChildId = "child-b";
+    view.setTranscript({earlier, first, second});
+    auto* prompt = item<QPlainTextEdit>(view, "loomAiPrompt");
+    auto* send = item<QPushButton>(view, "loomAiSend");
+    auto* outline = item<QComboBox>(view, "loomAiOutline");
+    auto* query = item<QLineEdit>(view, "loomAiTranscriptFind");
+    prompt->setPlainText("My unsent parent draft");
+    view.revealHistoryHit("parent", earlier.runId, true);
+    query->setText("Earlier");
+    require(outline->currentData().toString() == earlier.runId, "fixture must start positioned at the ordinary answer");
+    QStringList opened;
+    int submitted = 0;
+    QObject::connect(&view, &WorkbenchView::sendRequested, &view, [&] { ++submitted; });
+    QObject::connect(&view, &WorkbenchView::delegatedReviewRequested, &view,
+                    [&](const QString& conversation, const QString& run, const QString& childId) {
+        const auto& expected = run == first.runId ? first : second;
+        require(conversation == "parent" && run == expected.runId && childId == expected.delegatedReviewChildId,
+                "selected child must be opened by parent/run/child identity");
+        opened.append(run);
+        view.showDelegatedReview(conversation, run, childId, "Review this text", expected.text, "fixture", false);
+    });
+
+    item<QPushButton>(view, "loomAiOpenDelegatedReview")->click();
+    QPointer<QWidget> firstPage = item<QWidget>(view, "loomAiDelegatedReview");
+    require(firstPage->isVisible() && !firstPage->isWindow() && !prompt->isVisible() && !send->isVisible(),
+            "a child occupies the parent chat area and hides its composer");
+    send->click();
+    require(submitted == 0, "a read-only child cannot submit the hidden parent draft");
+
+    auto* siblingCatalog = item<QPushButton>(*firstPage, "loomAiChildSessionCatalogButton");
+    require(siblingCatalog->width() >= siblingCatalog->sizeHint().width(), "the initial child header fits its catalog label");
+    siblingCatalog->click();
+    auto* catalog = item<QMenu>(view, "loomAiDelegatedReviewCatalog");
+    require(catalog->isVisible() && catalog->actions().size() == 2, "the child header exposes its parent's two reviews");
+    catalog->actions().at(1)->trigger();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    require(!firstPage || !firstPage->isVisible(), "switching children retires the previous child");
+    auto* secondPage = item<QWidget>(view, "loomAiDelegatedReview");
+    require(secondPage->isVisible() && item<QTextBrowser>(*secondPage, "loomAiDelegatedReviewReport")->toPlainText() == second.text,
+            "the sibling menu presents the exact other review");
+    item<QPushButton>(*secondPage, "loomAiReturnFromDelegatedReview")->click();
+    require(prompt->isVisible() && prompt->toPlainText() == "My unsent parent draft" && query->text() == "Earlier",
+            "parent draft and search survive both child selections");
+    require(outline->currentData().toString() == second.runId && opened == QStringList{first.runId, second.runId},
+            "return from a sibling targets its originating parent answer");
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+    item<QPushButton>(view, "loomAiDelegatedReviews")->click();
+    require(catalog->isVisible() && catalog->actions().size() == 2, "the parent header exposes its child catalog");
+    catalog->actions().at(0)->trigger();
+    view.revealHistoryHit("parent", earlier.runId, true);
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    require(!view.findChild<QWidget*>("loomAiDelegatedReview") && outline->currentData().toString() == earlier.runId,
+            "an explicit location in the same parent exits the active child first");
 }
 
 void conversationDeliverablesFlow()
@@ -2097,6 +2169,7 @@ int main(int argc, char* argv[])
     coldSearchPreviewHandoff();
     workspaceSearchArtifactResults();
     delegatedReviewScope();
+    delegatedReviewNavigation();
     conversationDeliverablesFlow();
     conversationStatisticsFlow();
     conversationDiagnosticsFlow();

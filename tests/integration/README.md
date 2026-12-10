@@ -38,7 +38,7 @@ ctest --preset msvc-release --no-tests=error
 
 安装支持 `delegated-review` 的 LLM、Agent 和 Harness，在本目录的 CMake 配置中添加 `-DLOOM_AI_TEST_DELEGATED_REVIEW=ON -DLOOM_AI_TEST_LIVE_VLLM=ON`，然后执行 `ctest --preset msvc-release -R installed_delegated_review --no-tests=error`。此项默认关闭，旧版本的四包和五包组合可继续复测。
 
-测试在同一个会话先提交带合成附件的普通问答，再保留另一份附件草稿并选择「委派文字审阅」。回环端点逐字段核对一条审阅请求，实际转发给 WSL vLLM 的两条消息是固定审阅说明和本轮用户文字。用例核对父 Run 下唯一的子任务开始与完成事件，停用 Agent、Harness 并启动新进程，再从 LLM 界面打开 Markdown 报告，比对完整报告正文。截图保存在 `artifacts/delegated-review.png` 和 `artifacts/delegated-review-reopened.png`。
+测试在同一个会话先提交带合成附件的普通问答，再保留另一份附件草稿并选择「委派文字审阅」。回环端点逐字段核对一条审阅请求，实际转发给 WSL vLLM 的两条消息是固定审阅说明和本轮用户文字。用例从回答打开只读子会话，卸载 Agent 和 Harness 后在新进程中从页头目录再次打开。在两条入口路径上，测试先选定另一条父回答，再操作「返回父会话」，核对最终选中的回答与 SQLite 中原始审阅所属的父 Run 一致，同时比对导出的 Markdown 正文。截图保存在 `artifacts/delegated-review.png`、`artifacts/delegated-review-reopened.png`、`artifacts/delegated-child.png` 和 `artifacts/delegated-child-reopened.png`。
 
 ## Wuwe 技能安装验证
 
