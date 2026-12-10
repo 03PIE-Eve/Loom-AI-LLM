@@ -133,7 +133,8 @@ def scenario(args, prior_agent, prior_harness):
                 except subprocess.CalledProcessError as error:
                     raise AssertionError(f"Installed phase {phase} failed after audited calls {events}") from error
 
-            primary = base / "proposal"
+            # The installed host also uses this directory name as its Qt profile.
+            primary = base / f"{base.name}-proposal"
             primary.mkdir()
             run(primary, args, "reminder-init-management")
             seed_conversation(primary, "primary")
@@ -157,7 +158,7 @@ def scenario(args, prior_agent, prior_harness):
                     continue
                 previous = list(args)
                 previous[index] = prior
-                trial = base / f"prior-{old_name}"
+                trial = base / f"{base.name}-prior-{old_name}"
                 trial.mkdir()
                 run(trial, previous, "reminder-init-management")
                 seed_conversation(trial, "primary")
