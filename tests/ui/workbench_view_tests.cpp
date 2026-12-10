@@ -1590,6 +1590,100 @@ void conversationStatisticsFlow()
             "reloading statistics should leave a single dialog with the new totals");
 }
 
+void conversationDiagnosticsFlow()
+{
+    WorkbenchView view;
+    view.show();
+    const QVector<SessionSummary> sessions{{"first", "First"}, {"second", "Second"}};
+    view.setSessions(sessions, "first");
+    view.setConversationStatistics("first", {});
+    item<QPushButton>(view, "loomAiConversationStatistics")->click();
+    auto* statistics = item<QDialog>(view, "loomAiConversationStatisticsDialog");
+    auto* open = item<QPushButton>(*statistics, "loomAiOpenConversationDiagnostics");
+    QString conversation, request;
+    QObject owner;
+    QObject::connect(&view, &WorkbenchView::conversationDiagnosticsRequested, &owner,
+        [&](const QString& id, const QString& token) { conversation = id; request = token; });
+    const auto openDiagnostic = [&] {
+        require(open->isEnabled(), "diagnostics should be available for the active conversation");
+        open->click();
+        require(conversation == "first" && !request.isEmpty(), "diagnostics should request an exact conversation and token");
+        return QPointer<QDialog>{item<QDialog>(*statistics, "loomAiConversationDiagnostics")};
+    };
+    const auto flushClosed = [] { QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete); };
+
+    const QJsonArray rows{QJsonObject{{"index", 1}, {"status", "completed"}, {"mode", "direct"}}};
+    const QJsonDocument diagnostic(QJsonObject{{"schemaVersion", 1}, {"truncated", false}, {"runs", rows}});
+    const QJsonDocument stale(QJsonObject{{"schemaVersion", 1}, {"truncated", true}, {"runs", QJsonArray{}}});
+    auto dialog = openDiagnostic();
+    const auto previousRequest = request;
+    dialog->reject();
+    flushClosed();
+    dialog = openDiagnostic();
+    require(request != previousRequest, "opening diagnostics again should create a fresh request");
+    auto* preview = item<QPlainTextEdit>(*dialog, "loomAiConversationDiagnosticsJson");
+    auto* exportButton = item<QPushButton>(*dialog, "loomAiExportConversationDiagnostics");
+    auto* status = item<QLabel>(*dialog, "loomAiConversationDiagnosticsStatus");
+    require(dialog->isVisible() && status->isVisible() && preview->isReadOnly() && !exportButton->isEnabled(),
+            "loading diagnostics should display a read-only preview and keep export disabled");
+    view.showConversationDiagnostics("first", previousRequest, stale);
+    view.showConversationDiagnostics("second", request, stale);
+    require(preview->toPlainText().isEmpty() && !exportButton->isEnabled(),
+            "stale requests and mismatched conversations should not replace the diagnostic");
+    view.showConversationDiagnostics("first", request, diagnostic);
+    require(exportButton->isEnabled() && QJsonDocument::fromJson(preview->toPlainText().toUtf8()) == diagnostic,
+            "the matching result should appear in the preview and enable export");
+
+    QTemporaryDir temp;
+    require(temp.isValid(), "diagnostic export fixture directory");
+    const auto requestExport = [&] {
+        exportButton->click();
+        auto* picker = item<QFileDialog>(*dialog, "loomAiConversationDiagnosticsPath");
+        require(picker->acceptMode() == QFileDialog::AcceptSave, "diagnostic export should require a save destination");
+        return picker;
+    };
+    const auto select = [](QFileDialog& picker, const QString& path) {
+        require(QMetaObject::invokeMethod(&picker, "fileSelected", Qt::DirectConnection, Q_ARG(QString, path)),
+                "diagnostic export should receive the chosen destination");
+    };
+    const auto invalidPath = temp.filePath("missing/diagnostics.json");
+    auto* invalid = requestExport();
+    select(*invalid, invalidPath);
+    require(status->isVisible() && status->text().contains(QStringLiteral("失败")) && !QFile::exists(invalidPath),
+            "unwritable diagnostic destinations should leave export retryable");
+    invalid->reject();
+    flushClosed();
+
+    auto* picker = requestExport();
+    const auto validPath = temp.filePath("diagnostics.json");
+    require(!QFile::exists(validPath), "opening the save dialog should leave the destination untouched");
+    select(*picker, validPath);
+    QFile saved(validPath);
+    require(saved.open(QIODevice::ReadOnly) && saved.readAll() == diagnostic.toJson(QJsonDocument::Indented),
+            "the chosen file should contain exactly the previewed diagnostic");
+    saved.close();
+    picker->reject();
+    flushClosed();
+
+    QPointer<QFileDialog> retiredPicker = requestExport();
+    const auto retiredPath = temp.filePath("retired.json");
+    view.setHistoryLoading(true);
+    require(!dialog || !dialog->isVisible(), "a history reload should close the diagnostics dialog");
+    require(!retiredPicker || !retiredPicker->isVisible(), "a history reload should close its save dialog");
+    if (retiredPicker) select(*retiredPicker, retiredPath);
+    require(!QFile::exists(retiredPath), "a retired picker must not save the previous snapshot");
+    flushClosed();
+    view.setHistoryLoading(false);
+    view.setConversationStatistics("first", {});
+    dialog = openDiagnostic();
+    const auto oldSessionRequest = request;
+    view.setSessions(sessions, "second");
+    flushClosed();
+    view.showConversationDiagnostics("first", oldSessionRequest, diagnostic);
+    require(!dialog && !view.findChild<QDialog*>("loomAiConversationDiagnostics"),
+            "changing conversations should retire the pending diagnostic");
+}
+
 void recurringWorkflowCalendarFlow()
 {
     WorkbenchView view;
@@ -1745,6 +1839,7 @@ int main(int argc, char* argv[])
     delegatedReviewScope();
     conversationDeliverablesFlow();
     conversationStatisticsFlow();
+    conversationDiagnosticsFlow();
     scheduledWorkflowReviewFlow();
     recurringWorkflowCalendarFlow();
     std::cout << "workbench interactions passed\n";

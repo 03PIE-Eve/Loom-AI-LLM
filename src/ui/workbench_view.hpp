@@ -20,6 +20,7 @@ class QComboBox;
 class QFrame;
 class QHBoxLayout;
 class QDialog;
+class QJsonDocument;
 class QLabel;
 class QLineEdit;
 class QMenu;
@@ -39,6 +40,7 @@ namespace loom::ai::ui {
 
 class ComposerMenu;
 class ContextSummaryDialog;
+class ConversationDiagnosticsDialog;
 
 class TranscriptNavigation;
 struct TranscriptEntry;
@@ -137,6 +139,8 @@ public:
     void closeDeliverables();
     void setConversationStatistics(const QString& conversation, const loom_ai::ConversationStatistics& statistics);
     void closeConversationStatistics();
+    void showConversationDiagnostics(const QString& conversation, const QString& request,
+                                     const QJsonDocument& diagnostic);
     void setStreamingDraft(const QString& draft);
     void setRunState(bool running, bool stopping = false);
     void setModelSettings(const ModelSettings& settings);
@@ -224,6 +228,7 @@ Q_SIGNALS:
     void scheduledWorkflowCancelRequested(const QString& conversation, const QString& id);
     void workspaceReviewRequested(const QString& conversation, const QString& run);
     void delegatedReviewRequested(const QString& conversation, const QString& run, const QString& childId);
+    void conversationDiagnosticsRequested(const QString& conversation, const QString& request);
     void workspaceSearchArtifactRequested(const QString& conversation, const QString& run);
     void workspaceRootRequested(const QString& workspace, const QString& path);
     void workspaceBrowserSelectionInvalidated();
@@ -259,6 +264,8 @@ private:
 
     void buildPage();
     void buildConversationStatistics();
+    void openConversationDiagnostics();
+    void closeConversationDiagnostics();
     void retireContextSummary();
     void validateContextSummarySource();
     void sessionMenu(const QPoint& point);
@@ -351,6 +358,9 @@ private:
     QPointer<QDialog> deliverablesDialog_;
     QPushButton* statisticsButton_ = nullptr;
     QDialog* statisticsDialog_ = nullptr;
+    QPushButton* diagnosticsButton_ = nullptr;
+    QPointer<ConversationDiagnosticsDialog> diagnosticsDialog_;
+    QString diagnosticsRequest_;
     QMenu* delegatedReviewsMenu_ = nullptr;
     struct DelegatedReviewSelection {
         QString conversation, run, childId;

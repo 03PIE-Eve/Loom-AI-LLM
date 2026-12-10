@@ -1,4 +1,5 @@
 #include "workbench_view.hpp"
+#include "conversation_diagnostics_dialog.hpp"
 #include "local_markdown_browser.hpp"
 #include "../history/history_store.hpp"
 #include "../image_input_limits.hpp"
@@ -838,9 +839,14 @@ void WorkbenchView::buildConversationStatistics()
     layout->addWidget(plainLabel(tr("任务和运行包含分支继承的记录。模型调用和 Token 只统计本会话发生的调用。"),
                                  statisticsDialog_));
     auto* actions = new QDialogButtonBox(QDialogButtonBox::Close, statisticsDialog_);
+    diagnosticsButton_ = actions->addButton(tr("查看诊断…"), QDialogButtonBox::ActionRole);
+    diagnosticsButton_->setObjectName(QStringLiteral("loomAiOpenConversationDiagnostics"));
+    diagnosticsButton_->setEnabled(false);
     layout->addWidget(actions);
     connect(actions, &QDialogButtonBox::rejected, statisticsDialog_, &QDialog::reject);
     connect(statisticsButton_, &QPushButton::clicked, statisticsDialog_, &QDialog::open);
+    connect(diagnosticsButton_, &QPushButton::clicked, this, &WorkbenchView::openConversationDiagnostics);
+    connect(statisticsDialog_, &QDialog::finished, this, &WorkbenchView::closeConversationDiagnostics);
 }
 
 void WorkbenchView::setConversationStatistics(const QString& conversation, const loom_ai::ConversationStatistics& statistics)
@@ -850,6 +856,8 @@ void WorkbenchView::setConversationStatistics(const QString& conversation, const
     const bool available = hasSession && !historyLoading_ && !conversation.isEmpty();
     statisticsButton_->setVisible(hasSession);
     statisticsButton_->setEnabled(available);
+    diagnosticsButton_->setEnabled(available);
+    if (!available) closeConversationDiagnostics();
 
     auto* status = statisticsDialog_->findChild<QLabel*>("loomAiStatisticsStatus");
     status->setText(historyLoading_ ? tr("正在加载会话统计…") : tr("会话统计暂不可用"));
@@ -875,6 +883,38 @@ void WorkbenchView::closeConversationStatistics()
     if (!statisticsDialog_) return;
     setConversationStatistics({}, {});
     if (statisticsDialog_->isVisible()) statisticsDialog_->reject();
+}
+
+void WorkbenchView::openConversationDiagnostics()
+{
+    if (!statisticsDialog_->isVisible() || !diagnosticsButton_->isEnabled()) return;
+    if (diagnosticsDialog_) { diagnosticsDialog_->raise(); return; }
+    auto* dialog = new ConversationDiagnosticsDialog(statisticsDialog_);
+    diagnosticsDialog_ = dialog;
+    const auto conversation = activeId_;
+    const auto request = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    diagnosticsRequest_ = request;
+    connect(dialog, &QDialog::finished, this, [this, dialog] {
+        if (diagnosticsDialog_ != dialog) return;
+        diagnosticsDialog_.clear();
+        diagnosticsRequest_.clear();
+    });
+    dialog->open();
+    emit conversationDiagnosticsRequested(conversation, request);
+}
+
+void WorkbenchView::closeConversationDiagnostics()
+{
+    if (diagnosticsDialog_) diagnosticsDialog_->reject();
+}
+
+void WorkbenchView::showConversationDiagnostics(const QString& conversation, const QString& request,
+                                               const QJsonDocument& diagnostic)
+{
+    if (!diagnosticsDialog_ || !diagnosticsDialog_->isVisible() || !diagnosticsButton_->isEnabled()
+        || conversation != activeId_ || request.isEmpty() || request != diagnosticsRequest_) return;
+    diagnosticsRequest_.clear();
+    diagnosticsDialog_->setDiagnostic(diagnostic);
 }
 
 bool WorkbenchView::canSendImage() const

@@ -57,6 +57,7 @@ private:
     void openWorkspaceSearchArtifact(const QString& conversation, const QString& run);
     void openDelegatedReview(const QString& conversation, const QString& run, const QString& child);
     void openHistoryImage(const QString& conversation, const QString& run);
+    void openConversationDiagnostics(const QString& conversation, const QString& request);
     void retry(const QString& taskId);
     void render();
     void showError(const QString& message);

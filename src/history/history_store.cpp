@@ -9,6 +9,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QHash>
+#include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QSet>
@@ -1723,6 +1724,14 @@ bool HistoryStore::requestCancel(const QString& runId)
 }
 
 namespace {
+bool validModelUsage(const ModelUsage& usage)
+{
+    return usage.completedCalls >= 0 && usage.reportedCalls >= 0 && usage.reportedCalls <= usage.completedCalls &&
+           usage.inputTokens >= 0 && usage.outputTokens >= 0 && usage.totalTokens >= usage.inputTokens &&
+           usage.totalTokens - usage.inputTokens == usage.outputTokens &&
+           (usage.reportedCalls > 0 || usage.totalTokens == 0);
+}
+
 bool finishRun(sqlite3* db, bool goalRound, const QString& runId, const QString& attemptId, HistoryOutcome outcome,
                const QString& text, const QStringList& references, const ModelUsage& usage, const QString& reviewMetadata,
                const QString& searchMetadata = {})
@@ -1758,10 +1767,7 @@ bool finishRun(sqlite3* db, bool goalRound, const QString& runId, const QString&
                 "Workspace search metadata requires a completed search run");
         storeEvent(db, runId, QStringLiteral("workspace_search_result"), searchMetadata);
     }
-    require(usage.completedCalls >= 0 && usage.reportedCalls >= 0 && usage.reportedCalls <= usage.completedCalls
-            && usage.inputTokens >= 0 && usage.outputTokens >= 0 && usage.totalTokens >= usage.inputTokens
-            && usage.totalTokens - usage.inputTokens == usage.outputTokens
-            && (usage.reportedCalls > 0 || usage.totalTokens == 0), "Invalid model usage totals");
+    require(validModelUsage(usage), "Invalid model usage totals");
     if (usage.completedCalls) {
         Statement statement(db, "INSERT INTO run_usage(run,calls,reported,input_tokens,output_tokens,total_tokens)"
                                 " VALUES(?,?,?,?,?,?)");
@@ -2254,6 +2260,84 @@ ConversationStatistics HistoryStore::statistics(const QString& conversationId) c
     result.usage.outputTokens = query.number(6);
     result.usage.totalTokens = query.number(7);
     return result;
+}
+
+std::optional<ConversationDiagnostics> HistoryStore::diagnostics(const QString& conversationId, bool archived,
+                                                                const std::optional<QString>& workspace) const
+{
+    // Keep user data out of the result, even when an event has an expected kind.
+    Statement query(database_->handle, R"sql(
+        WITH scope AS (
+            SELECT id FROM conversations WHERE id=?1 AND archived=?2 AND (?3 IS NULL OR ifnull(workspace,'')=?3)
+        ), recent_runs AS (
+            SELECT id,task,rowid AS run_order,status FROM runs
+            WHERE conversation=(SELECT id FROM scope) ORDER BY rowid DESC LIMIT ?4
+        ), first_attempts AS (
+            SELECT task,min(rowid) AS run_order FROM runs
+            WHERE conversation=(SELECT id FROM scope) AND task IN (SELECT task FROM recent_runs) GROUP BY task
+        )
+        SELECT r.id IS NOT NULL,
+               CASE WHEN r.status IN ('running','cancelling','completed','cancelled','failed','interrupted')
+                    THEN r.status ELSE 'unknown' END,
+               CASE WHEN t.mode IN ('direct','agent','goal') THEN t.mode ELSE 'unknown' END,
+               EXISTS(SELECT 1 FROM events WHERE run=r.id AND kind='branch_origin' AND update_id IS NULL),
+               f.run_order<r.run_order,
+               EXISTS(SELECT 1 FROM events WHERE run=r.id AND kind='approval_requested'),
+               EXISTS(SELECT 1 FROM events WHERE run=r.id AND kind IN ('decision_denied','tool_denied')),
+               EXISTS(SELECT 1 FROM events WHERE run=r.id AND kind IN ('tool_failed','tool_unavailable')),
+               u.calls,u.reported,u.input_tokens,u.output_tokens,u.total_tokens
+        FROM scope c LEFT JOIN recent_runs r ON 1
+        LEFT JOIN first_attempts f ON f.task=r.task
+        LEFT JOIN tasks t ON t.id=r.task AND t.conversation=c.id
+        LEFT JOIN run_usage u ON u.run=r.id
+        ORDER BY r.run_order DESC)sql");
+    query.bind(1, conversationId);
+    query.bind(2, qint64(archived));
+    bindWorkspaceFilter(query, 3, workspace);
+    query.bind(4, qint64(ConversationDiagnostics::maximumRuns + 1));
+    if (!query.next()) return std::nullopt;
+
+    ConversationDiagnostics result;
+    do {
+        if (!query.number(0)) break;
+        if (result.runs_.size() == ConversationDiagnostics::maximumRuns) {
+            result.truncated_ = true;
+            break;
+        }
+        ModelUsage usage;
+        usage.completedCalls = query.number(8);
+        usage.reportedCalls = query.number(9);
+        usage.inputTokens = query.number(10);
+        usage.outputTokens = query.number(11);
+        usage.totalTokens = query.number(12);
+        result.runs_.append({query.string(1), query.string(2), query.number(3) != 0, query.number(4) != 0,
+                             query.number(5) != 0, query.number(6) != 0, query.number(7) != 0,
+                             usage.completedCalls > 0 && validModelUsage(usage) ? std::optional<ModelUsage>{usage}
+                                                                               : std::nullopt});
+    } while (query.next());
+    return result;
+}
+
+QJsonDocument ConversationDiagnostics::toJson() const
+{
+    QJsonArray runs;
+    for (int index = 0; index < runs_.size(); ++index) {
+        const auto& run = runs_.at(index);
+        QJsonValue usage(QJsonValue::Null);
+        if (run.usage) {
+            // Qt 5 stores JSON numbers as doubles. Decimal strings preserve exact counters.
+            usage = QJsonObject{{"completedCalls", QString::number(run.usage->completedCalls)},
+                                {"reportedCalls", QString::number(run.usage->reportedCalls)},
+                                {"inputTokens", QString::number(run.usage->inputTokens)},
+                                {"outputTokens", QString::number(run.usage->outputTokens)},
+                                {"totalTokens", QString::number(run.usage->totalTokens)}};
+        }
+        runs.append(QJsonObject{{"index", index + 1}, {"status", run.status}, {"mode", run.mode},
+                                {"inherited", run.inherited}, {"retry", run.retry},
+                                {"approvalRequested", run.approvalRequested}, {"approvalDenied", run.approvalDenied},
+                                {"toolFailure", run.toolFailure}, {"modelUsage", usage}});
+    }
+    return QJsonDocument(QJsonObject{{"schemaVersion", 1}, {"truncated", truncated_}, {"runs", runs}});
 }
 
 std::optional<HistorySummary> HistoryStore::activeSummary(const QString& conversationId) const
