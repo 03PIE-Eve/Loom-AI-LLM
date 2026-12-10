@@ -621,16 +621,19 @@ ports::Task ModelDispatch::evaluate(GoalRoundId id, pr::CancellationToken stop, 
     return state_->start(a, call, a->baseline);
 }
 
-bool ModelDispatch::admitReminderProposal(const QString& id, ModelConfig config, QString input, QJsonArray reminders,
-                                         pr::CancellationToken stop)
+bool ModelDispatch::admitReminderProposal(const QString& id, ModelConfig config, QString input, std::optional<qint64> explicitAt,
+                                         QJsonArray reminders, pr::CancellationToken stop)
 {
     if (thread() != QThread::currentThread() || state_->closing || state_->runs.contains(id) || id.isEmpty() ||
         stop.isCancellationRequested() || config.provider != ModelProvider::Vllm ||
         config.model.trimmed().isEmpty() || !isLocalModelEndpoint(config.endpoint) || input.trimmed().isEmpty() ||
         input.size() > 4096 || input.contains(QChar::Null)) return false;
-    const auto explicitAt = explicitReminderInstant(input);
-    const QJsonObject data{{"request", std::move(input)}, {"utc_now", QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
-                           {"local_zone", QString::fromUtf8(QTimeZone::systemTimeZoneId())}, {"reminders", reminders}};
+    QJsonObject data{{"request", std::move(input)}, {"utc_now", QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
+                     {"local_zone", QString::fromUtf8(QTimeZone::systemTimeZoneId())}, {"reminders", reminders}};
+    if (explicitAt) {
+        if (*explicitAt <= QDateTime::currentMSecsSinceEpoch() || *explicitAt > maximumReminderInstant) return false;
+        data.insert("explicit_first_at", QDateTime::fromMSecsSinceEpoch(*explicitAt, Qt::UTC).toString(Qt::ISODateWithMs));
+    }
     const auto encoded = QJsonDocument(data).toJson(QJsonDocument::Compact);
     if (encoded.size() > 16 * 1024) return false;
     auto admission = std::make_shared<Admission>();
@@ -644,7 +647,9 @@ bool ModelDispatch::admitReminderProposal(const QString& id, ModelConfig config,
         "{\"operation\":\"list\"}\n"
         "{\"operation\":\"create\",\"title\":\"Review notes\",\"prompt\":\"Read the notes\",\"timing\":{\"kind\":\"at\",\"at\":\"2031-06-12T14:30:00Z\"}}\n"
         "An instant ending in Z is UTC. For at use only the exact ISO 8601 instant in at. No interval is needed.\n"
-        "Keep absolute times as absolute times. Only use after for an explicitly relative delay.\n"
+        "Keep absolute times as absolute times. Only use after for an explicitly relative delay. "
+        "Dates mentioned in reminder text are part of the text. If explicit_first_at is present, it is the user-selected one-time schedule. "
+        "For a create or update with explicit_first_at, use timing kind at and copy explicit_first_at.\n"
         "{\"operation\":\"update\",\"target\":\"R1\",\"title\":\"New title\",\"prompt\":\"New reminder text\"}\n"
         "For update, use an empty string for each unchanged title or prompt. Copy the requested new reminder prompt into prompt. "
         "Omit timing when the user wants to keep it.\n"
@@ -682,15 +687,8 @@ ports::Task ModelDispatch::evaluate(QString id, pr::CancellationToken stop, std:
     call->ownerStop = admission->stop;
     call->stepStop = std::move(stop);
     call->finalizeResult = [admission, output = std::move(output)](const ModelResult& result) {
-        const auto now = QDateTime::currentMSecsSinceEpoch();
-        auto proposal = decodeReminderProposal(result.text, now);
+        const auto proposal = decodeReminderProposal(result.text, QDateTime::currentMSecsSinceEpoch(), admission->reminderExplicitAt);
         if (!proposal) return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::AbiProtocol, "Invalid reminder proposal"));
-        if (proposal->kind == ReminderProposalKind::Create && admission->reminderExplicitAt &&
-            proposal->edit.timing && !proposal->edit.timing->calendar && !proposal->edit.timing->intervalMs) {
-            if (*admission->reminderExplicitAt <= now)
-                return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "The requested reminder time has passed"));
-            proposal->edit.timing->firstAtUtcMs = *admission->reminderExplicitAt;
-        }
         admission->reminderProposal = *proposal;
         *output = *proposal;
         return pr::Result<void>::success();

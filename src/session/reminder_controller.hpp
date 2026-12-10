@@ -47,7 +47,7 @@ private:
     bool proposalAvailable() const;
     bool proposalCurrent(const ProposalJob&) const;
     void invalidateProposal();
-    void beginProposal(const QString& input);
+    void beginProposal(const QString& input, const QDateTime& exactTime);
     void offerProposal(std::shared_ptr<ProposalJob>, const ports::ReminderProposal&);
     void applyProposal(const ProposalJob&, const ports::ReminderProposal&, const std::optional<ports::ReminderCalendarEntry>&);
     bool readRules(const QVector<ports::ReminderEntry>& entries);

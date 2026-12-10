@@ -528,10 +528,18 @@ void ReminderController::invalidateProposal()
     if (proposalJob_) proposalJob_->stop.requestCancel();
 }
 
-void ReminderController::beginProposal(const QString& input)
+void ReminderController::beginProposal(const QString& input, const QDateTime& exactTime)
 {
     if (!dialog_ || !dialog_->isVisible() || !ready_ || !proposalAvailable() || proposalJob_ ||
         conversation_.isEmpty() || scope_.isEmpty()) return;
+    std::optional<qint64> explicitAt;
+    if (exactTime.isValid()) {
+        explicitAt = exactTime.toMSecsSinceEpoch();
+        if (*explicitAt <= QDateTime::currentMSecsSinceEpoch()) {
+            dialog_->status(tr("请选择未来的触发时间。"));
+            return;
+        }
+    }
     const auto work = std::make_shared<ProposalJob>();
     work->id = QUuid::createUuid().toString(QUuid::WithoutBraces);
     work->scope = scope_;
@@ -557,7 +565,7 @@ void ReminderController::beginProposal(const QString& input)
         }
         rows.append(description);
     }
-    if (!model_->admitReminderProposal(work->id, modelRoute_, input, rows, work->stop.token())) {
+    if (!model_->admitReminderProposal(work->id, modelRoute_, input, explicitAt, rows, work->stop.token())) {
         dialog_->status(tr("无法准备提醒提案。请缩短指令或在提醒列表中直接操作。"));
         return;
     }

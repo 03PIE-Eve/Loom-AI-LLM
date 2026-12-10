@@ -1,6 +1,7 @@
 #include "reminder_dialog.hpp"
 #include <QCheckBox>
 #include <QDateTime>
+#include <QDateTimeEdit>
 #include <QTimeZone>
 #include <QDialogButtonBox>
 #include <QFormLayout>
@@ -141,6 +142,18 @@ public:
         input->setObjectName("loomAiReminderProposalInput");
         input->setPlaceholderText(tr("说说要创建、查看、修改或取消的提醒"));
         layout->addWidget(input, 1);
+        useExactTime_ = new QCheckBox(tr("指定单次触发时间（UTC）"), this);
+        useExactTime_->setObjectName("loomAiReminderProposalUseExactTime");
+        layout->addWidget(useExactTime_);
+        exactTime_ = new QDateTimeEdit(this);
+        exactTime_->setObjectName("loomAiReminderProposalExactTime");
+        exactTime_->setAccessibleName(useExactTime_->text());
+        exactTime_->setTimeSpec(Qt::UTC);
+        exactTime_->setCalendarPopup(true);
+        exactTime_->setDisplayFormat("yyyy-MM-dd HH:mm:ss.zzz");
+        exactTime_->setDateTime(QDateTime::currentDateTimeUtc().addSecs(300));
+        exactTime_->hide();
+        layout->addWidget(exactTime_);
         auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, this);
         send = buttons->addButton(tr("发送给本机模型"), QDialogButtonBox::ActionRole);
         send->setObjectName("loomAiSendReminderProposal");
@@ -148,14 +161,17 @@ public:
         layout->addWidget(buttons);
         connect(buttons, &QDialogButtonBox::rejected, this, &QDialog::reject);
         connect(input, &QPlainTextEdit::textChanged, this, [this] { updateSend(); });
+        connect(useExactTime_, &QCheckBox::toggled, exactTime_, &QWidget::setVisible);
         updateSend();
     }
 
     void setDestination(const QString& model, const QString& endpoint)
     {
-        notice_->setText(tr("将你的指令及本会话提醒的标题与时间发送给本机模型 %1（%2）。更改提醒前会显示具体内容供确认。")
+        notice_->setText(tr("将你的指令、选填的触发时间及本会话提醒的标题与时间发送给本机模型 %1（%2）。更改提醒前会显示具体内容供确认。")
                          .arg(model, endpoint));
     }
+
+    QDateTime exactTime() const { return useExactTime_->isChecked() ? exactTime_->dateTime() : QDateTime{}; }
 
     QPlainTextEdit* input;
     QPushButton* send;
@@ -167,6 +183,8 @@ private:
         send->setEnabled(!text.isEmpty() && text.size() <= 4096);
     }
     QLabel* notice_;
+    QCheckBox* useExactTime_;
+    QDateTimeEdit* exactTime_;
 };
 
 ReminderDialog::ReminderDialog(QWidget* parent) : QDialog(parent)
@@ -346,8 +364,9 @@ void ReminderDialog::openProposalDialog()
     connect(dialog->send, &QPushButton::clicked, this, [this, dialog] {
         const auto input = dialog->input->toPlainText().trimmed();
         if (!proposal_->isEnabled() || input.isEmpty() || input.size() > 4096) return;
+        const auto exactTime = dialog->exactTime();
         dialog->accept();
-        emit proposalRequested(input);
+        emit proposalRequested(input, exactTime);
     });
     dialog->open();
 }

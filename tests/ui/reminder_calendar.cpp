@@ -193,7 +193,11 @@ void inspectProposals()
     check(!manage->isEnabled(), "pending request permitted another proposal");
     dialog.setProposalPending(false);
     QString request;
-    QObject::connect(&dialog, &ReminderDialog::proposalRequested, [&](const QString& value) { request = value; });
+    QDateTime requestedTime;
+    QObject::connect(&dialog, &ReminderDialog::proposalRequested, [&](const QString& value, const QDateTime& exactTime) {
+        request = value;
+        requestedTime = exactTime;
+    });
     manage->click();
     auto* composer = field<QDialog>(dialog, "loomAiReminderProposalDialog");
     const auto scope = field<QLabel>(*composer, "loomAiReminderProposalScope")->text();
@@ -204,14 +208,21 @@ void inspectProposals()
     const auto input = QStringLiteral("修改晚间提醒");
     field<QPlainTextEdit>(*composer, "loomAiReminderProposalInput")->setPlainText(input);
     send->click();
-    check(request == input && !composer->isVisible(), "proposal input was not submitted");
+    check(request == input && !requestedTime.isValid() && !composer->isVisible(), "proposal did not preserve optional timing");
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     dialog.status("Model unavailable");
     manage->click();
     composer = field<QDialog>(dialog, "loomAiReminderProposalDialog");
     check(field<QPlainTextEdit>(*composer, "loomAiReminderProposalInput")->toPlainText() == input,
           "model error cleared the proposal draft");
-    composer->reject();
+    auto* time = field<QDateTimeEdit>(*composer, "loomAiReminderProposalExactTime");
+    check(time->isHidden(), "optional reminder time picker was open by default");
+    field<QCheckBox>(*composer, "loomAiReminderProposalUseExactTime")->setChecked(true);
+    const auto exact = QDateTime::fromString("2031-05-12T14:15:16.123Z", Qt::ISODateWithMs);
+    time->setDateTime(exact);
+    field<QPushButton>(*composer, "loomAiSendReminderProposal")->click();
+    check(requestedTime.toUTC().toString(Qt::ISODateWithMs) == "2031-05-12T14:15:16.123Z",
+          "proposal altered the selected UTC instant");
     QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
 
     QVector<bool> decisions;

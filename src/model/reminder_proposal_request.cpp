@@ -54,15 +54,14 @@ bool decodeTiming(const QJsonObject& input, qint64 now, ReminderProposal& result
     if (result.kind != ReminderProposalKind::Create && result.kind != ReminderProposalKind::Update) return false;
     if (kind == "at" || kind == "after" || kind == "every") {
         if (!clock.isEmpty() || !zone.isEmpty() || !days.isEmpty() || !expression.isEmpty()) return false;
-        constexpr qint64 maxInstant = 253402300799999LL;
         if (kind == "at") {
             const auto first = instant(at);
-            if (seconds || !first || *first <= now || *first > maxInstant) return false;
+            if (seconds || !first || *first <= now || *first > maximumReminderInstant) return false;
             result.edit.timing = ReminderTiming{*first};
         } else {
             if (kind == "after" && result.kind != ReminderProposalKind::Create) return false;
             const qint64 delay = qint64(seconds) * 1000;
-            if (!at.isEmpty() || delay <= 0 || delay > maxInstant - now) return false;
+            if (!at.isEmpty() || delay <= 0 || delay > maximumReminderInstant - now) return false;
             if (kind == "every" && delay < minimumReminderIntervalMs) return false;
             result.edit.timing = ReminderTiming{now + delay, kind == "every" ? delay : 0};
         }
@@ -99,24 +98,6 @@ bool decodeTiming(const QJsonObject& input, qint64 now, ReminderProposal& result
 }
 }
 
-std::optional<qint64> explicitReminderInstant(const QString& input)
-{
-    // A date mentioned in the reminder body does not by itself specify when to deliver it.
-    static const QRegularExpression timestamp(QStringLiteral(
-        "(?:\\b(?:UTC instant|reminder time|scheduled at|scheduled for|due at)|提醒时间(?:设为|为|是)?)\\s*[:：=]?\\s*"
-        "(?<timestamp>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
-        "(?:\\.[0-9]{1,3})?(?:Z|[+-][0-9]{2}:[0-9]{2}))(?![A-Za-z0-9:+-])"),
-        QRegularExpression::CaseInsensitiveOption);
-    auto remaining = timestamp.globalMatch(input);
-    if (!remaining.hasNext()) return {};
-    const auto first = instant(remaining.next().captured("timestamp"));
-    if (!first) return {};
-    while (remaining.hasNext()) {
-        if (instant(remaining.next().captured("timestamp")) != first) return {};
-    }
-    return first;
-}
-
 QJsonObject reminderProposalSchema()
 {
     const QJsonObject string{{"type", "string"}}, integer{{"type", "integer"}};
@@ -140,7 +121,8 @@ QJsonObject reminderProposalSchema()
     }}};
 }
 
-std::optional<ports::ReminderProposal> decodeReminderProposal(const QString& response, qint64 now)
+std::optional<ports::ReminderProposal> decodeReminderProposal(const QString& response, qint64 now,
+                                                            std::optional<qint64> explicitAt)
 {
     if (response.size() > 8192 || now <= 0) return {};
     const auto object = QJsonDocument::fromJson(response.toUtf8()).object();
@@ -158,6 +140,7 @@ std::optional<ports::ReminderProposal> decodeReminderProposal(const QString& res
     else if (operation == "update") result.kind = ReminderProposalKind::Update;
     else if (operation == "cancel") result.kind = ReminderProposalKind::Cancel;
     else if (operation != "clarify") return {};
+    if (explicitAt && (result.kind == ReminderProposalKind::List || result.kind == ReminderProposalKind::Cancel)) return {};
     result.target = object.value("target").toString();
     static const QRegularExpression alias(QStringLiteral("^R[1-9][0-9]{0,2}$"));
     if (result.kind == ReminderProposalKind::List) {
@@ -174,8 +157,15 @@ std::optional<ports::ReminderProposal> decodeReminderProposal(const QString& res
 
     result.edit.title = object.value("title").toString().trimmed();
     result.edit.prompt = object.value("prompt").toString().trimmed();
-    if (!plainText(result.edit.title, 160) || !plainText(result.edit.prompt, 4096) ||
-        (object.contains("timing") && !decodeTiming(object.value("timing").toObject(), now, result))) return {};
+    if (!plainText(result.edit.title, 160) || !plainText(result.edit.prompt, 4096)) return {};
+    if (explicitAt) {
+        const auto kind = object.value("timing").toObject().value("kind").toString();
+        if (*explicitAt <= now || *explicitAt > maximumReminderInstant ||
+            (object.contains("timing") && kind != "at" && kind != "after" && kind != "keep")) return {};
+        result.edit.timing = ReminderTiming{*explicitAt};
+    } else if (object.contains("timing") && !decodeTiming(object.value("timing").toObject(), now, result)) {
+        return {};
+    }
     const bool hasEdit = !result.edit.title.isEmpty() || !result.edit.prompt.isEmpty() || result.edit.timing.has_value();
     switch (result.kind) {
     case ReminderProposalKind::Create:
