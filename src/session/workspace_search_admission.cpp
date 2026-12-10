@@ -1,6 +1,7 @@
 #include "workspace_search_admission.hpp"
 #include <QDir>
 #include <QObject>
+#include <QSet>
 #include <QUuid>
 #include <algorithm>
 #include <limits>
@@ -141,34 +142,39 @@ bool WorkspaceSearchAdmission::omitOptionalReadOffer() const
     return stage_ == Stage::Receipted && (!readAvailable() || !hasDiscoveredFiles());
 }
 
-bool WorkspaceSearchAdmission::beginModelCall(const QVector<ToolDescription>& tools, bool followup)
+bool WorkspaceSearchAdmission::canBeginModelCall(const QVector<ToolDescription>& tools, bool followup) const
 {
     if (!current()) return false;
     if (followup) {
-        if (stage_ == Stage::ReadReceipted) {
-            if (!tools.isEmpty()) return false;
-            stage_ = Stage::FinishingRead;
-            return true;
-        }
+        if (stage_ == Stage::ReadReceipted) return tools.isEmpty();
         if (stage_ != Stage::Receipted || tools.size() > 1) return false;
         if (!tools.isEmpty()) {
             const auto& readTool = tools.front();
             if (!readAvailable() || !hasDiscoveredFiles() || readTool.name != workspaceReadToolName ||
                 readTool.function.value("name") != workspaceReadToolName || readTool.generation.isEmpty()) return false;
-            readGeneration_ = readTool.generation;
         }
-        stage_ = Stage::FollowingUp;
         return true;
     }
     if (!generations_.isEmpty() || tools.isEmpty() || tools.size() > 3) return false;
-    QHash<QString, QString> generations;
+    QSet<QString> names;
     for (const auto& tool : tools) {
         const bool pattern = tool.name == workspaceGlobToolName || tool.name == workspaceRegexToolName;
         if ((tool.name != workspaceSearchToolName && (!pattern || !patternsAvailable())) ||
-            tool.generation.isEmpty() || tool.function.value("name") != tool.name || generations.contains(tool.name)) return false;
-        generations.insert(tool.name, tool.generation);
+            tool.generation.isEmpty() || tool.function.value("name") != tool.name || names.contains(tool.name)) return false;
+        names.insert(tool.name);
     }
-    generations_ = std::move(generations);
+    return true;
+}
+
+bool WorkspaceSearchAdmission::beginModelCall(const QVector<ToolDescription>& tools, bool followup)
+{
+    if (!canBeginModelCall(tools, followup)) return false;
+    if (followup) {
+        if (!tools.isEmpty()) readGeneration_ = tools.front().generation;
+        stage_ = stage_ == Stage::ReadReceipted ? Stage::FinishingRead : Stage::FollowingUp;
+    } else {
+        for (const auto& tool : tools) generations_.insert(tool.name, tool.generation);
+    }
     return true;
 }
 

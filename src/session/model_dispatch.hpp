@@ -2,6 +2,7 @@
 
 #include "skill_route.hpp"
 #include "workspace_search_admission.hpp"
+#include <loom_ai/agent_context.hpp>
 #include <loom_ai/conversation_goal.hpp>
 #include <loom_ai/reminder_proposal.hpp>
 #include <loom_ai/material_source.hpp>
@@ -15,14 +16,16 @@
 
 namespace loom_ai {
 
-class ModelDispatch final : public QObject, public ports::ModelPort, public ports::MaterialSourcePort, public ports::PlanningPort,
+class ModelDispatch final : public QObject, public ports::ModelPort, public ports::AgentContextPort, public ports::MaterialSourcePort, public ports::PlanningPort,
                             public ports::DelegatedReviewPort, public ports::SkillModelPort, public ports::SkillRoutingPort,
                             public ports::GoalModelPort, public ports::ReminderProposalModelPort, public ports::WorkspaceSearchAuthorizationPort,
                             public ports::WorkspaceQueryAuthorizationPort, public ports::WorkspaceReadAuthorizationPort {
 public:
     using Runner = std::function<ModelResult(const ModelRequest&, const Cancelled&, const TextDelta&)>;
+    using Meter = std::function<std::optional<ModelTokenBudget>(const ModelRequest&, const Cancelled&)>;
     explicit ModelDispatch(QObject* parent = nullptr);
     ModelDispatch(Runner runner, QObject* parent);
+    ModelDispatch(Runner runner, Meter meter, QObject* parent);
     ~ModelDispatch() override;
 
     struct WorkflowTask {
@@ -34,7 +37,7 @@ public:
     };
     void admit(const QString& runId, ModelRequest baseline, QVector<ports::Material> materials,
                QSet<QString> remotelyPermitted, plugin_runtime::CancellationToken stop, QString presetId = {}, WorkflowTask task = {},
-               std::function<bool()> skillAvailable = {}, SkillRoutingAdmission routing = {});
+               std::function<bool()> skillAvailable = {}, SkillRoutingAdmission routing = {}, bool agentContext = false);
     bool admitGoal(ports::GoalRoundId id, ModelConfig config, QString objective, QStringList previousReports,
                    plugin_runtime::CancellationToken stop);
     bool matchesGoalReply(const ports::GoalRoundId&, const ports::GoalRoundReply&) const;
@@ -50,6 +53,7 @@ public:
     std::optional<WorkspaceQuerySearchResult> workspaceQueryResult(const QString& runId) const;
     std::optional<ports::WorkspaceSearchArtifactKey> workspaceSearchArtifactKey(const QString& runId) const;
     void release(const QString& runId);
+    void invalidateContextMeasurements();
     ModelUsage usage(const QString& runId) const;
     bool matchesRoutedAnswer(const QString& runId, const ports::AgentReply&) const;
     bool approveMaterial(const QString& runId, const QString& actionId, bool allow);
@@ -73,6 +77,9 @@ public:
     void discard(const ports::WorkspaceReadAction&, const QString& ticket) override;
     ports::Task generate(ports::ModelStep step, ports::Delta delta,
                          std::shared_ptr<ports::ModelReply> output) override;
+    ports::Task measure(ports::ModelStep, int omittedPairs, std::shared_ptr<ports::AgentContextMeasurement>) override;
+    ports::Task generateMeasured(QString runId, QString preparedCall, plugin_runtime::CancellationToken,
+                                 ports::Delta, std::shared_ptr<ports::ModelReply>) override;
     ports::Task plan(const QString& runId, plugin_runtime::CancellationToken cancel, std::shared_ptr<ports::PlanReply>) override;
     ports::Task review(QString parentRunId, QString childId, plugin_runtime::CancellationToken cancel,
                        ports::Delta delta, std::shared_ptr<ports::AgentReply> output) override;

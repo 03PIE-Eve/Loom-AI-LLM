@@ -1,9 +1,14 @@
 cmake_minimum_required(VERSION 3.21)
 project(LoomAiInstalledIntegration LANGUAGES CXX)
 
+option(LOOM_AI_TEST_AGENT_CONTEXT "Verify installed Agent context measurement and measured generation" OFF)
 find_package(WorkbenchHost CONFIG REQUIRED)
 find_package(PluginRuntime CONFIG REQUIRED COMPONENTS Ui)
-find_package(LoomAiContracts 1.20 CONFIG REQUIRED)
+if(LOOM_AI_TEST_AGENT_CONTEXT)
+    find_package(LoomAiContracts 1.24 CONFIG REQUIRED)
+else()
+    find_package(LoomAiContracts 1.20 CONFIG REQUIRED)
+endif()
 find_package(Qt5 5.15.2 EXACT CONFIG REQUIRED COMPONENTS Widgets)
 include(CTest)
 
@@ -57,6 +62,10 @@ endforeach()
 
 add_executable(loom_ai_installed_test installed_ai.cpp installed_host.cpp installed_chat.cpp installed_files.cpp installed_skills.cpp installed_reminders.cpp installed_calendar.cpp installed_workspace_review.cpp installed_media.cpp installed_images.cpp installed_goals.cpp installed_workspace_search.cpp installed_workspace_query.cpp installed_read.cpp installed_auto_compaction.cpp installed_auto_title.cpp installed_indexed_history.cpp installed_session_catalog.cpp)
 target_sources(loom_ai_installed_test PRIVATE installed_session_order.cpp installed_directory_reference.cpp)
+if(LOOM_AI_TEST_AGENT_CONTEXT)
+    target_sources(loom_ai_installed_test PRIVATE installed_agent_context.cpp)
+    target_compile_definitions(loom_ai_installed_test PRIVATE LOOM_AI_TEST_AGENT_CONTEXT)
+endif()
 target_compile_features(loom_ai_installed_test PRIVATE cxx_std_17)
 target_compile_options(loom_ai_installed_test PRIVATE /utf-8 /permissive-)
 target_link_libraries(loom_ai_installed_test PRIVATE
@@ -93,7 +102,7 @@ if(BUILD_TESTING)
        LOOM_AI_TEST_SCHEDULED_WORKFLOW OR LOOM_AI_TEST_RECURRING_WORKFLOW OR LOOM_AI_TEST_IMAGE_ATTACHMENT OR
        LOOM_AI_TEST_REMINDER_MANAGEMENT OR LOOM_AI_TEST_AUTO_COMPACTION OR LOOM_AI_TEST_AUTO_TITLE OR
        LOOM_AI_TEST_INDEXED_HISTORY_SEARCH OR LOOM_AI_TEST_SESSION_CATALOG OR LOOM_AI_TEST_SESSION_ORDER OR
-       LOOM_AI_TEST_DIRECTORY_REFERENCE)
+       LOOM_AI_TEST_DIRECTORY_REFERENCE OR LOOM_AI_TEST_AGENT_CONTEXT)
         find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     endif()
     if(LOOM_AI_TEST_AUTO_COMPACTION)
@@ -135,6 +144,16 @@ if(BUILD_TESTING)
             $<TARGET_FILE:loom_ai_installed_test> "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}"
             "" "" "" "${CMAKE_BINARY_DIR}/artifacts")
         set_tests_properties(ai.installed_directory_reference PROPERTIES TIMEOUT 135)
+    endif()
+    if(LOOM_AI_TEST_AGENT_CONTEXT)
+        if(NOT EXISTS "${LOOM_AI_TEST_MATERIALS}")
+            message(FATAL_ERROR "Agent context acceptance requires LOOM_AI_TEST_MATERIALS")
+        endif()
+        add_test(NAME ai.installed_agent_context COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/agent_context_wire.py" $<TARGET_FILE:loom_ai_installed_test>
+            "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "" "" "${LOOM_AI_TEST_MATERIALS}"
+            "${CMAKE_BINARY_DIR}/artifacts")
+        set_tests_properties(ai.installed_agent_context PROPERTIES TIMEOUT 120)
     endif()
     if(LOOM_AI_TEST_IMAGE_ATTACHMENT)
         add_test(NAME ai.installed_image_attachment COMMAND "${Python3_EXECUTABLE}" -B

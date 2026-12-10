@@ -235,6 +235,13 @@ std::optional<QJsonArray> detail::serializeChatMessages(const ModelRequest& requ
     return messages;
 }
 
+QJsonObject detail::vllmPrompt(const ModelRequest& request, const QJsonArray& messages)
+{
+    QJsonObject payload{{"messages", messages}, {"model", request.config.model}};
+    if (!request.tools.isEmpty()) payload.insert("tools", request.tools);
+    return payload;
+}
+
 ModelResult runModel(const ModelRequest& input, const Cancelled& stopped, const TextDelta& delta)
 {
     const ModelRequest request = input;
@@ -243,9 +250,9 @@ ModelResult runModel(const ModelRequest& input, const Cancelled& stopped, const 
     const auto messages = detail::serializeChatMessages(request, error);
     if (!messages) return failure(error);
     if (request.config.provider == ModelProvider::Replay) return replay(request, stopped, delta);
-    QJsonObject payload{{"messages", *messages}, {"model", request.config.model}, {"stream", true},
-                        {"stream_options", QJsonObject{{"include_usage", true}}}};
-    if (!request.tools.isEmpty()) payload.insert("tools", request.tools);
+    auto payload = detail::vllmPrompt(request, *messages);
+    payload.insert("stream", true);
+    payload.insert("stream_options", QJsonObject{{"include_usage", true}});
     if (request.output == ModelOutput::Plan) {
         const QJsonObject step{{"type","object"}, {"additionalProperties",false}, {"required",QJsonArray{"text"}},
             {"properties",QJsonObject{{"text",QJsonObject{{"type","string"}}}}}};

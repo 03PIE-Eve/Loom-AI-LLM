@@ -83,4 +83,7 @@ std::optional<ModelRequest> conversationTitleRequest(const ModelConfig& config, 
 std::optional<QString> decodeConversationTitle(const QString& output);
 /** Measures the complete prompt on the approved local vLLM tokenizer, including an authorized current attachment. */
 std::optional<ModelTokenBudget> measureLocalContext(const ModelRequest& request, const Cancelled& cancelled);
+bool supportsAgentContext(const ModelConfig& config);
+/** Measures a fully assembled, already authorized Agent step using the same local vLLM prompt as generation. */
+std::optional<ModelTokenBudget> measureAgentContext(const ModelRequest& request, const Cancelled& cancelled);
 }

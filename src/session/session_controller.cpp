@@ -517,6 +517,7 @@ void SessionController::saveSettings(QString provider, QString model, QString en
     if (clearKey) error = clearModelCredential(url);
     else if (!key.isEmpty()) error = saveModelCredential(url, key);
     if (!error.isEmpty()) { showError(error); return; }
+    if (routeChanged || settings_.imageInputEnabled != images) model_->invalidateContextMeasurements();
     QSettings prefs(prefsFile(directory_), QSettings::IniFormat);
     prefs.setValue("provider", provider);
     prefs.setValue("model", model.trimmed());
@@ -1233,7 +1234,8 @@ void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> 
         }
     } else {
         model_->admit(id, baseline, run->acceptsMaterials ? materials : QVector<ports::Material>{},
-                      run->acceptsMaterials ? permitted : QSet<QString>{}, run->stop.token(), run->presetId, std::move(run->workflow), std::move(skillAvailable), std::move(run->routing));
+                      run->acceptsMaterials ? permitted : QSet<QString>{}, run->stop.token(), run->presetId,
+                      std::move(run->workflow), std::move(skillAvailable), std::move(run->routing), enhanced);
     }
     if (run->stop.token().isCancellationRequested()) {
         run->pending = pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Cancelled"));
@@ -1473,6 +1475,7 @@ void SessionController::attachAgent(pr::ServiceRef<ports::AgentPort> agent, pr::
 }
 void SessionController::detachAgent()
 {
+    if (agent_) model_->invalidateContextMeasurements();
     agent_.reset();
     for (const auto& run : runs_) if (run->input.mode == "agent") run->stop.requestCancel();
     render();
@@ -1597,6 +1600,7 @@ ports::Task SessionController::stop()
 {
     if (stopping_) return stopped_.task();
     stopping_ = true;
+    model_->invalidateContextMeasurements();
     cancelHistorySearch();
     cancelDirectoryCandidates();
     goalAgent_.detach();

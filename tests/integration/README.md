@@ -38,6 +38,10 @@ ctest --preset msvc-release --no-tests=error
 
 在上述 Files 配置上启用 `-DLOOM_AI_TEST_FILE_SEARCH=ON`，同时传入 `-DLOOM_AI_TEST_PRIOR_FILES=<旧版 Files 0.1.0 包>`。`LOOM_AI_TEST_FILES` 指向支持搜索的新包。运行 `ctest --preset msvc-release -R installed_file_search --no-tests=error`。用例先在旧版浏览器中选择目录并预览文件，在扩展管理器安装新版后重启同一个工作区，再分别搜索整个目录和选定子目录。测试打开具体命中行，在文件被替换后复核旧结果失效，再重新搜索、打开并将新文件加入本轮。回环端点逐字段核对发往本机 WSL vLLM 的唯一请求。定位与过期提示的截图分别在 `artifacts/search-scoped-line.png` 和 `artifacts/search-stale.png`。
 
+## Agent 上下文计量的安装验证
+
+使用已安装的 Contracts 1.24 SDK、LLM 和 Materials 插件包，启用 `-DLOOM_AI_TEST_AGENT_CONTEXT=ON` 后运行 `ctest --preset msvc-release -R '^ai\.installed_agent_context$' --no-tests=error`。用例通过测试 Agent 发起真实的回环请求和资料审批，逐字段比较 `/tokenize` 与生成所用的模型、消息和工具定义。测试覆盖旧问答省略、最近问答和本轮资料回执保留、满预算、无效或重复的凭据，以及不支持计量时的离线 `ModelPort` 回退。回复由本地合成端点提供。可用 `LOOM_AI_AGENT_CONTEXT_LLM_SHA256` 和 `LOOM_AI_AGENT_CONTEXT_MATERIALS_SHA256` 固定验收包摘要。
+
 ## 委派文字审阅的安装验证
 
 安装支持 `delegated-review` 的 LLM、Agent 和 Harness，在本目录的 CMake 配置中添加 `-DLOOM_AI_TEST_DELEGATED_REVIEW=ON -DLOOM_AI_TEST_LIVE_VLLM=ON`，然后执行 `ctest --preset msvc-release -R installed_delegated_review --no-tests=error`。此项默认关闭，旧版本的四包和五包组合可继续复测。
