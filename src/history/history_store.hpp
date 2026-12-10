@@ -93,6 +93,11 @@ struct HistoryEvent {
     bool planStepChecked = false;
 };
 
+struct HistoryDelegatedReview {
+    QString runId, childId, prompt, report, model;
+    bool copied = false;
+};
+
 enum class HistoryOutcome { Completed, Cancelled, Failed };
 enum class HistoryTurnScope { Transcript, OrdinaryContext };
 
@@ -249,6 +254,7 @@ public:
     void restoreFullHistory(const QString& conversationId);
     QVector<HistoryTurn> turns(const QString& conversationId, HistoryTurnScope scope = HistoryTurnScope::Transcript) const;
     QVector<HistoryEvent> eventsAfter(const QString& conversationId, qint64 cursor) const;
+    QVector<HistoryDelegatedReview> delegatedReviews(const QString& conversationId) const;
     std::optional<HistoryWorkspaceSearchRecord> workspaceSearchRecord(const QString& conversationId, const QString& runId) const;
     QString reminderScope() const;
     bool recordReminder(const QString& scope, const HistoryReminder& reminder);

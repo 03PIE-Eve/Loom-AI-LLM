@@ -57,6 +57,12 @@ def check_history(trial):
                            (run,)).fetchone()[0]
         if tools:
             raise AssertionError("detected a tool operation or material citation in delegated turn")
+        original = review[3].encode("utf-8")
+        if not original.endswith(b"\n"):
+            original += b"\n"
+        for name in ("delegated-child.md", "delegated-child-reopened.md"):
+            if (Path(trial) / name).read_bytes() != original:
+                raise AssertionError(f"{name} differs from the original stored child report")
 
 
 if __name__ == "__main__":
@@ -66,4 +72,4 @@ if __name__ == "__main__":
         if events != ["parent", "reviewer"]:
             raise AssertionError(f"unexpected model calls: {events}")
         check_history(trial)
-        print("One scoped child request, one public child lifecycle, report restored in LLM-only host.")
+        print("Two scoped requests, one public child lifecycle, child navigation and export verified in both hosts.")

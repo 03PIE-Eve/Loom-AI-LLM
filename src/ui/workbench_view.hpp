@@ -84,6 +84,7 @@ struct Message {
     QString workspaceSearch;
     bool hasWorkspaceSearchArtifact = false;
     QString imageName;
+    QString delegatedReviewChildId;
 };
 
 struct Approval {
@@ -121,6 +122,9 @@ public:
     void setHistorySearchResults(const QString& requestId, const QVector<HistorySearchHit>& hits, const QString& error = {});
     void revealHistoryHit(const QString& sessionId, const QString& runId, bool answer);
     void setTranscript(const QVector<Message>& messages, const QString& draft = {});
+    void showDelegatedReview(const QString& conversation, const QString& run, const QString& childId,
+                             const QString& prompt, const QString& report, const QString& model, bool copied);
+    void closeDelegatedReview();
     void setStreamingDraft(const QString& draft);
     void setRunState(bool running, bool stopping = false);
     void setModelSettings(const ModelSettings& settings);
@@ -206,6 +210,7 @@ Q_SIGNALS:
     void scheduledWorkflowConfirmRequested(const QString& conversation, const QString& id);
     void scheduledWorkflowCancelRequested(const QString& conversation, const QString& id);
     void workspaceReviewRequested(const QString& conversation, const QString& run);
+    void delegatedReviewRequested(const QString& conversation, const QString& run, const QString& childId);
     void workspaceSearchArtifactRequested(const QString& conversation, const QString& run);
     void workspaceRootRequested(const QString& workspace, const QString& path);
     void workspaceBrowserSelectionInvalidated();
@@ -268,6 +273,11 @@ private:
     void followEndAfterLayout();
     void showReference(const Reference& reference);
     void showReport(const Message& message);
+    void showMarkdownReport(QString markdown, QWidget* owner);
+    void openDelegatedReviewCatalog();
+    void updateDelegatedReviewActions();
+    void requestDelegatedReview(const QString& conversation, const QString& run, const QString& childId, QWidget* origin);
+    bool delegatedReviewCurrent(const QString& conversation, const QString& run, const QString& childId) const;
     void removeWorkspaceBrowser();
     void invalidateWorkspaceBrowserSelection();
     void showFiles();
@@ -307,6 +317,14 @@ private:
     QPushButton* openHistory_ = nullptr;
     QLabel* title_ = nullptr;
     QScrollArea* scroll_ = nullptr;
+    QPushButton* delegatedReviewsButton_ = nullptr;
+    QMenu* delegatedReviewsMenu_ = nullptr;
+    struct DelegatedReviewSelection {
+        QString conversation, run, childId;
+        QPointer<QWidget> origin;
+    };
+    std::optional<DelegatedReviewSelection> delegatedReview_;
+    QPointer<QDialog> delegatedReviewDialog_;
     QPushButton* summaryButton_ = nullptr;
     QPushButton* goalButton_ = nullptr;
     QPointer<QDialog> goalDialog_;

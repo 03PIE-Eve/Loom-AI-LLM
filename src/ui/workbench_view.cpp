@@ -81,6 +81,7 @@ bool sameTranscript(const QVector<Message>& previous, const QVector<Message>& ne
         if (a.kind != b.kind || a.text != b.text || a.detail != b.detail || a.runId != b.runId || a.retryTaskId != b.retryTaskId
             || a.workspaceReview != b.workspaceReview || a.workspaceSearch != b.workspaceSearch
             || a.hasWorkspaceSearchArtifact != b.hasWorkspaceSearchArtifact || a.imageName != b.imageName
+            || a.delegatedReviewChildId != b.delegatedReviewChildId
             || a.references.size() != b.references.size() || a.planSteps != b.planSteps) return false;
         for (int j = 0; j < a.references.size(); ++j) {
             if (a.references.at(j).label != b.references.at(j).label
@@ -89,6 +90,12 @@ bool sameTranscript(const QVector<Message>& previous, const QVector<Message>& ne
         }
     }
     return true;
+}
+
+bool hasDelegatedReview(const Message& message)
+{
+    return message.kind == Message::Kind::Assistant && !message.runId.isEmpty() &&
+           !message.delegatedReviewChildId.isEmpty() && !message.text.trimmed().isEmpty();
 }
 
 QString providerLabel(const QString& id)
@@ -148,7 +155,11 @@ void WorkbenchView::buildPage()
     navigation->addWidget(archived);
     auto filter = [this, search, archived] { emit catalogFilterRequested(search->text(), archived->isChecked()); };
     connect(search, &QLineEdit::textChanged, this, filter);
-    connect(archived, &QCheckBox::toggled, this, [this, filter] { closeHistorySearch(); filter(); });
+    connect(archived, &QCheckBox::toggled, this, [this, filter] {
+        closeHistorySearch();
+        closeDelegatedReview();
+        filter();
+    });
     sessions_ = new QListWidget(sidebar);
     sessions_->setObjectName(QStringLiteral("loomAiSessions"));
     sessions_->setAccessibleName(tr("会话历史"));
@@ -203,6 +214,14 @@ void WorkbenchView::buildPage()
     summaryButton_->hide();
     header->addWidget(summaryButton_);
     connect(summaryButton_, &QPushButton::clicked, this, [this] { emit contextSummaryOpenRequested(activeId_); });
+    delegatedReviewsButton_ = new QPushButton(tr("委派审阅"), main);
+    delegatedReviewsButton_->setObjectName(QStringLiteral("loomAiDelegatedReviews"));
+    delegatedReviewsButton_->setToolTip(tr("查看当前会话的委派审阅"));
+    delegatedReviewsButton_->hide();
+    delegatedReviewsMenu_ = new QMenu(delegatedReviewsButton_);
+    delegatedReviewsMenu_->setObjectName(QStringLiteral("loomAiDelegatedReviewCatalog"));
+    header->addWidget(delegatedReviewsButton_);
+    connect(delegatedReviewsButton_, &QPushButton::clicked, this, &WorkbenchView::openDelegatedReviewCatalog);
     auto* find = new QPushButton(tr("目录与查找"), main);
     find->setObjectName("loomAiFindToggle");
     find->setCheckable(true);
@@ -550,6 +569,8 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
     if (changed || scheduledWorkflowOwnerArchived_) dismissScheduledWorkflows();
     if (changed) {
         dismissWorkspaceSearchArtifact();
+        closeDelegatedReview();
+        updateDelegatedReviewActions();
         if (goalDialog_) goalDialog_->close();
         reviewTurn_->setChecked(false);
         reviewPane_->hide();
@@ -573,8 +594,12 @@ void WorkbenchView::setTranscript(const QVector<Message>& messages, const QStrin
     transcriptSession_ = activeId_;
     if (switched || !sameTranscript(messages_, messages)) {
         messages_ = messages;
+        delegatedReviewsMenu_->close();
+        if (delegatedReview_ && !delegatedReviewCurrent(delegatedReview_->conversation, delegatedReview_->run, delegatedReview_->childId))
+            closeDelegatedReview();
         validateContextSummarySource();
         renderMessages();
+        updateDelegatedReviewActions();
         composerMenu_->refreshIfOpen();
     }
     setStreamingDraft(draft);
@@ -612,9 +637,11 @@ void WorkbenchView::setHistoryRequired(bool required, bool canChoose)
     if (required) {
         dismissWorkspaceSearchArtifact();
         dismissScheduledWorkflows();
+        closeDelegatedReview();
     }
     historyRequired_ = required;
     historyChoiceAllowed_ = canChoose;
+    updateDelegatedReviewActions();
     updateControls();
 }
 
@@ -713,8 +740,12 @@ void WorkbenchView::showStatus(const QString& text)
 void WorkbenchView::setHistoryLoading(bool loading)
 {
     if (historyLoading_ == loading) return;
-    if (loading) dismissWorkspaceSearchArtifact();
+    if (loading) {
+        dismissWorkspaceSearchArtifact();
+        delegatedReviewsMenu_->close();
+    }
     historyLoading_ = loading;
+    updateDelegatedReviewActions();
     composerMenu_->refreshIfOpen();
     updateControls();
 }
@@ -1140,6 +1171,13 @@ TranscriptEntry WorkbenchView::addMessage(const Message& message, int index)
         connect(report, &QPushButton::clicked, this, [this, message] { showReport(message); });
         auto* actions = new QHBoxLayout;
         actions->addWidget(report);
+        if (hasDelegatedReview(message)) {
+            auto* review = new QPushButton(tr("查看委派审阅"), body);
+            review->setObjectName(QStringLiteral("loomAiOpenDelegatedReview"));
+            connect(review, &QPushButton::clicked, this, [this, review, conversation = activeId_, run = message.runId,
+                    childId = message.delegatedReviewChildId] { requestDelegatedReview(conversation, run, childId, review); });
+            actions->addWidget(review);
+        }
         if (!message.runId.isEmpty()) {
             auto* branch = new QPushButton(tr("从此处分支"), body);
             branch->setObjectName("loomAiBranch");
@@ -1204,6 +1242,108 @@ TranscriptEntry WorkbenchView::addMessage(const Message& message, int index)
     return entry;
 }
 
+bool WorkbenchView::delegatedReviewCurrent(const QString& conversation, const QString& run, const QString& childId) const
+{
+    return !historyRequired_ && !conversation.isEmpty() &&
+           activeId_ == conversation && transcriptSession_ == conversation &&
+           std::any_of(messages_.cbegin(), messages_.cend(), [&](const Message& message) {
+               return hasDelegatedReview(message) && message.runId == run && message.delegatedReviewChildId == childId;
+           });
+}
+
+void WorkbenchView::updateDelegatedReviewActions()
+{
+    const bool available = !historyRequired_ && !historyLoading_ && !activeId_.isEmpty() &&
+        transcriptSession_ == activeId_ && std::any_of(messages_.cbegin(), messages_.cend(), hasDelegatedReview);
+    delegatedReviewsButton_->setVisible(available);
+    for (auto* action : scroll_->findChildren<QPushButton*>(QStringLiteral("loomAiOpenDelegatedReview")))
+        action->setEnabled(available);
+}
+
+void WorkbenchView::openDelegatedReviewCatalog()
+{
+    if (!delegatedReviewsButton_->isVisible()) return;
+    delegatedReviewsMenu_->clear();
+    for (const auto& message : messages_) {
+        if (!hasDelegatedReview(message)) continue;
+        auto title = delegatedReviewsMenu_->fontMetrics().elidedText(message.text.simplified(), Qt::ElideRight, 340);
+        title.replace('&', QStringLiteral("&&"));
+        auto* action = delegatedReviewsMenu_->addAction(title);
+        connect(action, &QAction::triggered, this, [this, conversation = activeId_, run = message.runId,
+                childId = message.delegatedReviewChildId] {
+            requestDelegatedReview(conversation, run, childId, delegatedReviewsButton_);
+        });
+    }
+    if (!delegatedReviewsMenu_->isEmpty())
+        delegatedReviewsMenu_->popup(delegatedReviewsButton_->mapToGlobal(QPoint(0, delegatedReviewsButton_->height())));
+}
+
+void WorkbenchView::requestDelegatedReview(const QString& conversation, const QString& run, const QString& childId, QWidget* origin)
+{
+    if (historyLoading_ || !delegatedReviewCurrent(conversation, run, childId)) return;
+    closeDelegatedReview();
+    delegatedReview_ = DelegatedReviewSelection{conversation, run, childId, origin};
+    emit delegatedReviewRequested(conversation, run, childId);
+}
+
+void WorkbenchView::closeDelegatedReview()
+{
+    delegatedReviewsMenu_->close();
+    delegatedReview_.reset();
+    const auto dialog = delegatedReviewDialog_;
+    delegatedReviewDialog_.clear();
+    if (dialog) dialog->reject();
+}
+
+void WorkbenchView::showDelegatedReview(const QString& conversation, const QString& run, const QString& childId,
+                                       const QString& prompt, const QString& report, const QString& model, bool copied)
+{
+    if (historyLoading_ || !delegatedReview_ || delegatedReviewDialog_ || delegatedReview_->conversation != conversation ||
+        delegatedReview_->run != run || delegatedReview_->childId != childId ||
+        !delegatedReviewCurrent(conversation, run, childId) || prompt.trimmed().isEmpty() || report.trimmed().isEmpty()) return;
+
+    auto* dialog = new QDialog(this);
+    delegatedReviewDialog_ = dialog;
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->setObjectName(QStringLiteral("loomAiDelegatedReview"));
+    dialog->setWindowTitle(tr("委派文字审阅"));
+    dialog->resize(650, 510);
+    auto* box = new QVBoxLayout(dialog);
+    box->addWidget(plainLabel(tr("角色 · 文字审阅者    模型 · %1").arg(model.isEmpty() ? tr("未记录") : model), dialog));
+    if (copied) box->addWidget(plainLabel(tr("随分支复制的审阅记录"), dialog));
+    box->addWidget(plainLabel(tr("审阅任务"), dialog));
+    auto* input = new QPlainTextEdit(prompt, dialog);
+    input->setObjectName(QStringLiteral("loomAiDelegatedReviewPrompt"));
+    input->setAccessibleName(tr("审阅任务"));
+    input->setReadOnly(true);
+    input->setMaximumHeight(130);
+    box->addWidget(input);
+    box->addWidget(plainLabel(tr("审阅结果"), dialog));
+    auto* result = new LocalMarkdownBrowser(dialog);
+    result->setObjectName(QStringLiteral("loomAiDelegatedReviewReport"));
+    result->setAccessibleName(tr("审阅结果"));
+    result->showMarkdown(report);
+    box->addWidget(result, 1);
+    auto* actions = new QDialogButtonBox(dialog);
+    auto* exportReport = actions->addButton(tr("预览或导出 Markdown…"), QDialogButtonBox::ActionRole);
+    exportReport->setObjectName(QStringLiteral("loomAiExportDelegatedReview"));
+    connect(exportReport, &QPushButton::clicked, dialog, [this, dialog, report] { showMarkdownReport(report, dialog); });
+    auto* back = actions->addButton(tr("返回父会话"), QDialogButtonBox::RejectRole);
+    back->setObjectName(QStringLiteral("loomAiReturnFromDelegatedReview"));
+    connect(actions, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
+    box->addWidget(actions);
+    connect(dialog, &QDialog::finished, this, [this, dialog] {
+        if (delegatedReviewDialog_ != dialog || !delegatedReview_) return;
+        const auto origin = delegatedReview_->origin;
+        delegatedReviewDialog_.clear();
+        delegatedReview_.reset();
+        if (origin && origin->isVisible() && origin->isEnabled()) origin->setFocus();
+        else if (delegatedReviewsButton_->isVisible()) delegatedReviewsButton_->setFocus();
+        else prompt_->setFocus();
+    });
+    dialog->open();
+}
+
 void WorkbenchView::showReference(const Reference& reference)
 {
     auto* dialog = new QDialog(this);
@@ -1223,8 +1363,8 @@ void WorkbenchView::showReference(const Reference& reference)
 void WorkbenchView::showReport(const Message& message)
 {
     QString markdown = message.text;
-    if (!markdown.endsWith('\n')) markdown += '\n';
     if (!message.references.isEmpty()) {
+        if (!markdown.endsWith('\n')) markdown += '\n';
         markdown += QStringLiteral("\n## ") + tr("引用资料") + QStringLiteral("\n\n");
         for (const auto& ref : message.references) {
             // Indented literals preserve filenames as text even if they contain Markdown syntax.
@@ -1233,7 +1373,15 @@ void WorkbenchView::showReport(const Message& message)
             markdown += '\n';
         }
     }
-    auto* dialog = new QDialog(this);
+    showMarkdownReport(std::move(markdown), this);
+}
+
+void WorkbenchView::showMarkdownReport(QString markdown, QWidget* owner)
+{
+    if (!markdown.endsWith('\n')) markdown += '\n';
+    auto* dialog = new QDialog(owner);
+    if (auto* parentDialog = qobject_cast<QDialog*>(owner))
+        connect(parentDialog, &QDialog::finished, dialog, &QDialog::reject);
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setObjectName("loomAiReportPreview");
     dialog->setWindowTitle(tr("Markdown 报告"));
@@ -1260,7 +1408,9 @@ void WorkbenchView::showReport(const Message& message)
         picker->setNameFilter(tr("Markdown (*.md)"));
         picker->setDefaultSuffix("md");
         picker->selectFile(tr("回答.md"));
-        connect(picker, &QFileDialog::fileSelected, dialog, [status, markdown](const QString& path) {
+        connect(dialog, &QDialog::finished, picker, &QDialog::reject);
+        connect(picker, &QFileDialog::fileSelected, dialog, [dialog, status, markdown](const QString& path) {
+            if (!dialog->isVisible()) return;
             QSaveFile file(path);
             const auto bytes = markdown.toUtf8();
             if (!QFileInfo(path).isAbsolute() || !file.open(QIODevice::WriteOnly)
