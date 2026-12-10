@@ -96,7 +96,7 @@ def scenario(args, prior_agent, prior_harness):
             if intent == "list":
                 proposals[intent] = proposal("list", target=aliases[ORIGINAL], title=ORIGINAL, kind="at", at=AT)
             elif intent == "create":
-                proposals[intent] = proposal("create", title=PROPOSED, prompt="SYNTHETIC-PROPOSAL-64551", kind="at", at=AT)
+                proposals[intent] = proposal("create", title=PROPOSED, prompt="SYNTHETIC-PROPOSAL-64551", kind="after", seconds=12000)
             elif intent == "decline":
                 proposals[intent] = proposal("update", target=aliases[PROPOSED], title=DECLINED)
             elif intent == "update":

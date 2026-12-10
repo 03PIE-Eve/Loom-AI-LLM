@@ -99,6 +99,24 @@ bool decodeTiming(const QJsonObject& input, qint64 now, ReminderProposal& result
 }
 }
 
+std::optional<qint64> explicitReminderInstant(const QString& input)
+{
+    // A date mentioned in the reminder body does not by itself specify when to deliver it.
+    static const QRegularExpression timestamp(QStringLiteral(
+        "(?:\\b(?:UTC instant|reminder time|scheduled at|scheduled for|due at)|提醒时间(?:设为|为|是)?)\\s*[:：=]?\\s*"
+        "(?<timestamp>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+        "(?:\\.[0-9]{1,3})?(?:Z|[+-][0-9]{2}:[0-9]{2}))(?![A-Za-z0-9:+-])"),
+        QRegularExpression::CaseInsensitiveOption);
+    auto remaining = timestamp.globalMatch(input);
+    if (!remaining.hasNext()) return {};
+    const auto first = instant(remaining.next().captured("timestamp"));
+    if (!first) return {};
+    while (remaining.hasNext()) {
+        if (instant(remaining.next().captured("timestamp")) != first) return {};
+    }
+    return first;
+}
+
 QJsonObject reminderProposalSchema()
 {
     const QJsonObject string{{"type", "string"}}, integer{{"type", "integer"}};

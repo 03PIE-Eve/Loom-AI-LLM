@@ -67,6 +67,7 @@ struct Admission {
     std::optional<GoalRoundId> goal;
     std::optional<GoalRoundReply> goalReply;
     std::optional<ReminderProposal> reminderProposal;
+    std::optional<qint64> reminderExplicitAt;
     std::shared_ptr<WorkspaceSearchAdmission> workspaceSearch;
     ModelDispatch::WorkflowTask workflowTask;
     std::function<bool()> skillAvailable;
@@ -627,6 +628,7 @@ bool ModelDispatch::admitReminderProposal(const QString& id, ModelConfig config,
         stop.isCancellationRequested() || config.provider != ModelProvider::Vllm ||
         config.model.trimmed().isEmpty() || !isLocalModelEndpoint(config.endpoint) || input.trimmed().isEmpty() ||
         input.size() > 4096 || input.contains(QChar::Null)) return false;
+    const auto explicitAt = explicitReminderInstant(input);
     const QJsonObject data{{"request", std::move(input)}, {"utc_now", QDateTime::currentDateTimeUtc().toString(Qt::ISODate)},
                            {"local_zone", QString::fromUtf8(QTimeZone::systemTimeZoneId())}, {"reminders", reminders}};
     const auto encoded = QJsonDocument(data).toJson(QJsonDocument::Compact);
@@ -642,6 +644,7 @@ bool ModelDispatch::admitReminderProposal(const QString& id, ModelConfig config,
         "{\"operation\":\"list\"}\n"
         "{\"operation\":\"create\",\"title\":\"Review notes\",\"prompt\":\"Read the notes\",\"timing\":{\"kind\":\"at\",\"at\":\"2031-06-12T14:30:00Z\"}}\n"
         "An instant ending in Z is UTC. For at use only the exact ISO 8601 instant in at. No interval is needed.\n"
+        "Keep absolute times as absolute times. Only use after for an explicitly relative delay.\n"
         "{\"operation\":\"update\",\"target\":\"R1\",\"title\":\"New title\",\"prompt\":\"New reminder text\"}\n"
         "For update, use an empty string for each unchanged title or prompt. Copy the requested new reminder prompt into prompt. "
         "Omit timing when the user wants to keep it.\n"
@@ -651,6 +654,7 @@ bool ModelDispatch::admitReminderProposal(const QString& id, ModelConfig config,
         "For cron give a five-field expression and time_zone. Use local_zone when the calendar time zone is implicit. "
         "Ask for clarification only if required information is missing.")}, {"user", QString::fromUtf8(encoded)}};
     admission->stop = std::move(stop);
+    admission->reminderExplicitAt = explicitAt;
     state_->runs.insert(id, std::move(admission));
     return true;
 }
@@ -678,8 +682,15 @@ ports::Task ModelDispatch::evaluate(QString id, pr::CancellationToken stop, std:
     call->ownerStop = admission->stop;
     call->stepStop = std::move(stop);
     call->finalizeResult = [admission, output = std::move(output)](const ModelResult& result) {
-        const auto proposal = decodeReminderProposal(result.text, QDateTime::currentMSecsSinceEpoch());
+        const auto now = QDateTime::currentMSecsSinceEpoch();
+        auto proposal = decodeReminderProposal(result.text, now);
         if (!proposal) return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::AbiProtocol, "Invalid reminder proposal"));
+        if (proposal->kind == ReminderProposalKind::Create && admission->reminderExplicitAt &&
+            proposal->edit.timing && !proposal->edit.timing->calendar && !proposal->edit.timing->intervalMs) {
+            if (*admission->reminderExplicitAt <= now)
+                return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "The requested reminder time has passed"));
+            proposal->edit.timing->firstAtUtcMs = *admission->reminderExplicitAt;
+        }
         admission->reminderProposal = *proposal;
         *output = *proposal;
         return pr::Result<void>::success();
