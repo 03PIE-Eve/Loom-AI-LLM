@@ -98,6 +98,7 @@ struct ModelSettings {
     QString endpoint = QStringLiteral("http://127.0.0.1:8000/v1/chat/completions");
     bool hasApiKey = false;
     bool imageInputEnabled = false;
+    bool autoCompactContext = false;
 };
 
 struct PresetChoice {
@@ -190,7 +191,8 @@ Q_SIGNALS:
     void presetRequested(const QString& conversationId, const QString& presetId);
     void stopRequested();
     void modelSettingsRequested(const QString& provider, const QString& model,
-                                const QString& endpoint, const QString& apiKey, bool clearApiKey, bool imageInputEnabled);
+                                const QString& endpoint, const QString& apiKey, bool clearApiKey, bool imageInputEnabled,
+                                bool autoCompactContext);
     void approvalRequested(const QString& id, bool allow);
     void planStepCheckRequested(const QString& conversationId, const QString& runId, const QString& stepId, bool checked);
     void renameSessionRequested(const QString& id, const QString& title);

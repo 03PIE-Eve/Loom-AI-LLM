@@ -63,6 +63,11 @@ struct ModelResult {
     std::optional<TokenCounts> usage;
 };
 
+struct ModelTokenBudget {
+    int promptTokens;
+    int contextLimit;
+};
+
 using Cancelled = std::function<bool()>;
 using TextDelta = std::function<void(const QString&)>;
 
@@ -72,4 +77,6 @@ QString saveModelCredential(const QUrl& endpoint, const QString& apiKey);
 QString clearModelCredential(const QUrl& endpoint);
 bool hasModelCredential(const QUrl& endpoint);
 ModelResult runModel(const ModelRequest& request, const Cancelled& cancelled, const TextDelta& onDelta);
+/** Queries the tokenizer of the approved local vLLM route for a text-only prompt. */
+std::optional<ModelTokenBudget> measureLocalContext(const ModelRequest& request, const Cancelled& cancelled);
 }

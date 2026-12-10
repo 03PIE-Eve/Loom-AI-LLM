@@ -7,6 +7,7 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
+#include <QLabel>
 #include <QLineEdit>
 #include <QVBoxLayout>
 
@@ -47,21 +48,34 @@ void WorkbenchView::openModelSettings()
     images->setObjectName(QStringLiteral("loomAiEnableImageInput"));
     images->setToolTip(tr("启用后可在直接问答中选择 PNG 或 JPEG，发送前仍需确认。"));
     images->setChecked(modelSettings_.provider == QStringLiteral("vllm") && modelSettings_.imageInputEnabled);
+    auto* autoCompact = new QCheckBox(tr("自动压缩长对话上下文"), dialog);
+    autoCompact->setObjectName(QStringLiteral("loomAiAutoCompactContext"));
+    autoCompact->setChecked(modelSettings_.autoCompactContext && modelSettings_.provider == QStringLiteral("vllm") &&
+        endpoint->text() == modelSettings_.endpoint && modelId->text() == modelSettings_.model);
+    auto* compactionHelp = new QLabel(tr("适用于始终使用同一模型和地址的纯文本直接问答。对话文本会发送给当前本机 vLLM 计算 Token 数。"
+        "接近模型上限时，同一模型会将早期对话压缩成摘要。"), dialog);
+    compactionHelp->setWordWrap(true);
+    autoCompact->setAccessibleDescription(compactionHelp->text());
     fields->addRow(tr("提供方"), provider);
     fields->addRow(tr("模型 ID"), catalog);
     fields->addRow(tr("WSL vLLM 回环端点"), endpoint);
     fields->addRow(images);
+    fields->addRow(autoCompact);
+    fields->addRow(compactionHelp);
     fields->addRow(tr("API 密钥"), key);
     fields->addRow(clear);
     layout->addLayout(fields);
 
-    auto updateFields = [provider, catalog, modelId, endpoint, key, clear, images, saved = modelSettings_] {
+    auto updateFields = [provider, catalog, modelId, endpoint, key, clear, images, autoCompact, saved = modelSettings_] {
         const bool remote = provider->currentData() == QStringLiteral("vllm");
         const bool stored = remote && saved.hasApiKey && endpoint->text().trimmed() == saved.endpoint;
         const QUrl route(endpoint->text().trimmed(), QUrl::StrictMode);
+        const bool localModel = remote && !modelId->text().trimmed().isEmpty() && loom_ai::isLocalModelEndpoint(route);
         catalog->setSource(remote, route);
         endpoint->setEnabled(remote);
-        images->setEnabled(remote && !modelId->text().trimmed().isEmpty() && loom_ai::isLocalModelEndpoint(route));
+        images->setEnabled(localModel);
+        autoCompact->setEnabled(localModel && route.path(QUrl::FullyEncoded) == QStringLiteral("/v1/chat/completions"));
+        if (!autoCompact->isEnabled()) autoCompact->setChecked(false);
         key->setEnabled(remote && !clear->isChecked());
         key->setPlaceholderText(stored ? tr("已配置，留空保留") : tr("可选，服务启用鉴权时填写"));
         clear->setEnabled(stored);
@@ -70,38 +84,42 @@ void WorkbenchView::openModelSettings()
     connect(key, &QLineEdit::textChanged, catalog, &ModelCatalogPicker::invalidate);
     connect(clear, &QCheckBox::toggled, catalog, &ModelCatalogPicker::invalidate);
     connect(dialog, &QDialog::finished, catalog, &ModelCatalogPicker::invalidate);
-    connect(provider, QOverload<int>::of(&QComboBox::currentIndexChanged), dialog,
-        [images, updateFields](int) { images->setChecked(false); updateFields(); });
-    connect(modelId, &QLineEdit::textChanged, dialog, [images, updateFields] {
+    const auto resetCapabilities = [images, autoCompact, updateFields] {
         images->setChecked(false);
+        autoCompact->setChecked(false);
         updateFields();
-    });
+    };
+    connect(provider, QOverload<int>::of(&QComboBox::currentIndexChanged), dialog, resetCapabilities);
+    connect(modelId, &QLineEdit::textChanged, dialog, resetCapabilities);
     connect(clear, &QCheckBox::toggled, dialog, [key, updateFields](bool remove) {
         if (remove) key->clear();
         updateFields();
     });
-    connect(endpoint, &QLineEdit::textChanged, dialog, [key, clear, images, updateFields] {
+    connect(endpoint, &QLineEdit::textChanged, dialog, [key, clear, resetCapabilities] {
         clear->setChecked(false);
         key->clear();
-        images->setChecked(false);
-        updateFields();
+        resetCapabilities();
     });
     auto* actions = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, dialog);
     actions->setObjectName(QStringLiteral("loomAiModelActions"));
     layout->addWidget(actions);
     connect(actions, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
     connect(dialog, &QDialog::finished, key, [key](int) { key->clear(); });
-    connect(actions, &QDialogButtonBox::accepted, this, [this, dialog, provider, modelId, endpoint, key, clear, images] {
-        const auto id = provider->currentData().toString();
-        const bool remote = id == QStringLiteral("vllm");
-        auto credential = remote && !clear->isChecked() ? key->text() : QString{};
-        key->clear();
-        emit modelSettingsRequested(id, remote ? modelId->text().trimmed() : QString{},
-            remote ? endpoint->text().trimmed() : QString{}, credential, remote && clear->isChecked(),
-            images->isEnabled() && images->isChecked());
-        credential.fill(QChar{});
-        dialog->accept();
-    });
+    connect(actions, &QDialogButtonBox::accepted, this,
+        [this, dialog, provider, modelId, endpoint, key, clear, images, autoCompact] {
+            const auto id = provider->currentData().toString();
+            const bool remote = id == QStringLiteral("vllm");
+            const auto model = remote ? modelId->text().trimmed() : QString{};
+            const auto url = remote ? endpoint->text().trimmed() : QString{};
+            const bool clearCredential = remote && clear->isChecked();
+            auto credential = remote && !clearCredential ? key->text() : QString{};
+            const bool imageInputEnabled = images->isEnabled() && images->isChecked();
+            const bool autoCompactContext = autoCompact->isEnabled() && autoCompact->isChecked();
+            key->clear();
+            emit modelSettingsRequested(id, model, url, credential, clearCredential, imageInputEnabled, autoCompactContext);
+            credential.fill(QChar{});
+            dialog->accept();
+        });
     dialog->open();
 }
 

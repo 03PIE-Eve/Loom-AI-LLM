@@ -11,6 +11,7 @@
 #include <winhttp.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <memory>
 #include <string>
 
@@ -43,11 +44,14 @@ ModelResult errorMessage(const QString& message) { return {ModelStatus::Failed, 
 ModelResult cancelledResult() { return {ModelStatus::Cancelled, {}, {}, {}}; }
 
 // WinHTTP owns outstanding send/read buffers up to the session unload event.
-enum class RequestKind { Chat, Catalog };
+enum class RequestKind { Chat, Catalog, Tokenize };
 class Transfer {
 public:
     Transfer(RequestKind kind, QByteArray body, const Cancelled& stopped)
-        : kind_(kind), body_(std::move(body)), stopped_(stopped) {}
+        : kind_(kind), body_(std::move(body)), stopped_(stopped) {
+        if (kind_ == RequestKind::Tokenize)
+            deadline_ = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    }
     ~Transfer() {
         request_.reset();
         connection_.reset();
@@ -74,7 +78,7 @@ public:
         connection_.reset(WinHttpConnect(session_.get(), host.c_str(), static_cast<INTERNET_PORT>(endpoint.port(secure ? 443 : 80)), 0));
         if (!connection_) return GetLastError();
         const auto path = endpoint.path(QUrl::FullyEncoded).toStdWString();
-        request_.reset(WinHttpOpenRequest(connection_.get(), kind_ == RequestKind::Chat ? L"POST" : L"GET",
+        request_.reset(WinHttpOpenRequest(connection_.get(), kind_ == RequestKind::Catalog ? L"GET" : L"POST",
                                            path.c_str(), nullptr, WINHTTP_NO_REFERER,
                                            WINHTTP_DEFAULT_ACCEPT_TYPES, (secure ? WINHTTP_FLAG_SECURE : 0) | WINHTTP_FLAG_ESCAPE_DISABLE));
         if (!request_) return GetLastError();
@@ -91,6 +95,7 @@ public:
     DWORD start(const QByteArray& key, DWORD& status) {
         std::wstring headers = kind_ == RequestKind::Chat ? L"Content-Type: application/json\r\nAccept: text/event-stream"
                                                           : L"Accept: application/json";
+        if (kind_ == RequestKind::Tokenize) headers.append(L"\r\nContent-Type: application/json");
         if (!key.isEmpty()) {
             headers.append(L"\r\nAuthorization: Bearer ");
             headers.append(key.begin(), key.end());
@@ -117,6 +122,16 @@ public:
         return error;
     }
 
+    DWORD readBody(QByteArray& response, int limit) {
+        for (;;) {
+            QByteArray bytes;
+            if (const auto error = read(bytes)) return error;
+            if (bytes.isEmpty()) return ERROR_SUCCESS;
+            if (bytes.size() > limit - response.size()) return ERROR_INSUFFICIENT_BUFFER;
+            response += bytes;
+        }
+    }
+
 private:
     static void CALLBACK callback(HINTERNET, DWORD_PTR context, DWORD status, void* info, DWORD size) {
         auto* self = reinterpret_cast<Transfer*>(context);
@@ -130,7 +145,8 @@ private:
         if (!started) return GetLastError();
         for (;;) {
             if (stopped_ && stopped_()) return ERROR_CANCELLED;
-            const DWORD state = WaitForSingleObject(notify_.get(), stopped_ ? 30 : INFINITE);
+            if (deadline_ && std::chrono::steady_clock::now() >= *deadline_) return ERROR_WINHTTP_TIMEOUT;
+            const DWORD state = WaitForSingleObject(notify_.get(), stopped_ || deadline_ ? 30 : INFINITE);
             if (state == WAIT_OBJECT_0) return error_;
             if (state != WAIT_TIMEOUT) return GetLastError();
         }
@@ -139,6 +155,7 @@ private:
     RequestKind kind_;
     QByteArray body_;
     const Cancelled& stopped_;
+    std::optional<std::chrono::steady_clock::time_point> deadline_;
     InternetHandle session_{nullptr, WinHttpCloseHandle}, connection_{nullptr, WinHttpCloseHandle}, request_{nullptr, WinHttpCloseHandle};
     EventHandle notify_{nullptr, CloseHandle}, drained_{nullptr, CloseHandle};
     std::array<char, 16384> buffer_{};
@@ -226,6 +243,45 @@ ModelResult detail::streamVllm(const QUrl& endpoint, QByteArray body, const Canc
     return stream.result();
 }
 
+std::optional<ModelTokenBudget> measureLocalContext(const ModelRequest& request, const Cancelled& stopped)
+{
+    const auto& config = request.config;
+    if ((stopped && stopped()) || config.provider != ModelProvider::Vllm || config.model.trimmed().isEmpty() ||
+        !isLocalModelEndpoint(config.endpoint) || config.endpoint != request.approvedEndpoint ||
+        config.endpoint.path(QUrl::FullyEncoded) != "/v1/chat/completions" ||
+        (request.output != ModelOutput::Text && request.output != ModelOutput::ContextSummary) ||
+        request.messages.isEmpty() || request.messages.last().role != "user" || request.image ||
+        !request.materials.isEmpty() || !request.materialIds.isEmpty() || !request.tools.isEmpty())
+        return std::nullopt;
+
+    QJsonArray messages;
+    for (const auto& message : request.messages) {
+        if ((message.role != "user" && message.role != "assistant" && message.role != "system") ||
+            !message.toolCallId.isEmpty() || !message.toolCalls.isEmpty())
+            return std::nullopt;
+        messages.append(detail::chatMessage(message));
+    }
+    const QJsonObject payload{{"model", config.model}, {"messages", messages},
+                              {"add_generation_prompt", true}, {"return_token_strs", false}};
+    auto body = QJsonDocument(payload).toJson(QJsonDocument::Compact);
+    constexpr int maxBodyBytes = 1024 * 1024;
+    if (body.size() > maxBodyBytes) return std::nullopt;
+
+    auto endpoint = config.endpoint;
+    endpoint.setPath(QStringLiteral("/tokenize"));
+    Transfer transfer(RequestKind::Tokenize, std::move(body), stopped);
+    if (beginRequest(transfer, endpoint, config.endpoint, std::nullopt).status != ModelStatus::Completed)
+        return std::nullopt;
+
+    QByteArray response;
+    if (transfer.readBody(response, maxBodyBytes) || (stopped && stopped())) return std::nullopt;
+    const auto data = QJsonDocument::fromJson(response).object();
+    const auto count = data.value("count").toInt();
+    const auto limit = data.value("max_model_len").toInt();
+    if (count <= 0 || limit <= 0) return std::nullopt;
+    return ModelTokenBudget{count, limit};
+}
+
 QUrl modelCatalogEndpoint(const QUrl& chatEndpoint)
 {
     if (!isLocalModelEndpoint(chatEndpoint)) return {};
@@ -246,16 +302,11 @@ ModelCatalogResult discoverLocalModels(const QUrl& chatEndpoint, const std::opti
     const auto started = beginRequest(transfer, endpoint, chatEndpoint, keyOverride);
     if (started.status != ModelStatus::Completed) return {started.status, started.error, {}};
     QByteArray response;
-    for (;;) {
-        QByteArray bytes;
-        if (const auto error = transfer.read(bytes)) {
-            const auto failed = transferError(error);
-            return {failed.status, failed.error, {}};
-        }
-        if (bytes.isEmpty()) break;
-        if (response.size() + bytes.size() > 1024 * 1024)
+    if (const auto error = transfer.readBody(response, 1024 * 1024)) {
+        if (error == ERROR_INSUFFICIENT_BUFFER)
             return {ModelStatus::Failed, QStringLiteral("模型目录超过 1 MiB。"), {}};
-        response += bytes;
+        const auto failed = transferError(error);
+        return {failed.status, failed.error, {}};
     }
     if (stopped && stopped()) return {ModelStatus::Cancelled, {}, {}};
     const auto data = QJsonDocument::fromJson(response).object().value("data");
