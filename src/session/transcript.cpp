@@ -98,6 +98,10 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
             }
         }
         if (completed) {
+            if (turn.mode == "agent" && !turn.runId.isEmpty() && !turn.text.trimmed().isEmpty()) {
+                if (turn.presetId == "plan") answer.deliverable = ui::DeliverableKind::Plan;
+                else if (turn.presetId == "material-workflow") answer.deliverable = ui::DeliverableKind::MaterialSummary;
+            }
             answer.workspaceReview = workspaceReview;
             answer.delegatedReviewChildId = childByRun.value(turn.runId);
             result.append(std::move(answer));

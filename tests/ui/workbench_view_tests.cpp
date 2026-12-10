@@ -27,6 +27,8 @@
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
+#include <QScrollArea>
+#include <QScrollBar>
 #include <QToolButton>
 #include <QTemporaryDir>
 #include <QTextBrowser>
@@ -1272,6 +1274,149 @@ void delegatedReviewScope()
     require(!dialog && !view.findChild<QDialog*>("loomAiDelegatedReview"), "late review recreated a dismissed child");
 }
 
+void conversationDeliverablesFlow()
+{
+    WorkbenchView view;
+    view.resize(980, 660);
+    view.show();
+    view.activateWindow();
+    const QVector<WorkspaceSummary> workspaces{{"project", "Project"}, {"other", "Other"}};
+    const QVector<SessionSummary> sessions{{"first", "First"}, {"second", "Second"}};
+    view.setWorkspaces(workspaces, "project", false);
+    view.setSessions(sessions, "first");
+
+    Message ordinary{Message::Kind::Assistant, "# Plan-like ordinary reply"};
+    ordinary.runId = "ordinary";
+    view.setTranscript({ordinary}, "# Uncommitted report");
+    auto* button = item<QPushButton>(view, "loomAiDeliverables");
+    require(button->isHidden(), "ordinary answers and the streaming draft should not open the deliverables directory");
+
+    Message plan{Message::Kind::Assistant, "# Project steps"};
+    plan.runId = "plan-run";
+    plan.deliverable = DeliverableKind::Plan;
+    Message summary{Message::Kind::Assistant, "# Material findings", {}, {{"notes.md", "PRIVATE SNAPSHOT", "M123"}}};
+    summary.runId = "summary-run";
+    summary.deliverable = DeliverableKind::MaterialSummary;
+    Message question{Message::Kind::User, "Summarize the project notes"};
+    question.runId = summary.runId;
+    QVector<Message> transcript{ordinary};
+    for (int i = 0; i < 28; ++i) {
+        Message previous{Message::Kind::User, QStringLiteral("Earlier question %1").arg(i)};
+        previous.runId = QStringLiteral("previous-%1").arg(i);
+        transcript.append(previous);
+    }
+    transcript.append({plan, question, summary});
+    view.setTranscript(transcript);
+    for (int i = 0; i < 3; ++i) QApplication::processEvents();
+
+    auto openDirectory = [&] {
+        require(button->isVisible() && button->isEnabled(), "committed deliverables should make the directory available");
+        button->click();
+        return QPointer<QDialog>{item<QDialog>(view, "loomAiDeliverablesDialog")};
+    };
+    auto previewSelection = [](QDialog& directory) {
+        item<QPushButton>(directory, "loomAiPreviewDeliverable")->click();
+        return QPointer<QDialog>{item<QDialog>(directory, "loomAiReportPreview")};
+    };
+    auto requireClosed = [](const QPointer<QDialog>& directory, const QPointer<QDialog>& preview) {
+        require((!directory || !directory->isVisible()) && (!preview || !preview->isVisible()),
+                "old scope left the deliverables directory or preview open");
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    };
+
+    auto directory = openDirectory();
+    auto* list = item<QListWidget>(*directory, "loomAiDeliverableList");
+    require(list->count() == 2, "only the two typed deliverables should appear");
+    bool sawPlan = false;
+    for (int row = 0; row < list->count(); ++row) {
+        const auto* entry = list->item(row);
+        const auto run = entry->data(Qt::UserRole).toString();
+        if (run == summary.runId) {
+            require(entry->text().startsWith(QStringLiteral("资料摘要\n")), "material summary should have its own type label");
+            list->setCurrentRow(row);
+        } else {
+            require(run == plan.runId && entry->text().startsWith(QStringLiteral("计划\n")),
+                    "a Plan should have its own type label");
+            sawPlan = true;
+        }
+    }
+    require(sawPlan && list->currentItem() && list->currentItem()->data(Qt::UserRole).toString() == summary.runId,
+            "the directory should include both the Plan and the material summary");
+    auto preview = previewSelection(*directory);
+    const auto* report = preview->findChild<QTextBrowser*>();
+    require(report, "deliverable preview should contain the report");
+    const auto previewText = report->toPlainText();
+    require(previewText.contains("Material findings") && previewText.contains("notes.md") && previewText.contains("M123") &&
+            !previewText.contains("PRIVATE SNAPSHOT"), "preview should show the selected report and its public citation");
+
+    QTemporaryDir temp;
+    require(temp.isValid(), "temporary deliverable export directory");
+    const auto path = temp.filePath("summary.md");
+    item<QPushButton>(*preview, "loomAiExport")->click();
+    auto* picker = item<QFileDialog>(*preview, "loomAiExportPath");
+    require(QMetaObject::invokeMethod(picker, "fileSelected", Qt::DirectConnection, Q_ARG(QString, path)),
+            "deliverable preview should use the Markdown export picker");
+    picker->reject();
+    QFile saved(path);
+    require(saved.open(QIODevice::ReadOnly), "selected deliverable should export as Markdown");
+    const auto markdown = QString::fromUtf8(saved.readAll());
+    require(markdown.startsWith(summary.text) && markdown.contains("notes.md") && markdown.contains("M123") &&
+            !markdown.contains("PRIVATE SNAPSHOT"), "export should include the selected report and public citation metadata");
+    saved.close();
+    preview->reject();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+    auto* previewButton = item<QPushButton>(*directory, "loomAiPreviewDeliverable");
+    auto* revealButton = item<QPushButton>(*directory, "loomAiRevealDeliverable");
+    view.setHistoryLoading(true);
+    require(directory->isVisible() && !button->isEnabled() && !previewButton->isEnabled() && !revealButton->isEnabled(),
+            "same-session refresh should temporarily disable directory actions");
+    auto reordered = transcript;
+    reordered.move(reordered.size() - 3, reordered.size() - 1);
+    view.setTranscript(reordered);
+    view.setHistoryLoading(false);
+    require(previewButton->isEnabled() && revealButton->isEnabled(), "refreshed deliverables should be actionable again");
+    for (int i = 0; i < 3; ++i) QApplication::processEvents();
+    auto* scroll = item<QScrollArea>(view, "loomAiTranscriptScroll");
+    auto* scrollbar = scroll->verticalScrollBar();
+    require(scrollbar->maximum() > 0, "the original answer should require scrolling");
+    scrollbar->setValue(scrollbar->minimum());
+    revealButton->click();
+    requireClosed(directory, preview);
+    require(item<QPushButton>(view, "loomAiFindToggle")->isChecked() &&
+            item<QComboBox>(view, "loomAiOutline")->currentData().toString() == summary.runId,
+            "jump should select the original answer of the chosen deliverable");
+    QApplication::processEvents();
+    bool reportInView = false;
+    for (auto* body : scroll->findChildren<QTextBrowser*>()) {
+        if (!body->toPlainText().contains("Material findings")) continue;
+        const auto top = body->mapTo(scroll->viewport(), QPoint(0, 0));
+        reportInView = scroll->viewport()->rect().intersects(QRect(top, body->size()));
+        break;
+    }
+    require(reportInView, "jump should bring the original report into the transcript viewport");
+
+    directory = openDirectory();
+    preview = previewSelection(*directory);
+    view.setSessions(sessions, "second");
+    requireClosed(directory, preview);
+    require(button->isHidden(), "a new session should not expose the previous transcript's deliverables");
+    view.setSessions(sessions, "first");
+    view.setTranscript(transcript);
+
+    directory = openDirectory();
+    preview = previewSelection(*directory);
+    view.setWorkspaces(workspaces, "other", false);
+    requireClosed(directory, preview);
+    view.setWorkspaces(workspaces, "project", false);
+
+    directory = openDirectory();
+    preview = previewSelection(*directory);
+    view.setHistoryRequired(true);
+    requireClosed(directory, preview);
+    require(button->isHidden(), "replacing history should make the previous directory unavailable");
+}
+
 void recurringWorkflowCalendarFlow()
 {
     WorkbenchView view;
@@ -1424,6 +1569,7 @@ int main(int argc, char* argv[])
     coldSearchPreviewHandoff();
     workspaceSearchArtifactResults();
     delegatedReviewScope();
+    conversationDeliverablesFlow();
     scheduledWorkflowReviewFlow();
     recurringWorkflowCalendarFlow();
     std::cout << "workbench interactions passed\n";

@@ -1267,6 +1267,7 @@ ports::Task SessionController::stop()
     schedules_.stop();
     if (page_) {
         page_->closeDelegatedReview();
+        page_->closeDeliverables();
         page_->setFileScope({}, {}, false);
     }
     fileBrowser_.detach();

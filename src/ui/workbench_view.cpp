@@ -81,7 +81,7 @@ bool sameTranscript(const QVector<Message>& previous, const QVector<Message>& ne
         if (a.kind != b.kind || a.text != b.text || a.detail != b.detail || a.runId != b.runId || a.retryTaskId != b.retryTaskId
             || a.workspaceReview != b.workspaceReview || a.workspaceSearch != b.workspaceSearch
             || a.hasWorkspaceSearchArtifact != b.hasWorkspaceSearchArtifact || a.imageName != b.imageName
-            || a.delegatedReviewChildId != b.delegatedReviewChildId
+            || a.delegatedReviewChildId != b.delegatedReviewChildId || a.deliverable != b.deliverable
             || a.references.size() != b.references.size() || a.planSteps != b.planSteps) return false;
         for (int j = 0; j < a.references.size(); ++j) {
             if (a.references.at(j).label != b.references.at(j).label
@@ -158,6 +158,7 @@ void WorkbenchView::buildPage()
     connect(archived, &QCheckBox::toggled, this, [this, filter] {
         closeHistorySearch();
         closeDelegatedReview();
+        closeDeliverables();
         filter();
     });
     sessions_ = new QListWidget(sidebar);
@@ -222,6 +223,12 @@ void WorkbenchView::buildPage()
     delegatedReviewsMenu_->setObjectName(QStringLiteral("loomAiDelegatedReviewCatalog"));
     header->addWidget(delegatedReviewsButton_);
     connect(delegatedReviewsButton_, &QPushButton::clicked, this, &WorkbenchView::openDelegatedReviewCatalog);
+    deliverablesButton_ = new QPushButton(tr("交付物"), main);
+    deliverablesButton_->setObjectName(QStringLiteral("loomAiDeliverables"));
+    deliverablesButton_->setToolTip(tr("查看当前会话中的计划和资料摘要"));
+    deliverablesButton_->hide();
+    header->addWidget(deliverablesButton_);
+    connect(deliverablesButton_, &QPushButton::clicked, this, &WorkbenchView::openDeliverables);
     auto* find = new QPushButton(tr("目录与查找"), main);
     find->setObjectName("loomAiFindToggle");
     find->setCheckable(true);
@@ -570,7 +577,9 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
     if (changed) {
         dismissWorkspaceSearchArtifact();
         closeDelegatedReview();
+        closeDeliverables();
         updateDelegatedReviewActions();
+        updateDeliverables();
         if (goalDialog_) goalDialog_->close();
         reviewTurn_->setChecked(false);
         reviewPane_->hide();
@@ -600,6 +609,7 @@ void WorkbenchView::setTranscript(const QVector<Message>& messages, const QStrin
         validateContextSummarySource();
         renderMessages();
         updateDelegatedReviewActions();
+        updateDeliverables();
         composerMenu_->refreshIfOpen();
     }
     setStreamingDraft(draft);
@@ -634,14 +644,17 @@ void WorkbenchView::setRunState(bool running, bool stopping)
 
 void WorkbenchView::setHistoryRequired(bool required, bool canChoose)
 {
+    const bool changed = historyRequired_ != required;
     if (required) {
         dismissWorkspaceSearchArtifact();
         dismissScheduledWorkflows();
         closeDelegatedReview();
+        closeDeliverables();
     }
     historyRequired_ = required;
     historyChoiceAllowed_ = canChoose;
     updateDelegatedReviewActions();
+    if (changed) updateDeliverables();
     updateControls();
 }
 
@@ -746,6 +759,7 @@ void WorkbenchView::setHistoryLoading(bool loading)
     }
     historyLoading_ = loading;
     updateDelegatedReviewActions();
+    updateDeliverables();
     composerMenu_->refreshIfOpen();
     updateControls();
 }
@@ -1360,7 +1374,7 @@ void WorkbenchView::showReference(const Reference& reference)
     dialog->open();
 }
 
-void WorkbenchView::showReport(const Message& message)
+void WorkbenchView::showReport(const Message& message, QWidget* owner)
 {
     QString markdown = message.text;
     if (!message.references.isEmpty()) {
@@ -1373,7 +1387,7 @@ void WorkbenchView::showReport(const Message& message)
             markdown += '\n';
         }
     }
-    showMarkdownReport(std::move(markdown), this);
+    showMarkdownReport(std::move(markdown), owner ? owner : this);
 }
 
 void WorkbenchView::showMarkdownReport(QString markdown, QWidget* owner)

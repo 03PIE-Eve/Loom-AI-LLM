@@ -342,6 +342,8 @@ void exerciseLive(const Inputs& input, const QString& root)
         return control<QPushButton>(host, "loomAiStop")->isHidden()
             && answersWith(host, QStringLiteral("quartz")) == 1;
     }, "the isolated installed LLM did not receive the expected local vLLM response", 45000);
+    verify(!control<QPushButton>(host, "loomAiDeliverables")->isVisible(),
+           "ordinary direct chat showed a conversation deliverables catalog");
     host.capture(QDir(input.evidence).absoluteFilePath(QStringLiteral("vllm-llm-only.png")));
     host.close();
 }
@@ -478,6 +480,42 @@ int toolEvents(const InstalledHost& host, const QString& title)
     for (const auto* button : host.chat()->findChildren<QToolButton*>("loomAiToolProcess"))
         if (button->text() == title) ++count;
     return count;
+}
+
+QJsonObject inspectDeliverable(InstalledHost& host, const QString& kind, const QString& marker, const QString& path)
+{
+    auto* catalog = control<QPushButton>(host, "loomAiDeliverables");
+    until([&] { return catalog->isVisible() && catalog->isEnabled(); }, "the completed report was not listed");
+    catalog->click();
+    auto* dialog = control<QDialog>(host, "loomAiDeliverablesDialog");
+    auto* list = dialog->findChild<QListWidget*>("loomAiDeliverableList");
+    verify(dialog->isVisible() && list && list->count() == 1 && list->currentItem() &&
+           list->currentItem()->text().startsWith(kind + '\n'), "the catalog did not list just the expected report kind");
+    const auto run = list->currentItem()->data(Qt::UserRole).toString();
+    verify(!run.isEmpty(), "the deliverable has no original Run identity");
+    auto* preview = dialog->findChild<QPushButton*>("loomAiPreviewDeliverable");
+    verify(preview && preview->isEnabled(), "the selected deliverable has no preview action");
+    preview->click();
+    auto* report = dialog->findChild<QDialog*>("loomAiReportPreview");
+    auto* save = report ? report->findChild<QPushButton*>("loomAiExport") : nullptr;
+    verify(report && report->isVisible() && save, "the catalog did not open the report preview and export");
+    save->click();
+    auto* picker = report->findChild<QFileDialog*>("loomAiExportPath");
+    verify(picker && QMetaObject::invokeMethod(picker, "fileSelected", Q_ARG(QString, path)),
+           "the deliverable could not be exported to the isolated test directory");
+    picker->reject();
+    report->reject();
+    QFile exportFile(path);
+    verify(exportFile.open(QIODevice::ReadOnly), "the deliverable export file was not written");
+    const auto markdown = QString::fromUtf8(exportFile.readAll());
+    verify(markdown.contains(marker, Qt::CaseInsensitive), "exported Markdown did not contain the original deliverable");
+    auto* reveal = dialog->findChild<QPushButton*>("loomAiRevealDeliverable");
+    verify(reveal && reveal->isEnabled(), "the selected deliverable has no original turn action");
+    reveal->click();
+    const auto* outline = control<QComboBox>(host, "loomAiOutline");
+    verify(!dialog->isVisible() && outline->isVisible() && outline->currentData().toString() == run,
+           "reveal did not close the catalog and select the original answer");
+    return {{"run", run}, {"markdown", markdown}};
 }
 
 void verifyDelegatedReviewNavigation(InstalledHost& host, const QDir& trial, const QDir& evidence, bool reopen)
@@ -750,6 +788,11 @@ void exerciseScheduledWorkflow(const Inputs& input, const QString& root, const Q
         verify(report != nullptr, "scheduled answer left no report");
         control<QScrollArea>(host, "loomAiTranscriptScroll")->ensureWidgetVisible(report, 0, 10);
         host.capture(QDir(input.evidence).filePath(delivery ? "scheduled-workflow-delivered.png" : "scheduled-workflow-reopened.png"));
+        verify(answersWith(host, QStringLiteral("UNRELATED_OLD_ANSWER")) == 1,
+               "the scheduled report conversation did not render the earlier ordinary answer");
+        const auto catalog = inspectDeliverable(host, QStringLiteral("资料摘要"), QStringLiteral("91468253071"),
+                                               trial.filePath(phase + "-deliverable.md"));
+        writeFixtureFile(trial, phase + "-deliverable.json", QJsonDocument(catalog).toJson(QJsonDocument::Compact));
         if (!delivery) {
             QElapsedTimer passive;
             passive.start();
@@ -1033,21 +1076,31 @@ void exerciseLivePlan(const Inputs& input, const QString& root)
         return steps.first()->isChecked() && control<QLabel>(host, "loomAiPlanProgress")->text()
             .contains(QStringLiteral("1 / %1").arg(steps.size()));
     }, "the installed checklist did not display the saved checked step");
-    const auto completed = capturePlan(host, QDir(input.evidence).absoluteFilePath(QStringLiteral("vllm-plan-completed.png")));
+    auto completed = capturePlan(host, QDir(input.evidence).absoluteFilePath(QStringLiteral("vllm-plan-completed.png")));
+    completed.insert("catalog", inspectDeliverable(host, QStringLiteral("计划"), QStringLiteral("kettle"),
+                                                   trial.filePath("plan-deliverable.md")));
     writeFixtureFile(trial, QStringLiteral("plan-proof.json"), QJsonDocument(completed).toJson(QJsonDocument::Compact));
+    host.remove(agent);
+    host.remove(harness);
+    host.remove(materials);
+    waitForDirectOnly(host);
     host.close();
 }
 
 void exercisePlanReopen(const Inputs& input, const QString& root)
 {
-    InstalledHost host(input.runtime, QDir(root).absoluteFilePath(QStringLiteral("workspace")));
+    const QDir trial(root);
+    InstalledHost host(input.runtime, trial.absoluteFilePath(QStringLiteral("workspace")));
     host.showChat();
+    waitForDirectOnly(host);
     awaitPlan(host);
-    QFile checkpoint(QDir(root).absoluteFilePath(QStringLiteral("plan-proof.json")));
+    QFile checkpoint(trial.absoluteFilePath(QStringLiteral("plan-proof.json")));
     verify(checkpoint.open(QIODevice::ReadOnly), "the original plan evidence is unavailable");
     const auto expected = QJsonDocument::fromJson(checkpoint.readAll()).object();
-    const auto reopened = capturePlan(host, QDir(input.evidence).absoluteFilePath(QStringLiteral("vllm-plan-reopened.png")));
-    verify(reopened == expected, "the reopened checklist or Markdown report differs from the completed plan");
+    auto reopened = capturePlan(host, QDir(input.evidence).absoluteFilePath(QStringLiteral("vllm-plan-reopened.png")));
+    reopened.insert("catalog", inspectDeliverable(host, QStringLiteral("计划"), QStringLiteral("kettle"),
+                                                  trial.filePath("plan-deliverable-reopened.md")));
+    verify(reopened == expected, "the LLM-only host changed the reopened checklist, report, or catalog");
     host.close();
 }
 
