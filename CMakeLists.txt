@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.21)
-project(LoomAiLlm VERSION 0.20.1 LANGUAGES C CXX)
+project(LoomAiLlm VERSION 0.20.2 LANGUAGES C CXX)
 if(MSVC AND PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX)
     set(CMAKE_CL_SHOWINCLUDES_PREFIX "${PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX}")
 endif()
@@ -29,4 +29,15 @@ endif()
 plugin_runtime_add_qt_ui_plugin(loom_ai_llm SOURCE src/plugin.cpp
     MODULE_ID org.loom.ai.llm PLUGIN_ID loom.ai.llm MODULE_VERSION ${PROJECT_VERSION})
 target_link_libraries(loom_ai_llm PRIVATE loom_ai_session)
-plugin_runtime_add_extension_package(loom_ai_llm PACKAGE_JSON package.json README README.md)
+include("${PluginRuntime_DIR}/WorkbenchHostReleaseContract.cmake")
+include("${PluginRuntime_DIR}/PluginRuntimeExtensionRelease.cmake")
+set(release_package "${CMAKE_CURRENT_BINARY_DIR}/loom_ai_llm.pluginpkg")
+set(package_writer "${PluginRuntime_DIR}/WriteExtensionPackage.cmake")
+set(package_metadata "${CMAKE_CURRENT_SOURCE_DIR}/package.json")
+set(package_readme "${CMAKE_CURRENT_SOURCE_DIR}/README.md")
+add_custom_command(OUTPUT "${release_package}"
+    COMMAND "${CMAKE_COMMAND}" "-DLIBRARY=$<TARGET_FILE:loom_ai_llm>" "-DPACKAGE_JSON=${package_metadata}"
+        "-DREADME=${package_readme}" "-DWORKBENCH_VERSION=${WorkbenchHost_VERSION}"
+        "-DWORKBENCH_CONTRACT=${WorkbenchHost_BUNDLE_CONTRACT}" "-DOUTPUT=${release_package}" -P "${package_writer}"
+    DEPENDS loom_ai_llm "${package_metadata}" "${package_readme}" "${package_writer}" VERBATIM)
+plugin_runtime_add_extension_release(loom_ai_llm_package PACKAGE "${release_package}")

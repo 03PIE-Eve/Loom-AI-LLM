@@ -6,5 +6,10 @@
   "categories": [
     "Workspace"
   ],
-  "description": "Multi-turn AI conversations, model settings and session history."
+  "description": "Multi-turn AI conversations, model settings and session history.",
+  "repository": "https://github.com/03PIE-Eve/Loom-AI-LLM",
+  "updateSource": {
+    "repository": "https://github.com/03PIE-Eve/Loom-AI-LLM",
+    "repositoryId": 1489708266
+  }
 }
