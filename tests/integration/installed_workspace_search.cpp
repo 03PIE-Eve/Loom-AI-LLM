@@ -11,6 +11,7 @@
 #include <QJsonDocument>
 #include <QLabel>
 #include <QListWidget>
+#include <QTreeWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QSaveFile>
@@ -225,7 +226,7 @@ void seedAgentWorkspaceSearch(InstalledHost& host)
 void exerciseAgentWorkspaceSearch(InstalledHost& host, const QString& path, const QString& evidence, const QString& phase)
 {
     const QDir trial(path);
-    auto* sessions = control<QListWidget>(host, "loomAiSessions");
+    auto* sessions = control<QTreeWidget>(host, "loomAiSessions");
     if (phase == "legacy-agent-workspace-search") {
         until([&] { return host.published<AgentPresetPort>(agentPresetsKey) &&
                            control<QComboBox>(host, "loomAiAgentPreset")->findData("analysis") >= 0; },
@@ -267,8 +268,8 @@ void exerciseAgentWorkspaceSearch(InstalledHost& host, const QString& path, cons
     }
 
     selectInstalledWorkspace(host, workspace);
-    until([&] { return sessions->count() == 1; }, "cold reopen did not retain the workspace conversation");
-    sessions->setCurrentRow(0);
+    until([&] { return sessions->topLevelItemCount() == 1; }, "cold reopen did not retain the workspace conversation");
+    sessions->setCurrentItem(sessions->topLevelItem(0));
     until([&] { return answersWith(host, code) == 1; }, "cold reopen lost the approved search answer");
     openResult(host);
     expectPreview(host);
@@ -341,10 +342,10 @@ void exerciseAgentWorkspaceQuery(InstalledHost& host, const QString& path, const
         return;
     }
 
-    auto* sessions = control<QListWidget>(host, "loomAiSessions");
+    auto* sessions = control<QTreeWidget>(host, "loomAiSessions");
     selectInstalledWorkspace(host, workspace);
-    until([&] { return sessions->count() == 1; }, "cold reopen did not retain the pattern query conversation");
-    sessions->setCurrentRow(0);
+    until([&] { return sessions->topLevelItemCount() == 1; }, "cold reopen did not retain the pattern query conversation");
+    sessions->setCurrentItem(sessions->topLevelItem(0));
     until([&] { return answersWith(host, patternPath) >= 1 && answersWith(host, patternCode) == 1 && resultCards() == 2; },
           "cold reopen lost an approved pattern search result");
     openPatternResult(host, WorkspaceQueryKind::Glob);

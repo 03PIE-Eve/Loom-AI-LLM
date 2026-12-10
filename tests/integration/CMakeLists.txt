@@ -13,6 +13,7 @@ option(LOOM_AI_TEST_LIVE_VLLM "Run installed chat, tools, planning, and context 
 option(LOOM_AI_TEST_AUTO_COMPACTION "Verify automatic direct-chat compaction against an isolated 4K endpoint" OFF)
 option(LOOM_AI_TEST_AUTO_TITLE "Verify first-turn local model titles in an installed standalone LLM" OFF)
 option(LOOM_AI_TEST_INDEXED_HISTORY_SEARCH "Verify optional local history indexing in an installed standalone LLM" OFF)
+option(LOOM_AI_TEST_SESSION_CATALOG "Verify session catalog views in an installed standalone LLM" OFF)
 option(LOOM_AI_TEST_DELEGATED_REVIEW "Verify installed delegated-review providers and cold report recovery" OFF)
 option(LOOM_AI_TEST_SKILLS "Verify installed Wuwe skills, command activation and current-text model scope" OFF)
 option(LOOM_AI_TEST_SKILL_ROUTING "Verify live model skill selection, activation and direct responses" OFF)
@@ -52,7 +53,7 @@ foreach(module_lib IN ITEMS qt native requests abi)
         PATHS "${LOOM_AI_TEST_MODULE_BUILD}/src/module" NO_DEFAULT_PATH REQUIRED)
 endforeach()
 
-add_executable(loom_ai_installed_test installed_ai.cpp installed_host.cpp installed_chat.cpp installed_files.cpp installed_skills.cpp installed_reminders.cpp installed_calendar.cpp installed_workspace_review.cpp installed_media.cpp installed_images.cpp installed_goals.cpp installed_workspace_search.cpp installed_workspace_query.cpp installed_read.cpp installed_auto_compaction.cpp installed_auto_title.cpp installed_indexed_history.cpp)
+add_executable(loom_ai_installed_test installed_ai.cpp installed_host.cpp installed_chat.cpp installed_files.cpp installed_skills.cpp installed_reminders.cpp installed_calendar.cpp installed_workspace_review.cpp installed_media.cpp installed_images.cpp installed_goals.cpp installed_workspace_search.cpp installed_workspace_query.cpp installed_read.cpp installed_auto_compaction.cpp installed_auto_title.cpp installed_indexed_history.cpp installed_session_catalog.cpp)
 target_compile_features(loom_ai_installed_test PRIVATE cxx_std_17)
 target_compile_options(loom_ai_installed_test PRIVATE /utf-8 /permissive-)
 target_link_libraries(loom_ai_installed_test PRIVATE
@@ -87,7 +88,8 @@ if(BUILD_TESTING)
     endif()
     if(LOOM_AI_TEST_LIVE_VLLM OR LOOM_AI_TEST_REMINDERS OR LOOM_AI_TEST_CALENDAR OR LOOM_AI_TEST_WORKSPACE_QUERY OR
        LOOM_AI_TEST_SCHEDULED_WORKFLOW OR LOOM_AI_TEST_RECURRING_WORKFLOW OR LOOM_AI_TEST_IMAGE_ATTACHMENT OR
-       LOOM_AI_TEST_REMINDER_MANAGEMENT OR LOOM_AI_TEST_AUTO_COMPACTION OR LOOM_AI_TEST_AUTO_TITLE OR LOOM_AI_TEST_INDEXED_HISTORY_SEARCH)
+       LOOM_AI_TEST_REMINDER_MANAGEMENT OR LOOM_AI_TEST_AUTO_COMPACTION OR LOOM_AI_TEST_AUTO_TITLE OR
+       LOOM_AI_TEST_INDEXED_HISTORY_SEARCH OR LOOM_AI_TEST_SESSION_CATALOG)
         find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     endif()
     if(LOOM_AI_TEST_AUTO_COMPACTION)
@@ -107,6 +109,12 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/indexed_history.py" $<TARGET_FILE:loom_ai_installed_test>
             "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "" "" "" "${CMAKE_BINARY_DIR}/artifacts")
         set_tests_properties(ai.installed_indexed_history_search PROPERTIES TIMEOUT 165)
+    endif()
+    if(LOOM_AI_TEST_SESSION_CATALOG)
+        add_test(NAME ai.installed_session_catalog COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/session_catalog.py" $<TARGET_FILE:loom_ai_installed_test>
+            "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "" "" "" "${CMAKE_BINARY_DIR}/artifacts")
+        set_tests_properties(ai.installed_session_catalog PROPERTIES TIMEOUT 165)
     endif()
     if(LOOM_AI_TEST_IMAGE_ATTACHMENT)
         add_test(NAME ai.installed_image_attachment COMMAND "${Python3_EXECUTABLE}" -B

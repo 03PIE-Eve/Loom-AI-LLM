@@ -26,9 +26,7 @@
 #include <QImage>
 #include <QImageReader>
 #include <QLabel>
-#include <QInputDialog>
 #include <QLineEdit>
-#include <QListWidget>
 #include <QMenu>
 #include <QPlainTextEdit>
 #include <QPixmap>
@@ -43,6 +41,7 @@
 #include <QTextDocument>
 #include <QTimer>
 #include <QToolButton>
+#include <QTreeWidget>
 #include <QUrl>
 #include <QUuid>
 #include <QVBoxLayout>
@@ -146,8 +145,8 @@ void WorkbenchView::buildPage()
     setStyleSheet(QStringLiteral(
         "QWidget#loomAiWorkbench { background: palette(base); }"
         "QFrame#loomAiSidebar { background: palette(window); border-right: 1px solid palette(mid); }"
-        "QListWidget#loomAiSessions { background: transparent; border: 0; outline: 0; }"
-        "QListWidget#loomAiSessions::item { padding: 7px 6px; }"
+        "QTreeWidget#loomAiSessions { background: transparent; border: 0; outline: 0; }"
+        "QTreeWidget#loomAiSessions::item { padding: 7px 6px; }"
         "QLabel#loomAiTitle { font-weight: 600; }"
         "QFrame#loomAiComposer, QFrame#loomAiApproval { border: 1px solid palette(mid);"
         " border-radius: 10px; background: palette(base); }"
@@ -180,7 +179,10 @@ void WorkbenchView::buildPage()
     auto* archived = archivedSessions_ = new QCheckBox(tr("已归档"), sidebar);
     archived->setObjectName("loomAiCatalogArchived");
     navigation->addWidget(archived);
-    auto filter = [this, search, archived] { emit catalogFilterRequested(search->text(), archived->isChecked()); };
+    auto filter = [this, search, archived] {
+        sessionCatalogDirty_ = true;
+        emit catalogFilterRequested(search->text(), archived->isChecked());
+    };
     connect(search, &QLineEdit::textChanged, this, filter);
     connect(archived, &QCheckBox::toggled, this, [this, filter] {
         closeHistorySearch();
@@ -190,22 +192,7 @@ void WorkbenchView::buildPage()
         closeConversationStatistics();
         filter();
     });
-    sessions_ = new QListWidget(sidebar);
-    sessions_->setObjectName(QStringLiteral("loomAiSessions"));
-    sessions_->setAccessibleName(tr("会话历史"));
-    sessions_->setContextMenuPolicy(Qt::CustomContextMenu);
-    connect(sessions_, &QWidget::customContextMenuRequested, this, &WorkbenchView::sessionMenu);
-    navigation->addWidget(sessions_, 1);
-    connect(search, &QLineEdit::returnPressed, this, [this, search, archived] {
-        if (historyLoading_) return;
-        for (int i = 0; i < sessions_->count(); ++i) {
-            auto* result = sessions_->item(i);
-            if (archived->isChecked() != result->data(Qt::UserRole + 3).toBool()
-                || !result->data(Qt::UserRole + 1).toString().contains(search->text(), Qt::CaseInsensitive)) continue;
-            emit sessionRequested(result->data(Qt::UserRole).toString());
-            return;
-        }
-    });
+    buildSessionCatalog(*navigation, sidebar);
     openHistory_ = new QPushButton(tr("打开任务历史…"), sidebar);
     openHistory_->setObjectName(QStringLiteral("loomAiOpenHistory"));
     navigation->addWidget(openHistory_);
@@ -330,43 +317,6 @@ void WorkbenchView::buildPage()
     connect(toggle, &QPushButton::toggled, sidebar, &QFrame::setVisible);
     connect(newSession_, &QPushButton::clicked, this, &WorkbenchView::newSessionRequested);
     connect(openHistory_, &QPushButton::clicked, this, &WorkbenchView::openHistoryRequested);
-    connect(sessions_, &QListWidget::currentItemChanged, this, [this](QListWidgetItem* item) {
-        if (item) emit sessionRequested(item->data(Qt::UserRole).toString());
-    });
-}
-
-void WorkbenchView::sessionMenu(const QPoint& point)
-{
-    auto* item = sessions_->itemAt(point);
-    if (!item) return;
-    const auto id = item->data(Qt::UserRole).toString();
-    const auto title = item->data(Qt::UserRole + 1).toString();
-    const bool pinned = item->data(Qt::UserRole + 2).toBool();
-    const bool archived = item->data(Qt::UserRole + 3).toBool();
-    auto* menu = new QMenu(this);
-    menu->setAttribute(Qt::WA_DeleteOnClose);
-    auto* rename = menu->addAction(tr("重命名…"));
-    rename->setObjectName("loomAiRename");
-    auto* pin = menu->addAction(pinned ? tr("取消置顶") : tr("置顶"));
-    pin->setObjectName("loomAiPin");
-    auto* archive = menu->addAction(archived ? tr("从归档恢复") : tr("归档"));
-    archive->setObjectName("loomAiArchive");
-    connect(rename, &QAction::triggered, this, [this, id, title] {
-        auto* input = new QInputDialog(this);
-        input->setAttribute(Qt::WA_DeleteOnClose);
-        input->setObjectName("loomAiRenameDialog");
-        input->setWindowTitle(tr("重命名会话"));
-        input->setLabelText(tr("会话标题"));
-        input->setTextValue(title);
-        connect(input, &QInputDialog::textValueSelected, this, [this, id](const QString& text) {
-            if (!text.trimmed().isEmpty()) emit renameSessionRequested(id, text.trimmed());
-        });
-        input->open();
-    });
-    connect(pin, &QAction::triggered, this, [this, id, pinned] { emit pinSessionRequested(id, !pinned); });
-    connect(archive, &QAction::triggered, this, [this, id, archived] { emit archiveSessionRequested(id, !archived); });
-    appendWorkspaceMoves(*menu, id, item->data(Qt::UserRole + 4).toString());
-    menu->popup(sessions_->viewport()->mapToGlobal(point));
 }
 
 void WorkbenchView::buildApproval(QVBoxLayout& layout)
@@ -582,30 +532,17 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
     const bool changed = activeId_ != activeId;
     activeId_ = activeId;
     if (changed) invalidateWorkspaceBrowserSelection();
-    const QSignalBlocker sidebarBlocker(sessions_);
-    while (sessions_->count() > sessions.size()) delete sessions_->takeItem(sessions_->count() - 1);
-    while (sessions_->count() < sessions.size()) new QListWidgetItem(sessions_);
-    title_->setText(activeTitle.isEmpty() ? tr("新会话") : activeTitle);
-    QListWidgetItem* selected = nullptr;
-    for (int row = 0; row < sessions.size(); ++row) {
-        const auto& session = sessions.at(row);
-        const auto displayTitle = session.title.isEmpty() ? tr("新会话") : session.title;
-        auto* item = sessions_->item(row);
-        auto rowTitle = session.pinned ? tr("置顶 · %1").arg(displayTitle) : displayTitle;
-        item->setText(session.running ? tr("%1 · 生成中").arg(rowTitle) : rowTitle);
-        item->setData(Qt::UserRole, session.id);
-        item->setData(Qt::UserRole + 1, displayTitle);
-        item->setData(Qt::UserRole + 2, session.pinned);
-        item->setData(Qt::UserRole + 3, session.archived);
-        item->setData(Qt::UserRole + 4, session.workspaceId);
-        item->setToolTip(QStringLiteral("<qt>%1</qt>").arg(displayTitle.toHtmlEscaped()));
-        if (session.id == activeId_) {
-            title_->setText(displayTitle);
-            selected = item;
-        }
+    if (catalogSessions_ != sessions) {
+        catalogSessions_ = sessions;
+        sessionCatalogDirty_ = true;
     }
-    sessions_->setCurrentItem(selected);
-    if (selected) scheduledWorkflowOwnerArchived_ = selected->data(Qt::UserRole + 3).toBool();
+    if (sessionCatalogDirty_) rebuildSessionCatalog();
+    else if (changed) selectCatalogSession();
+    const auto* active = sessionItems_.value(activeId_);
+    if (changed && active && sessions_->currentItem() == active) sessions_->scrollToItem(active);
+    title_->setText(active ? active->data(0, Qt::UserRole + 1).toString()
+                          : (activeTitle.isEmpty() ? tr("新会话") : activeTitle));
+    if (active) scheduledWorkflowOwnerArchived_ = active->data(0, Qt::UserRole + 3).toBool();
     else if (changed) scheduledWorkflowOwnerArchived_ = false;
     if (changed || scheduledWorkflowOwnerArchived_) dismissScheduledWorkflows();
     if (changed) {
@@ -927,6 +864,7 @@ bool WorkbenchView::canSendImage() const
 
 void WorkbenchView::updateControls()
 {
+    sessionCatalogMode_->setEnabled(!historyRequired_ && !historyLoading_);
     updateScheduledWorkflowAction();
     const auto draft = drafts_.value(activeId_);
     const bool attached = draft.hasMaterial();

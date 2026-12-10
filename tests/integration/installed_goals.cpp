@@ -9,6 +9,7 @@
 #include <QKeyEvent>
 #include <QLabel>
 #include <QListWidget>
+#include <QTreeWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QScrollArea>
@@ -99,9 +100,9 @@ void exerciseInstalledGoal(InstalledHost& host, const QString& trial, const QStr
 {
     const QDir input(trial);
     const QDir output(evidence);
-    auto* sessions = control<QListWidget>(host, "loomAiSessions");
-    until([&] { return sessions->count() == 1; }, "goal suite did not preserve exactly one conversation");
-    sessions->setCurrentRow(0);
+    auto* sessions = control<QTreeWidget>(host, "loomAiSessions");
+    until([&] { return sessions->topLevelItemCount() == 1; }, "goal suite did not preserve exactly one conversation");
+    sessions->setCurrentItem(sessions->topLevelItem(0));
     auto* goal = control<QPushButton>(host, "loomAiGoal");
     until([&] { return goal->isVisible(); }, "Agent alone did not register the goal entry");
     const bool starts = phase == "goal-complete" || phase == "goal-crash";

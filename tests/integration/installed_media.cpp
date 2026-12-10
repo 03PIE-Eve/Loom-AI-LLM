@@ -6,7 +6,7 @@
 #include <QDir>
 #include <QImage>
 #include <QLabel>
-#include <QListWidget>
+#include <QTreeWidget>
 #include <QPainter>
 #include <QPdfWriter>
 #include <QPlainTextEdit>
@@ -140,9 +140,9 @@ void exerciseInstalledMedia(InstalledHost& host, const QString& trial, const QSt
     std::cout << module.toStdString() << " " << installed.version.toStdString() << " "
               << installed.packageHash.toStdString() << std::endl;
     selectInstalledWorkspace(host, workspace);
-    auto* sessions = control<QListWidget>(host, "loomAiSessions");
-    until([&] { return sessions->count() == 1; }, "cold media workspace lost its conversation");
-    sessions->setCurrentRow(0);
+    auto* sessions = control<QTreeWidget>(host, "loomAiSessions");
+    until([&] { return sessions->topLevelItemCount() == 1; }, "cold media workspace lost its conversation");
+    sessions->setCurrentItem(sessions->topLevelItem(0));
     openInstalledFilePanel(host);
     verify(visibleImage(host).isNull(), "preview pixels persisted when the workspace reopened");
     const auto pdf = QStringLiteral("document.pdf");

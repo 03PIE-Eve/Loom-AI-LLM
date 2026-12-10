@@ -6,6 +6,7 @@
 #include <QAction>
 #include <QBuffer>
 #include <QCheckBox>
+#include <QClipboard>
 #include <QComboBox>
 #include <QCryptographicHash>
 #include <QDateTimeEdit>
@@ -23,6 +24,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QTreeWidget>
 #include <QMetaObject>
 #include <QMenu>
 #include <QMouseEvent>
@@ -69,7 +71,7 @@ void composerFlow(WorkbenchView& view)
     auto* prompt = item<QPlainTextEdit>(view, "loomAiPrompt");
     auto* send = item<QPushButton>(view, "loomAiSend");
     auto* stop = item<QPushButton>(view, "loomAiStop");
-    auto* list = item<QListWidget>(view, "loomAiSessions");
+    auto* list = item<QTreeWidget>(view, "loomAiSessions");
     auto* mode = item<QComboBox>(view, "loomAiMode");
     auto* newSession = item<QPushButton>(view, "loomAiNew");
     auto* history = item<QPushButton>(view, "loomAiOpenHistory");
@@ -119,7 +121,7 @@ void composerFlow(WorkbenchView& view)
     require(prompt->toPlainText().isEmpty() && !send->isEnabled(), "accepted send clears the draft");
 
     prompt->setPlainText(QStringLiteral("draft in first session"));
-    list->setCurrentRow(1);
+    list->setCurrentItem(list->topLevelItem(1));
     require(selected == QStringLiteral("two"), "sidebar signals selection");
     view.setSessions(sessions, QStringLiteral("two"));
     require(prompt->toPlainText().isEmpty(), "next session owns its own draft");
@@ -447,10 +449,10 @@ void catalogActions(WorkbenchView& view)
     item<QCheckBox>(view,"loomAiCatalogArchived")->click();
     require(title == "%find_" && showArchive, "filter keeps literal title and archive selection");
     view.setSessions({{"id","Old",false,true,true}}, "id");
-    auto* list = item<QListWidget>(view, "loomAiSessions");
+    auto* list = item<QTreeWidget>(view, "loomAiSessions");
     auto context = [&] {
         QCoreApplication::sendPostedEvents(nullptr,QEvent::DeferredDelete);
-        const auto p = list->visualItemRect(list->item(0)).center();
+        const auto p = list->visualItemRect(list->topLevelItem(0)).center();
         QMetaObject::invokeMethod(list,"customContextMenuRequested",Q_ARG(QPoint,p));
         return view.findChild<QMenu*>();
     };
@@ -458,6 +460,8 @@ void catalogActions(WorkbenchView& view)
     require(menu != nullptr,"catalog context menu");
     item<QAction>(*menu,"loomAiPin")->trigger();
     item<QAction>(*menu,"loomAiArchive")->trigger();
+    item<QAction>(*menu,"loomAiCopySessionId")->trigger();
+    require(QApplication::clipboard()->text() == "id", "copy action targets the stored session ID");
     item<QAction>(*menu,"loomAiRename")->trigger();
     menu->close();
     auto* input=item<QInputDialog>(view,"loomAiRenameDialog");
@@ -467,6 +471,113 @@ void catalogActions(WorkbenchView& view)
     item<QPushButton>(view,"loomAiBranch")->click();
     item<QPushButton>(view,"loomAiRetry")->click();
     require(branch=="run" && retry=="task","branch and retry carry durable identifiers");
+}
+
+void sessionCatalogOrganization()
+{
+    WorkbenchView view;
+    view.resize(980, 660);
+    view.show();
+    auto* mode = item<QComboBox>(view, "loomAiSessionCatalogMode");
+    auto* tree = item<QTreeWidget>(view, "loomAiSessions");
+    auto* search = item<QLineEdit>(view, "loomAiCatalogSearch");
+    const auto row = [tree](int role, const QString& id) -> QTreeWidgetItem* {
+        for (QTreeWidgetItemIterator it(tree); *it; ++it) {
+            const auto data = (*it)->data(0, role);
+            if (data.isValid() && data.toString() == id) return *it;
+        }
+        return nullptr;
+    };
+    const auto group = [&](const QString& id) { return row(Qt::UserRole + 5, id); };
+    const auto session = [&](const QString& id) { return row(Qt::UserRole, id); };
+    QStringList opened, savedCollapsed;
+    QString savedMode, renamedWorkspace;
+    QObject::connect(&view, &WorkbenchView::sessionRequested, &view, [&](const QString& id) { opened.append(id); });
+    QObject::connect(&view, &WorkbenchView::sessionCatalogLayoutRequested, &view,
+        [&](const QString& selectedMode, const QStringList& collapsed) { savedMode = selectedMode; savedCollapsed = collapsed; });
+    QObject::connect(&view, &WorkbenchView::renameWorkspaceRequested, &view,
+        [&](const QString& id, const QString& name) { renamedWorkspace = id + "/" + name; });
+
+    view.setHistoryRequired(true);
+    require(!mode->isEnabled(), "history storage gates the catalog layout selector");
+    view.setHistoryRequired(false);
+    const QVector<WorkspaceSummary> groups{{"parent", "Parent", "D:/Project"}, {"child", "Child", "d:/project/nested"},
+                                          {"peer", "Peer", "D:/Project-copy"}, {"unbound", "Unbound", {}}};
+    const QVector<SessionSummary> rows{{"pinned", "Parent session", true, true, false, "parent"},
+                                       {"child-session", "Nested history", false, false, false, "child"},
+                                       {"ungrouped", "Loose session"}};
+    view.setWorkspaces(groups, {}, true);
+    view.setSessions(rows, "child-session");
+    require(mode->currentData().toString() == "flat" && tree->topLevelItemCount() == 3 &&
+            tree->currentItem() == session("child-session"), "flat mode retains initial rows and selection");
+
+    mode->setCurrentIndex(mode->findData("workspace"));
+    require(savedMode == "workspace" && group("parent") && group("child") && !group("child")->parent() &&
+            session("pinned")->parent() == group("parent") && session("pinned")->data(0, Qt::UserRole + 2).toBool() &&
+            session("pinned")->text(0).contains(QStringLiteral("生成中")) && session("ungrouped")->parent() == group({}),
+            "grouped layout has same-level workspaces, loose sessions and stable session roles");
+    mode->setCurrentIndex(mode->findData("tree"));
+    require(savedMode == "tree" && group("child")->parent() == group("parent") && group("peer") && !group("peer")->parent() &&
+            group("unbound") && !group("unbound")->parent() && session("child-session")->parent() == group("child"),
+            "tree layout follows registered directory ancestry without moving sessions");
+    auto* parent = group("parent");
+    tree->setCurrentItem(parent);
+    require(opened.isEmpty() && tree->currentItem() == parent, "workspace headers accept focus without opening a session");
+
+    const auto point = tree->visualItemRect(parent).center();
+    QMetaObject::invokeMethod(tree, "customContextMenuRequested", Q_ARG(QPoint, point));
+    auto* menu = view.findChild<QMenu*>();
+    require(menu != nullptr, "workspace row opens the existing management menu");
+    item<QAction>(*menu, "loomAiRenameWorkspace")->trigger();
+    menu->close();
+    auto* edit = item<QInputDialog>(view, "loomAiWorkspaceName");
+    edit->setTextValue("Renamed parent");
+    edit->accept();
+    require(renamedWorkspace == "parent/Renamed parent", "workspace context action targets the clicked header");
+
+    group("child")->setExpanded(false);
+    group("parent")->setExpanded(false);
+    require(savedCollapsed == QStringList({"child", "parent"}), "manual collapse persists by workspace ID");
+    view.setSessions(rows, "child-session");
+    require(group("parent") == parent && !parent->isExpanded(), "unchanged catalog keeps items and manual collapse");
+    mode->setCurrentIndex(mode->findData("flat"));
+    mode->setCurrentIndex(mode->findData("tree"));
+    require(!group("parent")->isExpanded() && !group("child")->isExpanded(), "mode switch preserves fold preferences");
+    tree->setCurrentItem(group("parent"));
+    group("parent")->setExpanded(true);
+    require(!session("child-session")->isSelected(), "revealing only part of the active path does not select an invisible row");
+    group("child")->setExpanded(true);
+    require(session("child-session")->isSelected() && tree->currentItem() == group("parent") && opened.isEmpty(),
+            "expanding the active path restores the selection without moving workspace keyboard focus");
+    group("child")->setExpanded(false);
+    group("parent")->setExpanded(false);
+    view.setCatalogFilter("Nested", false);
+    view.setSessions({rows[1]}, "child-session");
+    require(group("parent") && group("child") && !group("peer") && !session("pinned"),
+            "filtered tree keeps only matching sessions and their ancestors");
+    QMetaObject::invokeMethod(search, "returnPressed");
+    require(opened == QStringList{"child-session"} && group("parent")->isExpanded() && group("child")->isExpanded() &&
+            savedCollapsed.isEmpty(), "title selection expands all ancestors and opens exactly one session");
+
+    view.setSessionCatalogLayout("tree", {"parent", "child"});
+    view.setTranscript({{Message::Kind::Assistant, "Saved answer", {}, {}, "run"}});
+    view.revealHistoryHit("child-session", "run", true);
+    require(group("parent")->isExpanded() && group("child")->isExpanded() && opened.size() == 1 &&
+            tree->currentItem() == session("child-session") && item<QPushButton>(view, "loomAiFindToggle")->isChecked(),
+            "content hit reveals its sidebar ancestry and transcript without a second open request");
+
+    mode->setCurrentIndex(mode->findData("flat"));
+    view.setCatalogFilter({}, false);
+    QVector<SessionSummary> longCatalog;
+    for (int i = 0; i < 70; ++i) longCatalog.append({QString::number(i), QStringLiteral("Session %1").arg(i)});
+    view.setSessions(longCatalog, "69");
+    QApplication::processEvents();
+    require(tree->viewport()->rect().intersects(tree->visualItemRect(session("69"))), "the active tail row is initially visible");
+    longCatalog.prepend({"latest", "New session"});
+    view.setSessions(longCatalog, "latest");
+    QApplication::processEvents();
+    require(tree->viewport()->rect().intersects(tree->visualItemRect(session("latest"))),
+            "changing active session after a rebuild reveals the selected row instead of retaining old scroll");
 }
 
 void reportExport(WorkbenchView& view)
@@ -1860,6 +1971,7 @@ int main(int argc, char* argv[])
     transcriptAndApproval(view);
     reportExport(view);
     catalogActions(view);
+    sessionCatalogOrganization();
     QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     modelSettingsFlow(view);
     presetFlow(view);

@@ -1,24 +1,32 @@
 #include "workbench_view.hpp"
+#include "session_catalog_projection.hpp"
 #include "transcript_navigation.hpp"
 
 #include <QCheckBox>
+#include <QClipboard>
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
+#include <QGuiApplication>
+#include <QHeaderView>
 #include <QInputDialog>
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
 #include <QPushButton>
+#include <QScrollBar>
 #include <QSignalBlocker>
 #include <QTimer>
+#include <QTreeWidget>
 #include <QUuid>
 #include <QVBoxLayout>
 #include <algorithm>
 
 namespace loom::ai::ui {
 namespace {
+
+constexpr int workspaceHeaderRole = Qt::UserRole + 5;
 
 bool isDeliverable(const Message& message)
 {
@@ -59,8 +67,244 @@ void WorkbenchView::buildWorkspaceSelector(QVBoxLayout& layout, QWidget* sidebar
     connect(historySearch_, &QPushButton::clicked, this, &WorkbenchView::openHistorySearch);
 }
 
+void WorkbenchView::buildSessionCatalog(QVBoxLayout& layout, QWidget* sidebar)
+{
+    sessionCatalogMode_ = new QComboBox(sidebar);
+    sessionCatalogMode_->setObjectName(QStringLiteral("loomAiSessionCatalogMode"));
+    sessionCatalogMode_->setAccessibleName(tr("会话视图"));
+    sessionCatalogMode_->setToolTip(tr("切换会话的显示方式"));
+    sessionCatalogMode_->addItem(tr("平铺"), QStringLiteral("flat"));
+    sessionCatalogMode_->addItem(tr("按工作区"), QStringLiteral("workspace"));
+    sessionCatalogMode_->addItem(tr("按工作区树"), QStringLiteral("tree"));
+    layout.addWidget(sessionCatalogMode_);
+
+    sessions_ = new QTreeWidget(sidebar);
+    sessions_->setObjectName(QStringLiteral("loomAiSessions"));
+    sessions_->setAccessibleName(tr("会话历史"));
+    sessions_->setHeaderHidden(true);
+    sessions_->header()->setSectionResizeMode(QHeaderView::Stretch);
+    sessions_->setRootIsDecorated(false);
+    sessions_->setIndentation(14);
+    sessions_->setUniformRowHeights(true);
+    sessions_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    sessions_->setContextMenuPolicy(Qt::CustomContextMenu);
+    layout.addWidget(sessions_, 1);
+    connect(sessions_, &QWidget::customContextMenuRequested, this, &WorkbenchView::sessionMenu);
+    connect(sessions_, &QTreeWidget::currentItemChanged, this, [this](QTreeWidgetItem* item) {
+        if (!item) return;
+        const auto id = item->data(0, Qt::UserRole).toString();
+        if (!id.isEmpty()) emit sessionRequested(id);
+    });
+    connect(sessions_, &QTreeWidget::itemCollapsed, this, [this](QTreeWidgetItem* item) {
+        const auto workspace = item->data(0, workspaceHeaderRole);
+        if (!workspace.isValid()) return;
+        collapsedWorkspaceIds_.insert(workspace.toString());
+        notifySessionCatalogLayout();
+    });
+    connect(sessions_, &QTreeWidget::itemExpanded, this, [this](QTreeWidgetItem* item) {
+        const auto workspace = item->data(0, workspaceHeaderRole);
+        if (!workspace.isValid()) return;
+        selectCatalogSession(item);
+        if (collapsedWorkspaceIds_.remove(workspace.toString())) notifySessionCatalogLayout();
+    });
+    connect(sessionCatalogMode_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this] {
+        rebuildSessionCatalog();
+        notifySessionCatalogLayout();
+    });
+    connect(sessionSearch_, &QLineEdit::returnPressed, this, [this] {
+        if (historyRequired_ || historyLoading_) return;
+        const auto title = sessionSearch_->text().trimmed();
+        const auto hit = std::find_if(catalogSessions_.cbegin(), catalogSessions_.cend(), [&](const SessionSummary& session) {
+            return session.archived == archivedSessions_->isChecked() && sessionItems_.contains(session.id) &&
+                sessionItems_.value(session.id)->data(0, Qt::UserRole + 1).toString().contains(title, Qt::CaseInsensitive);
+        });
+        if (hit == catalogSessions_.cend()) return;
+        const auto id = hit->id;
+        revealCatalogSession(id);
+        emit sessionRequested(id);
+    });
+}
+
+void WorkbenchView::setSessionCatalogLayout(const QString& mode, const QStringList& collapsedWorkspaceIds)
+{
+    const auto index = qMax(0, sessionCatalogMode_->findData(mode));
+    const QSet<QString> collapsed(collapsedWorkspaceIds.cbegin(), collapsedWorkspaceIds.cend());
+    if (index == sessionCatalogMode_->currentIndex() && collapsed == collapsedWorkspaceIds_) return;
+    const QSignalBlocker block(sessionCatalogMode_);
+    sessionCatalogMode_->setCurrentIndex(index);
+    collapsedWorkspaceIds_ = collapsed;
+    rebuildSessionCatalog();
+}
+
+void WorkbenchView::notifySessionCatalogLayout()
+{
+    QStringList collapsed = collapsedWorkspaceIds_.values();
+    collapsed.sort(Qt::CaseSensitive);
+    emit sessionCatalogLayoutRequested(sessionCatalogMode_->currentData().toString(), collapsed);
+}
+
+void WorkbenchView::rebuildSessionCatalog()
+{
+    const QSignalBlocker block(sessions_);
+    auto* scrollbar = sessions_->verticalScrollBar();
+    const int scrollPosition = scrollbar->value();
+    sessions_->clear();
+    sessionItems_.clear();
+    sessionCatalogDirty_ = false;
+
+    const auto mode = sessionCatalogMode_->currentData().toString();
+    const bool grouped = mode != QStringLiteral("flat");
+    sessions_->setRootIsDecorated(grouped);
+    QHash<QString, QTreeWidgetItem*> workspaceItems;
+    if (grouped) {
+        QVector<CatalogWorkspace> roots;
+        QSet<QString> registered;
+        for (const auto& workspace : workspaces_) {
+            roots.append({workspace.id, workspace.rootPath});
+            registered.insert(workspace.id);
+        }
+        const auto parents = mode == QStringLiteral("tree") ? workspaceCatalogParents(roots) : QHash<QString, QString>{};
+        QSet<QString> visible;
+        if (!archivedSessions_->isChecked() && sessionSearch_->text().trimmed().isEmpty()) {
+            if (allWorkspaces_) visible = registered;
+            else visible.insert(selectedWorkspace_);
+        }
+        for (const auto& session : catalogSessions_)
+            visible.insert(registered.contains(session.workspaceId) ? session.workspaceId : QString{});
+        const auto matching = visible;
+        for (const auto& workspace : matching) {
+            for (auto parent = parents.value(workspace); !parent.isEmpty() && !visible.contains(parent);
+                 parent = parents.value(parent)) visible.insert(parent);
+        }
+        const auto addWorkspace = [&](const QString& id, const QString& title) {
+            auto* item = new QTreeWidgetItem;
+            item->setData(0, workspaceHeaderRole, id);
+            item->setText(0, title);
+            item->setToolTip(0, QStringLiteral("<qt>%1</qt>").arg(title.toHtmlEscaped()));
+            auto font = sessions_->font();
+            font.setBold(true);
+            item->setFont(0, font);
+            workspaceItems.insert(id, item);
+        };
+        for (const auto& workspace : workspaces_)
+            if (visible.contains(workspace.id)) addWorkspace(workspace.id, workspace.title);
+        for (const auto& workspace : workspaces_) {
+            if (auto* item = workspaceItems.value(workspace.id)) {
+                if (auto* parent = workspaceItems.value(parents.value(workspace.id))) parent->addChild(item);
+                else sessions_->addTopLevelItem(item);
+            }
+        }
+        if (visible.contains(QString{})) {
+            addWorkspace({}, tr("未分组"));
+            sessions_->addTopLevelItem(workspaceItems.value(QString{}));
+        }
+    }
+    for (const auto& session : catalogSessions_) {
+        auto* item = new QTreeWidgetItem;
+        auto* group = workspaceItems.value(session.workspaceId, workspaceItems.value(QString{}));
+        if (group) group->addChild(item);
+        else sessions_->addTopLevelItem(item);
+        const auto displayTitle = session.title.isEmpty() ? tr("新会话") : session.title;
+        const auto rowTitle = session.pinned ? tr("置顶 · %1").arg(displayTitle) : displayTitle;
+        item->setText(0, session.running ? tr("%1 · 生成中").arg(rowTitle) : rowTitle);
+        item->setToolTip(0, QStringLiteral("<qt>%1</qt>").arg(displayTitle.toHtmlEscaped()));
+        item->setData(0, Qt::UserRole, session.id);
+        item->setData(0, Qt::UserRole + 1, displayTitle);
+        item->setData(0, Qt::UserRole + 2, session.pinned);
+        item->setData(0, Qt::UserRole + 3, session.archived);
+        item->setData(0, Qt::UserRole + 4, session.workspaceId);
+        sessionItems_.insert(session.id, item);
+    }
+    for (auto it = workspaceItems.cbegin(); it != workspaceItems.cend(); ++it)
+        it.value()->setExpanded(!collapsedWorkspaceIds_.contains(it.key()));
+    sessions_->doItemsLayout();
+    selectCatalogSession();
+    scrollbar->setValue(scrollPosition);
+}
+
+void WorkbenchView::selectCatalogSession(QTreeWidgetItem* expandedWorkspace)
+{
+    auto* item = sessionItems_.value(activeId_);
+    bool insideExpansion = false;
+    for (auto* parent = item ? item->parent() : nullptr; parent; parent = parent->parent()) {
+        if (!parent->isExpanded()) { item = nullptr; break; }
+        insideExpansion |= parent == expandedWorkspace;
+    }
+    auto* current = sessions_->currentItem();
+    if (expandedWorkspace && (!item || !insideExpansion || (current && current->data(0, Qt::UserRole).isValid()))) return;
+    const QSignalBlocker block(sessions_);
+    if (expandedWorkspace && current) {
+        // Keep the keyboard cursor on the workspace header when showing its active conversation.
+        sessions_->clearSelection();
+        item->setSelected(true);
+    } else {
+        sessions_->setCurrentItem(item);
+    }
+}
+
+void WorkbenchView::revealCatalogSession(const QString& session)
+{
+    auto* item = sessionItems_.value(session);
+    if (!item) return;
+    bool expanded = false;
+    {
+        const QSignalBlocker block(sessions_);
+        for (auto* parent = item->parent(); parent; parent = parent->parent()) {
+            expanded = collapsedWorkspaceIds_.remove(parent->data(0, workspaceHeaderRole).toString()) || expanded;
+            parent->setExpanded(true);
+        }
+        sessions_->setCurrentItem(item);
+        sessions_->scrollToItem(item);
+    }
+    if (expanded) notifySessionCatalogLayout();
+}
+
+void WorkbenchView::sessionMenu(const QPoint& point)
+{
+    auto* item = sessions_->itemAt(point);
+    if (!item) return;
+    const auto anchor = sessions_->viewport()->mapToGlobal(point);
+    const auto workspace = item->data(0, workspaceHeaderRole);
+    if (workspace.isValid()) {
+        if (!workspace.toString().isEmpty()) showWorkspaceMenu(workspace.toString(), item->text(0), anchor);
+        return;
+    }
+    const auto id = item->data(0, Qt::UserRole).toString();
+    if (id.isEmpty()) return;
+    const auto title = item->data(0, Qt::UserRole + 1).toString();
+    const bool pinned = item->data(0, Qt::UserRole + 2).toBool();
+    const bool archived = item->data(0, Qt::UserRole + 3).toBool();
+    auto* menu = new QMenu(this);
+    menu->setAttribute(Qt::WA_DeleteOnClose);
+    menu->addAction(tr("重命名…"), this, [this, id, title] {
+        auto* input = new QInputDialog(this);
+        input->setAttribute(Qt::WA_DeleteOnClose);
+        input->setObjectName("loomAiRenameDialog");
+        input->setWindowTitle(tr("重命名会话"));
+        input->setLabelText(tr("会话标题"));
+        input->setTextValue(title);
+        connect(input, &QInputDialog::textValueSelected, this, [this, id](const QString& text) {
+            if (!text.trimmed().isEmpty()) emit renameSessionRequested(id, text.trimmed());
+        });
+        input->open();
+    })->setObjectName("loomAiRename");
+    menu->addAction(pinned ? tr("取消置顶") : tr("置顶"), this, [this, id, pinned] {
+        emit pinSessionRequested(id, !pinned);
+    })->setObjectName("loomAiPin");
+    menu->addAction(archived ? tr("从归档恢复") : tr("归档"), this, [this, id, archived] {
+        emit archiveSessionRequested(id, !archived);
+    })->setObjectName("loomAiArchive");
+    appendWorkspaceMoves(*menu, id, item->data(0, Qt::UserRole + 4).toString());
+    menu->addAction(tr("复制会话 ID"), this, [this, id] {
+        QGuiApplication::clipboard()->setText(id);
+        showStatus(tr("已复制会话 ID"));
+    })->setObjectName("loomAiCopySessionId");
+    menu->popup(anchor);
+}
+
 void WorkbenchView::setCatalogFilter(const QString& title, bool archived)
 {
+    if (title != sessionSearch_->text() || archived != archivedSessions_->isChecked()) sessionCatalogDirty_ = true;
     if (archivedSessions_->isChecked() != archived) {
         closeHistorySearch();
         closeHistoryImage();
@@ -75,6 +319,7 @@ void WorkbenchView::setCatalogFilter(const QString& title, bool archived)
 
 void WorkbenchView::setWorkspaces(const QVector<WorkspaceSummary>& groups, const QString& id, bool all)
 {
+    if (groups != workspaces_ || selectedWorkspace_ != id || allWorkspaces_ != all) sessionCatalogDirty_ = true;
     if (selectedWorkspace_ != id || allWorkspaces_ != all) {
         closeHistorySearch();
         closeHistoryImage();
@@ -108,10 +353,14 @@ void WorkbenchView::setWorkspaces(const QVector<WorkspaceSummary>& groups, const
 
 void WorkbenchView::showWorkspaceActions()
 {
+    showWorkspaceMenu(selectedWorkspace_, workspaceSelector_->currentText(),
+                      workspaceActions_->mapToGlobal(QPoint(0, workspaceActions_->height())));
+}
+
+void WorkbenchView::showWorkspaceMenu(const QString& id, const QString& name, const QPoint& anchor)
+{
     auto* menu = new QMenu(this);
     menu->setAttribute(Qt::WA_DeleteOnClose);
-    const auto id = selectedWorkspace_;
-    const auto name = workspaceSelector_->currentText();
     auto edit = [this](QString id, QString title) {
         auto* dialog = new QInputDialog(this);
         dialog->setAttribute(Qt::WA_DeleteOnClose);
@@ -128,7 +377,8 @@ void WorkbenchView::showWorkspaceActions()
     };
     menu->addAction(tr("新建工作区…"), this, [edit] { edit({}, {}); })->setObjectName("loomAiCreateWorkspace");
     if (!id.isEmpty()) {
-        menu->addAction(tr("重命名工作区…"), this, [edit, id, name] { edit(id, name); });
+        menu->addAction(tr("重命名工作区…"), this, [edit, id, name] { edit(id, name); })
+            ->setObjectName("loomAiRenameWorkspace");
         menu->addAction(tr("移除工作区…"), this, [this, id, name] {
             auto* dialog = new QDialog(this);
             dialog->setAttribute(Qt::WA_DeleteOnClose);
@@ -145,9 +395,9 @@ void WorkbenchView::showWorkspaceActions()
             connect(actions, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
             connect(dialog, &QDialog::accepted, this, [this, id] { emit removeWorkspaceRequested(id); });
             dialog->open();
-        });
+        })->setObjectName("loomAiRemoveWorkspace");
     }
-    menu->popup(workspaceActions_->mapToGlobal(QPoint(0, workspaceActions_->height())));
+    menu->popup(anchor);
 }
 
 void WorkbenchView::appendWorkspaceMoves(QMenu& menu, const QString& session, const QString& from)
@@ -269,6 +519,7 @@ void WorkbenchView::setHistorySearchResults(const QString& request, const QVecto
 void WorkbenchView::revealHistoryHit(const QString& session, const QString& run, bool answer)
 {
     if (activeId_ != session || transcriptSession_ != session) return;
+    revealCatalogSession(session);
     auto* find = findChild<QPushButton*>("loomAiFindToggle");
     find->setChecked(true);
     navigation_->parentWidget()->layout()->activate();
