@@ -619,11 +619,16 @@ void ReminderController::offerProposal(std::shared_ptr<ProposalJob> work, const 
     case ReminderProposalKind::Update: {
         heading = tr("确认修改提醒");
         const auto& old = target->entry.definition;
+        const auto previousTiming = timingOf(*target);
+        if (confirmed.edit.timing && confirmed.edit.timing->firstAtUtcMs == previousTiming.firstAtUtcMs &&
+            confirmed.edit.timing->intervalMs == previousTiming.intervalMs &&
+            sameRule(confirmed.edit.timing->calendar, previousTiming.calendar))
+            confirmed.edit.timing.reset();
         if (confirmed.edit.title.isEmpty()) confirmed.edit.title = old.title;
         if (confirmed.edit.prompt.isEmpty()) confirmed.edit.prompt = old.prompt;
         details = tr("原提醒\n%1\n%2\n%3\n\n修改后\n%4\n%5\n%6")
-            .arg(old.title, old.prompt, formatTiming(timingOf(*target)), confirmed.edit.title, confirmed.edit.prompt,
-                 formatTiming(confirmed.edit.timing.value_or(timingOf(*target))));
+            .arg(old.title, old.prompt, formatTiming(previousTiming), confirmed.edit.title, confirmed.edit.prompt,
+                 formatTiming(confirmed.edit.timing.value_or(previousTiming)));
         break;
     }
     case ReminderProposalKind::Cancel:

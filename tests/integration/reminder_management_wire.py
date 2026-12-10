@@ -61,9 +61,14 @@ def scenario(args, prior_agent, prior_harness):
             declared = response["json_schema"]
             assert declared["name"] == "loom_reminder_proposal" and declared["strict"] is True
             schema = declared["schema"]
-            assert set(schema["properties"]) == set(schema["required"]) == set(proposal("list"))
-            assert schema["additionalProperties"] is False
-            assert set(schema["properties"]["timing"]["required"]) == set(TIMING)
+            variants = {v["properties"]["operation"]["enum"][0]: v for v in schema["oneOf"]}
+            assert set(variants) == {"list", "create", "update", "cancel", "clarify"}
+            assert all(v["additionalProperties"] is False for v in variants.values())
+            assert set(variants["create"]["required"]) == {"operation", "title", "prompt", "timing"}
+            assert set(variants["update"]["required"]) == {"operation", "target", "title", "prompt"}
+            timings = {v["properties"]["kind"]["enum"][0]: v for v in variants["create"]["properties"]["timing"]["oneOf"]}
+            assert set(timings) == {"keep", "at", "after", "every", "daily", "weekly", "cron"}
+            assert set(timings["at"]["required"]) == {"kind", "at"}
 
             system, user = packet["messages"]
             assert set(system) == set(user) == {"role", "content"}
@@ -89,7 +94,7 @@ def scenario(args, prior_agent, prior_harness):
                 CONVERSATION, OTHER, OTHER_TITLE, "OWNER-BODY-F4D1E6", "FOREIGN-BODY-55744", "MANUAL-UPDATE-4279"
             ))
             if intent == "list":
-                proposals[intent] = proposal("list")
+                proposals[intent] = proposal("list", target=aliases[ORIGINAL], title=ORIGINAL, kind="at", at=AT)
             elif intent == "create":
                 proposals[intent] = proposal("create", title=PROPOSED, prompt="SYNTHETIC-PROPOSAL-64551", kind="at", at=AT)
             elif intent == "decline":
@@ -97,7 +102,7 @@ def scenario(args, prior_agent, prior_harness):
             elif intent == "update":
                 proposals[intent] = proposal("update", target=aliases[PROPOSED], title=REVISED, prompt="SYNTHETIC-UPDATE-14353")
             elif intent == "cancel":
-                proposals[intent] = proposal("cancel", target=aliases[REVISED])
+                proposals[intent] = proposal("cancel", target=aliases[REVISED], title=REVISED, kind="at", at=AT)
             accepted.append(intent)
             return intent
         except (AssertionError, IndexError, KeyError, TypeError, ValueError, StopIteration):

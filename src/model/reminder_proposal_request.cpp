@@ -10,16 +10,16 @@ namespace loom_ai {
 namespace {
 using namespace ports;
 
-QJsonObject requiredObject(QJsonObject fields)
-{
-    QJsonArray keys;
-    for (auto it = fields.constBegin(); it != fields.constEnd(); ++it) keys.append(it.key());
-    return {{"type", "object"}, {"properties", fields}, {"required", keys}, {"additionalProperties", false}};
-}
-
 QJsonObject choices(QJsonArray strings)
 {
     return {{"type", "string"}, {"enum", strings}};
+}
+
+QJsonObject variant(const char* name, const char* tag, QJsonObject fields = {}, QJsonArray required = {})
+{
+    fields.insert(name, choices({tag}));
+    required.prepend(name);
+    return {{"type", "object"}, {"properties", fields}, {"required", required}, {"additionalProperties", false}};
 }
 
 bool plainText(const QString& value, int limit)
@@ -41,21 +41,16 @@ std::optional<qint64> instant(const QString& value)
 
 bool decodeTiming(const QJsonObject& input, qint64 now, ReminderProposal& result)
 {
-    if (input.size() != 7 || !input.value("kind").isString() || !input.value("at").isString() ||
-        !input.value("seconds").isDouble() || !input.value("time").isString() ||
-        !input.value("time_zone").isString() || !input.value("weekdays").isArray() ||
-        !input.value("expression").isString()) return false;
-
     const auto kind = input.value("kind").toString();
+    if (kind == "keep") return true;
     const auto at = input.value("at").toString();
-    const auto seconds = input.value("seconds").toInt(-1);
+    const auto seconds = input.value("seconds").toInt();
     const auto clock = input.value("time").toString();
     const auto zone = input.value("time_zone").toString();
     const auto days = input.value("weekdays").toArray();
     const auto expression = input.value("expression").toString();
-    if (seconds < 0 || double(seconds) != input.value("seconds").toDouble()) return false;
-    if (kind == "keep")
-        return at.isEmpty() && !seconds && clock.isEmpty() && zone.isEmpty() && days.isEmpty() && expression.isEmpty();
+    if (input.contains("seconds") && (seconds < 0 || !input.value("seconds").isDouble() ||
+        double(seconds) != input.value("seconds").toDouble())) return false;
     if (result.kind != ReminderProposalKind::Create && result.kind != ReminderProposalKind::Update) return false;
     if (kind == "at" || kind == "after" || kind == "every") {
         if (!clock.isEmpty() || !zone.isEmpty() || !days.isEmpty() || !expression.isEmpty()) return false;
@@ -107,24 +102,37 @@ bool decodeTiming(const QJsonObject& input, qint64 now, ReminderProposal& result
 QJsonObject reminderProposalSchema()
 {
     const QJsonObject string{{"type", "string"}}, integer{{"type", "integer"}};
-    const auto timing = requiredObject({
-        {"kind", choices({"keep", "at", "after", "every", "daily", "weekly", "cron"})},
-        {"at", string}, {"seconds", integer}, {"time", string}, {"time_zone", string},
-        {"weekdays", QJsonObject{{"type", "array"}, {"items", integer}}}, {"expression", string}
-    });
-    return requiredObject({
-        {"operation", choices({"list", "create", "update", "cancel", "clarify"})},
-        {"target", string}, {"title", string}, {"prompt", string}, {"message", string}, {"timing", timing}
-    });
+    const QJsonObject weekdays{{"type", "array"}, {"items", integer}};
+    const QJsonObject timing{{"type", "object"}, {"oneOf", QJsonArray{
+        variant("kind", "keep"),
+        variant("kind", "at", {{"at", string}}, {"at"}),
+        variant("kind", "after", {{"seconds", integer}}, {"seconds"}),
+        variant("kind", "every", {{"seconds", integer}}, {"seconds"}),
+        variant("kind", "daily", {{"time", string}, {"time_zone", string}}, {"time", "time_zone"}),
+        variant("kind", "weekly", {{"time", string}, {"time_zone", string}, {"weekdays", weekdays}}, {"time", "time_zone", "weekdays"}),
+        variant("kind", "cron", {{"expression", string}, {"time_zone", string}}, {"expression", "time_zone"})
+    }}};
+    return {{"type", "object"}, {"oneOf", QJsonArray{
+        variant("operation", "list"),
+        variant("operation", "create", {{"title", string}, {"prompt", string}, {"timing", timing}}, {"title", "prompt", "timing"}),
+        variant("operation", "update", {{"target", string}, {"title", string}, {"prompt", string}, {"timing", timing}},
+                {"target", "title", "prompt"}),
+        variant("operation", "cancel", {{"target", string}}, {"target"}),
+        variant("operation", "clarify", {{"message", string}}, {"message"})
+    }}};
 }
 
 std::optional<ports::ReminderProposal> decodeReminderProposal(const QString& response, qint64 now)
 {
     if (response.size() > 8192 || now <= 0) return {};
     const auto object = QJsonDocument::fromJson(response.toUtf8()).object();
-    if (object.size() != 6 || !object.value("timing").isObject()) return {};
-    for (const char* field : {"operation", "target", "title", "prompt", "message"})
-        if (!object.value(field).isString()) return {};
+    if (!object.value("operation").isString() || (object.contains("timing") && !object.value("timing").isObject()))
+        return {};
+    for (auto it = object.constBegin(); it != object.constEnd(); ++it) {
+        if (it.key() == "timing") continue;
+        if ((it.key() != "operation" && it.key() != "target" && it.key() != "title" && it.key() != "prompt" &&
+             it.key() != "message") || !it.value().isString()) return {};
+    }
     const auto operation = object.value("operation").toString();
     ReminderProposal result;
     if (operation == "list") result.kind = ReminderProposalKind::List;
@@ -133,13 +141,24 @@ std::optional<ports::ReminderProposal> decodeReminderProposal(const QString& res
     else if (operation == "cancel") result.kind = ReminderProposalKind::Cancel;
     else if (operation != "clarify") return {};
     result.target = object.value("target").toString();
+    static const QRegularExpression alias(QStringLiteral("^R[1-9][0-9]{0,2}$"));
+    if (result.kind == ReminderProposalKind::List) {
+        result.target.clear();
+        return result;
+    }
+    if (result.kind == ReminderProposalKind::Clarify) {
+        result.target.clear();
+        result.message = object.value("message").toString().trimmed();
+        return !result.message.isEmpty() && plainText(result.message, 1024) ? std::optional<ReminderProposal>{result} : std::nullopt;
+    }
+    if (result.kind == ReminderProposalKind::Cancel)
+        return alias.match(result.target).hasMatch() ? std::optional<ReminderProposal>{result} : std::nullopt;
+
     result.edit.title = object.value("title").toString().trimmed();
     result.edit.prompt = object.value("prompt").toString().trimmed();
-    result.message = object.value("message").toString().trimmed();
     if (!plainText(result.edit.title, 160) || !plainText(result.edit.prompt, 4096) ||
-        !plainText(result.message, 1024) || !decodeTiming(object.value("timing").toObject(), now, result)) return {};
+        (object.contains("timing") && !decodeTiming(object.value("timing").toObject(), now, result))) return {};
     const bool hasEdit = !result.edit.title.isEmpty() || !result.edit.prompt.isEmpty() || result.edit.timing.has_value();
-    static const QRegularExpression alias(QStringLiteral("^R[1-9][0-9]{0,2}$"));
     switch (result.kind) {
     case ReminderProposalKind::Create:
         if (!result.target.isEmpty() || result.edit.title.isEmpty() || result.edit.prompt.isEmpty() || !result.edit.timing)
@@ -148,13 +167,10 @@ std::optional<ports::ReminderProposal> decodeReminderProposal(const QString& res
     case ReminderProposalKind::Update:
         if (!alias.match(result.target).hasMatch() || !hasEdit) return {};
         break;
-    case ReminderProposalKind::Cancel:
-        if (!alias.match(result.target).hasMatch() || hasEdit) return {};
-        break;
     case ReminderProposalKind::List:
+    case ReminderProposalKind::Cancel:
     case ReminderProposalKind::Clarify:
-        if (!result.target.isEmpty() || hasEdit || (result.kind == ReminderProposalKind::Clarify && result.message.isEmpty())) return {};
-        break;
+        return {};
     }
     return result;
 }
