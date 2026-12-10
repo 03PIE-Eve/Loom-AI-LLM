@@ -1,11 +1,14 @@
 #include "installed_reminders.hpp"
 #include "installed_chat.hpp"
 
+#include <QCheckBox>
 #include <QDateTimeEdit>
 #include <QDialog>
 #include <QDir>
 #include <QFile>
+#include <QJsonArray>
 #include <QJsonDocument>
+#include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QPlainTextEdit>
@@ -136,4 +139,201 @@ void exerciseInstalledReminders(InstalledHost& host, const QString& root, const 
     const auto draft = control<QPlainTextEdit>(host, "loomAiPrompt")->toPlainText();
     verify(draft.startsWith(originalDraft) && draft.endsWith(prompt) &&
            control<QPushButton>(host, "loomAiSend")->isEnabled(), "using the reminder did not preserve the unsent draft");
+}
+
+namespace {
+const QString proposalOwner = QStringLiteral("shared-reminder-conversation");
+const QString proposalOther = QStringLiteral("separate-reminder-conversation");
+const QString originalTitle = QStringLiteral("Local planning seed");
+const QString originalBody = QStringLiteral("OWNER-BODY-F4D1E6");
+const QString otherTitle = QStringLiteral("Foreign scope 91377");
+const QString otherBody = QStringLiteral("FOREIGN-BODY-55744");
+const QString proposedTitle = QStringLiteral("Model planning task");
+const QString proposedBody = QStringLiteral("SYNTHETIC-PROPOSAL-64551");
+const QString revisedTitle = QStringLiteral("Revised planning task");
+const QString revisedBody = QStringLiteral("SYNTHETIC-UPDATE-14353");
+const QString manualTitle = QStringLiteral("Manually edited planning seed");
+const QString manualBody = QStringLiteral("MANUAL-UPDATE-4279");
+
+void selectProposalConversation(InstalledHost& host, const QString& id)
+{
+    auto* sessions = control<QListWidget>(host, "loomAiSessions");
+    QListWidgetItem* selected = nullptr;
+    until([&] {
+        for (int i = 0; i < sessions->count(); ++i) {
+            if (sessions->item(i)->data(Qt::UserRole).toString() == id) {
+                selected = sessions->item(i);
+                return true;
+            }
+        }
+        return false;
+    }, "reminder proposal fixture conversation was not loaded");
+    sessions->setCurrentItem(selected);
+    until([&] { return control<QPushButton>(host, "loomAiReminders")->isVisible(); },
+          "reminder proposal fixture conversation did not expose reminders");
+}
+
+void closeReminderDialog(QDialog* dialog)
+{
+    const QPointer<QDialog> closing(dialog);
+    dialog->reject();
+    until([&] { return closing.isNull(); }, "installed reminder dialog did not close");
+}
+
+QJsonArray storedReminders(const QString& root)
+{
+    QFile file(QDir(root).filePath("schedule/schedules.json"));
+    if (!file.open(QFile::ReadOnly)) return {};
+    return QJsonDocument::fromJson(file.readAll()).object().value("entries").toArray();
+}
+
+QJsonObject storedReminder(const QString& root, const QString& id)
+{
+    for (const auto entry : storedReminders(root)) {
+        const auto record = entry.toObject();
+        if (record.value("id").toString() == id) return record;
+    }
+    return {};
+}
+
+QListWidgetItem* proposalRow(InstalledHost& host, const QString& title)
+{
+    const auto rows = control<QListWidget>(host, "loomAiReminderSchedules")->findItems(title, Qt::MatchStartsWith);
+    return rows.size() == 1 ? rows.first() : nullptr;
+}
+
+void sendProposal(InstalledHost& host, const QString& prompt)
+{
+    auto* manage = control<QPushButton>(host, "loomAiManageReminderByText");
+    until([&] { return manage->isVisible() && manage->isEnabled(); }, "model reminder proposal entry was unavailable");
+    manage->click();
+    auto* dialog = control<QDialog>(host, "loomAiReminderProposalDialog");
+    verify(dialog->isVisible(), "model reminder proposal composer did not open");
+    auto* input = control<QPlainTextEdit>(host, "loomAiReminderProposalInput");
+    input->setPlainText(prompt);
+    auto* send = control<QPushButton>(host, "loomAiSendReminderProposal");
+    verify(send->isEnabled(), "model reminder proposal could not be sent");
+    send->click();
+}
+
+QDialog* reviewProposal(QDialog* reminder, const QStringList& fields)
+{
+    QDialog* review = nullptr;
+    until([&] {
+        review = reminder->findChild<QDialog*>("loomAiReminderProposalReview");
+        return review && review->isVisible();
+    }, "approved model output did not open the exact reminder confirmation", 75000);
+    auto* details = review->findChild<QPlainTextEdit*>("loomAiReminderProposalDetails");
+    verify(details && details->isReadOnly(), "reminder proposal review did not expose read-only details");
+    for (const auto& field : fields)
+        verify(details->toPlainText().contains(field), "reminder proposal review omitted the exact record");
+    return review;
+}
+
+void acceptProposal(QDialog* review)
+{
+    auto* confirm = review->findChild<QPushButton*>("loomAiConfirmReminderProposal");
+    verify(confirm && confirm->isEnabled(), "reminder proposal could not be explicitly confirmed");
+    confirm->click();
+}
+}
+
+void exerciseInstalledReminderManagement(InstalledHost& host, const QString& root, const QString& evidence, const QString& phase)
+{
+    if (phase == "reminder-management") {
+        selectProposalConversation(host, proposalOther);
+        auto* foreign = openDialog(host);
+        createReminder(host, otherTitle, otherBody, QDateTime::currentDateTime().addSecs(10000));
+        closeReminderDialog(foreign);
+    }
+    selectProposalConversation(host, proposalOwner);
+    auto* dialog = openDialog(host);
+    auto* schedules = control<QListWidget>(host, "loomAiReminderSchedules");
+    auto* management = control<QPushButton>(host, "loomAiManageReminderByText");
+    if (phase == "reminder-management-legacy") {
+        const auto id = createReminder(host, originalTitle, originalBody, QDateTime::currentDateTime().addSecs(7200));
+        verify((!management->isVisible() || !management->isEnabled()) && !storedReminder(root, id).isEmpty(),
+               "older packages did not preserve the manual-only reminder flow");
+        return;
+    }
+    if (phase == "reminder-management-reopen") {
+        auto* revised = proposalRow(host, revisedTitle);
+        verify(schedules->count() == 2 && proposalRow(host, manualTitle) && revised &&
+               revised->text().contains(QStringLiteral("已取消")) && !proposalRow(host, otherTitle),
+               "cold reopen did not restore the edited and cancelled reminder rows in the original conversation");
+        verify(control<QListWidget>(host, "loomAiReminderInbox")->count() == 0,
+               "a future or cancelled reminder was delivered after restarting the host");
+        verify(dialog->grab().save(QDir(evidence).filePath("reminder-management-reopened.png")),
+               "cannot capture restored reminder management");
+        return;
+    }
+
+    verify(phase == "reminder-management", "unexpected reminder proposal phase");
+    const auto seedId = createReminder(host, originalTitle, originalBody, QDateTime::currentDateTime().addSecs(7200));
+    const auto seed = storedReminder(root, seedId);
+    const auto original = storedReminders(root);
+    verify(seed.value("conversation").toString() == proposalOwner && !proposalRow(host, otherTitle),
+           "installed reminder proposal began with the wrong conversation scope");
+
+    sendProposal(host, "List the current conversation reminders. Do not modify any of them.");
+    until([&] {
+        return control<QLabel>(host, "loomAiReminderStatus")->text().contains(QStringLiteral("1 条有效提醒"));
+    }, "list suggestion did not present the actual local reminder count", 75000);
+    verify(schedules->count() == 1 && storedReminders(root) == original &&
+           !dialog->findChild<QDialog*>("loomAiReminderProposalReview"), "listing attempted to modify a reminder");
+
+    sendProposal(host, "Create one reminder. Use the exact title Model planning task, exact reminder prompt SYNTHETIC-PROPOSAL-64551, and the exact one-time UTC instant 2031-05-12T14:15:16Z.");
+    auto* review = reviewProposal(dialog, {proposedTitle, proposedBody});
+    verify(schedules->count() == 1 && storedReminders(root) == original,
+           "new reminder was applied before approval");
+    verify(review->grab().save(QDir(evidence).filePath("reminder-management-confirm.png")), "cannot capture exact reminder approval");
+    acceptProposal(review);
+    until([&] { return proposalRow(host, proposedTitle); }, "confirming the proposal did not create the reminder");
+    const auto id = proposalRow(host, proposedTitle)->data(Qt::UserRole).toString();
+    const auto initial = storedReminder(root, id);
+    verify(!id.isEmpty() && id != seedId && initial.value("prompt").toString() == proposedBody &&
+           initial.value("conversation").toString() == proposalOwner,
+           "approved reminder was not persisted exclusively in its original conversation");
+
+    sendProposal(host, "Update the reminder titled Model planning task. Rename it to the exact title Unapproved candidate 50611. Keep its time and prompt unchanged.");
+    review = reviewProposal(dialog, {proposedTitle, QStringLiteral("Unapproved candidate 50611")});
+    closeReminderDialog(review);
+    verify(storedReminder(root, id) == initial && proposalRow(host, proposedTitle) &&
+           !proposalRow(host, QStringLiteral("Unapproved candidate 50611")), "closing the review applied the unapproved edit");
+
+    sendProposal(host, "Update the reminder titled Model planning task. Set the exact title Revised planning task and the exact new prompt SYNTHETIC-UPDATE-14353. Keep its schedule unchanged.");
+    review = reviewProposal(dialog, {proposedTitle, revisedTitle, revisedBody});
+    verify(storedReminder(root, id) == initial, "model proposal changed a persisted edit before approval");
+    acceptProposal(review);
+    until([&] { return proposalRow(host, revisedTitle); }, "approved update did not appear in the reminder list");
+    const auto revised = storedReminder(root, id);
+    verify(proposalRow(host, revisedTitle)->data(Qt::UserRole).toString() == id &&
+           revised.value("prompt").toString() == revisedBody && revised.value("first") == initial.value("first") &&
+           revised.value("next") == initial.value("next"), "text-only edit changed reminder identity or timing");
+
+    sendProposal(host, "Cancel the reminder titled Revised planning task. Do not alter the other reminder.");
+    review = reviewProposal(dialog, {revisedTitle});
+    verify(!storedReminder(root, id).value("cancelled").toBool(), "cancel suggestion applied before approval");
+    acceptProposal(review);
+    until([&] {
+        auto* row = proposalRow(host, revisedTitle);
+        return row && row->text().contains(QStringLiteral("已取消"));
+    }, "approved cancellation did not persist");
+    verify(storedReminder(root, id).value("cancelled").toBool() && storedReminder(root, seedId) == seed,
+           "approved cancellation affected a different reminder");
+
+    schedules->setCurrentItem(proposalRow(host, originalTitle));
+    auto* edit = control<QPushButton>(host, "loomAiEditReminder");
+    verify(edit->isEnabled(), "manual edit did not remain available after the proposal sequence");
+    edit->click();
+    verify(control<QDialog>(host, "loomAiReminderEditDialog")->isVisible() &&
+           !control<QCheckBox>(host, "loomAiReminderEditTiming")->isChecked(), "manual edit did not default to keeping timing");
+    control<QLineEdit>(host, "loomAiReminderEditTitle")->setText(manualTitle);
+    control<QPlainTextEdit>(host, "loomAiReminderEditPrompt")->setPlainText(manualBody);
+    control<QPushButton>(host, "loomAiSaveReminderEdit")->click();
+    until([&] { return proposalRow(host, manualTitle); }, "manual save did not persist");
+    const auto edited = storedReminder(root, seedId);
+    verify(edited.value("first") == seed.value("first") && edited.value("next") == seed.value("next") &&
+           edited.value("title").toString() == manualTitle && edited.value("prompt").toString() == manualBody,
+           "manual save did not retain the original schedule and update both text fields");
 }

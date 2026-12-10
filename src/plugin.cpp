@@ -61,6 +61,13 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     auto goalModelChild = root.inject(goalModel);
     if (!goalModelChild.hasValue()) return pr::Result<void>::failure(goalModelChild.error());
 
+    pr::Runtime reminderModel([session](pr::Context context) {
+        auto port = context.provide<ReminderProposalModelPort>({reminderProposalModelKey}, session->model());
+        return port.hasValue() ? pr::completedTask() : pr::failedTask(port.error());
+    }, {}, {pr::ServiceOutput::of<ReminderProposalModelPort>({reminderProposalModelKey})});
+    const auto reminderModelChild = root.inject(reminderModel);
+    if (!reminderModelChild.hasValue()) return pr::Result<void>::failure(reminderModelChild.error());
+
     pr::Runtime searchAuthorization([session](pr::Context context) {
         auto port = context.provide<WorkspaceSearchAuthorizationPort>({workspaceSearchAuthorizationKey}, session->model());
         if (!port.hasValue()) return pr::failedTask(port.error());

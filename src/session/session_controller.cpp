@@ -161,6 +161,7 @@ SessionController::SessionController(QString directory, std::shared_ptr<ModelDis
       presets_(std::make_shared<PresetConnection>([this] { render(); })),
       scheduler_(std::make_shared<pr::qt::QtScheduler>(this))
 {
+    reminders_.setModel(model_);
     timer_.setInterval(20);
     connect(&timer_, &QTimer::timeout, this, [this] { poll(); });
     if (!directory.isEmpty()) openDirectory(directory);
@@ -400,6 +401,8 @@ void SessionController::load(const QString& id)
 
 void SessionController::render()
 {
+    reminders_.setModelRoute({usesEndpoint(settings_) ? ModelProvider::Vllm : ModelProvider::Replay,
+                              settings_.model, QUrl(settings_.endpoint)});
     reminders_.select(selected_, open_ && historyReady_ && !stopping_);
     const bool goalBusy = goalAgent_.busyFor(selected_);
     summaries_.setRoute(settings_, open_ && historyReady_ && !stopping_ && !runs_.contains(selected_) && !admitting_.contains(selected_) && !goalBusy);
@@ -1134,6 +1137,7 @@ void SessionController::settle(const std::shared_ptr<Run>& run, HistoryOutcome o
 
 void SessionController::poll()
 {
+    reminders_.pollProposal();
     summaries_.poll();
     if (!stopping_ && lifetime_.isCancellationRequested()) stop();
     if (agent_ && agentLifetime_.isCancellationRequested()) detachAgent();

@@ -31,6 +31,9 @@ set(LOOM_AI_TEST_GOAL_PRIOR_AGENT "" CACHE FILEPATH "Earlier Agent package witho
 set(LOOM_AI_TEST_MEDIA_PRIOR_FILES "" CACHE FILEPATH "Earlier Files package without binary media preview")
 set(LOOM_AI_TEST_REVIEW_PRIOR_FILES "" CACHE FILEPATH "Earlier Files package with search but without turn review")
 option(LOOM_AI_TEST_REMINDERS "Verify durable scoped conversation reminders without model calls" OFF)
+option(LOOM_AI_TEST_REMINDER_MANAGEMENT "Verify approved model proposals against the installed reminder store" OFF)
+set(LOOM_AI_TEST_REMINDER_PRIOR_AGENT "" CACHE FILEPATH "Optional earlier Agent package without the reminder proposal service")
+set(LOOM_AI_TEST_REMINDER_PRIOR_HARNESS "" CACHE FILEPATH "Optional earlier Harness package without reminder management")
 option(LOOM_AI_TEST_SCHEDULED_WORKFLOW "Verify a single authorized, headless summary with local vLLM" OFF)
 option(LOOM_AI_TEST_RECURRING_WORKFLOW "Verify two authorized UTC Cron summaries across installed host restarts" OFF)
 option(LOOM_AI_TEST_CALENDAR "Verify installed calendar rules, delivery and previous Harness compatibility" OFF)
@@ -80,7 +83,7 @@ if(BUILD_TESTING)
         set_tests_properties(ai.installed_package_upgrade PROPERTIES TIMEOUT 120)
     endif()
     if(LOOM_AI_TEST_LIVE_VLLM OR LOOM_AI_TEST_REMINDERS OR LOOM_AI_TEST_CALENDAR OR LOOM_AI_TEST_WORKSPACE_QUERY OR
-       LOOM_AI_TEST_SCHEDULED_WORKFLOW OR LOOM_AI_TEST_RECURRING_WORKFLOW OR LOOM_AI_TEST_IMAGE_ATTACHMENT)
+       LOOM_AI_TEST_SCHEDULED_WORKFLOW OR LOOM_AI_TEST_RECURRING_WORKFLOW OR LOOM_AI_TEST_IMAGE_ATTACHMENT OR LOOM_AI_TEST_REMINDER_MANAGEMENT)
         find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     endif()
     if(LOOM_AI_TEST_IMAGE_ATTACHMENT)
@@ -102,6 +105,14 @@ if(BUILD_TESTING)
         add_test(NAME ai.installed_reminders COMMAND "${Python3_EXECUTABLE}" -B
             "${CMAKE_CURRENT_SOURCE_DIR}/reminder_delivery.py" $<TARGET_FILE:loom_ai_installed_test> ${installed_inputs})
         set_tests_properties(ai.installed_reminders PROPERTIES TIMEOUT 150)
+    endif()
+    if(LOOM_AI_TEST_REMINDER_MANAGEMENT)
+        add_test(NAME ai.installed_reminder_management COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/reminder_management_wire.py" "${LOOM_AI_TEST_REMINDER_PRIOR_AGENT}"
+            "${LOOM_AI_TEST_REMINDER_PRIOR_HARNESS}" $<TARGET_FILE:loom_ai_installed_test>
+            "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "${LOOM_AI_TEST_AGENT}"
+            "${LOOM_AI_TEST_HARNESS}" "" "${CMAKE_BINARY_DIR}/artifacts")
+        set_tests_properties(ai.installed_reminder_management PROPERTIES TIMEOUT 320 RESOURCE_LOCK loom_ai_local_model)
     endif()
     if(LOOM_AI_TEST_SCHEDULED_WORKFLOW)
         add_test(NAME ai.installed_scheduled_workflow COMMAND "${Python3_EXECUTABLE}" -B

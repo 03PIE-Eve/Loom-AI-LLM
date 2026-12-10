@@ -1,4 +1,5 @@
 #include "model_gateway.hpp"
+#include "reminder_proposal_request.hpp"
 #include "transport.hpp"
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -36,6 +37,8 @@ ModelResult replay(const ModelRequest& request, const Cancelled& stopped, const 
     }
     if (request.output == ModelOutput::GoalRound)
         return failure(QStringLiteral("会话目标需要支持结构化输出的本机模型。"));
+    if (request.output == ModelOutput::ReminderProposal)
+        return failure(QStringLiteral("提醒管理需要支持结构化输出的本机模型。"));
     if (last.role == "user" && !request.materialIds.isEmpty()) {
         for (const auto& tool : request.tools) {
             if (tool.toObject().value("function").toObject().value("name") == "read_material")
@@ -169,6 +172,10 @@ ModelResult runModel(const ModelRequest& input, const Cancelled& stopped, const 
             {"properties",QJsonObject{{"summary",QJsonObject{{"type","string"}}}}}};
         payload.insert("response_format", QJsonObject{{"type","json_schema"},
             {"json_schema",QJsonObject{{"name","loom_context_summary"}, {"strict",true}, {"schema",schema}}}});
+        payload.insert("max_tokens", 1024);
+    } else if (request.output == ModelOutput::ReminderProposal) {
+        payload.insert("response_format", QJsonObject{{"type", "json_schema"},
+            {"json_schema", QJsonObject{{"name", "loom_reminder_proposal"}, {"strict", true}, {"schema", reminderProposalSchema()}}}});
         payload.insert("max_tokens", 1024);
     } else if (request.output == ModelOutput::GoalRound) {
         const QJsonObject disposition{{"type", "string"}, {"enum", QJsonArray{"continue", "complete", "blocked"}}};

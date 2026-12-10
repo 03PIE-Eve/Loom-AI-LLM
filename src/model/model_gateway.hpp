@@ -13,7 +13,7 @@
 namespace loom_ai {
 
 enum class ModelProvider { Replay, Vllm };
-enum class ModelOutput { Text, Plan, ContextSummary, GoalRound };
+enum class ModelOutput { Text, Plan, ContextSummary, GoalRound, ReminderProposal };
 
 struct ModelConfig {
     ModelProvider provider = ModelProvider::Replay;
