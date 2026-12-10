@@ -64,6 +64,12 @@ ctest --preset msvc-release --no-tests=error
 
 开启本机 vLLM 和 `-DLOOM_AI_TEST_MEDIA_PREVIEW=ON`，将 `LOOM_AI_TEST_FILES` 指向支持媒体预览的包，将 `LOOM_AI_TEST_MEDIA_PRIOR_FILES` 指向 0.3.0 Files 包，运行 `ctest --preset msvc-release -R installed_media_preview --no-tests=error`。用例先通过单装 LLM 完成一次问答，再关联目录、验证旧 Files 的文本读取并原地升级。探针用 Qt 生成双色 PNG 和每页底色不同的 PDF，从工作台实际显示的图像取样，检查翻页及回到上一页。替换同路径 PDF 后验证旧快照不能继续翻页，并重新打开新版。Markdown 的原文和格式预览使用同一份文本。随后发出普通追问，回环代理和历史库分别核对全过程的模型请求与附件数。
 
+## 单 LLM 图片问答
+
+配置 `-DLOOM_AI_TEST_IMAGE_ATTACHMENT=ON` 后运行 `ctest --preset msvc-release -R '^ai\.installed_image_attachment$' --no-tests=error`。用例只安装 LLM，验证模型设置、图片逐轮确认、源文件替换拒绝、模型请求中的完整像素、后续纯文本以及冷启动历史。默认由测试回环端点返回流式回答。试验使用合成图片，验收截图位于 `artifacts/image-answer.png` 和 `artifacts/image-reopened.png`。
+
+本机视觉模型就绪后，可将 `LOOM_AI_TEST_IMAGE_ENDPOINT` 设为它的完整回环 HTTP `/v1/chat/completions` 地址，将 `LOOM_AI_TEST_IMAGE_MODEL` 设为模型 ID。模型 ID 默认采用 `qwen35-4b`。测试先在回环代理核对合成图片像素和发送范围，再转发请求并核对模型识别出的颜色。它用同一回答作为后续纯文本请求的验收基准。
+
 ## 会话目标工作轮与恢复
 
 开启本机 vLLM 和 `-DLOOM_AI_TEST_GOAL_ROUNDS=ON`，将 `LOOM_AI_TEST_GOAL_PRIOR_AGENT` 指向支持技能的 Agent 0.4.0 包，运行 `ctest --preset msvc-release -R installed_goal_rounds --no-tests=error`。测试先验证旧 Agent 可用于原有安装组合下的直接问答，单装 LLM 的直接问答完成后再启用新版 Agent。使用 `/goal` 启动文本目标，从本机模型返回中读出第一轮实际生成的词，核对后续请求使用相同报告。普通追问只使用普通会话历史。

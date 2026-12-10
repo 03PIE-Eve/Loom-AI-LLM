@@ -3,11 +3,16 @@
 #include "../skill_scope.hpp"
 #include "transcript.hpp"
 #include "send_scope.hpp"
+#include <QBuffer>
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
+#include <QImageReader>
+#include <QImageWriter>
+#include <QPainter>
 #include <QSettings>
 #include <QTextCodec>
 #include <QUuid>
@@ -39,8 +44,62 @@ HistoryMaterial snapshot(const QString& path, bool allowed, const QString& endpo
     return snapshotBytes(QFileInfo(file).fileName(), std::move(bytes), allowed, endpoint);
 }
 
+HistoryImage snapshotImage(const QString& path, const QByteArray& sourceSha256)
+{
+    QFile file(path);
+    if (!QFileInfo(file).isFile() || !file.open(QIODevice::ReadOnly))
+        throw std::runtime_error("Cannot open the selected image.");
+    auto bytes = file.read(maxModelImageBytes + 1);
+    if (file.error() != QFile::NoError || bytes.isEmpty() || bytes.size() > maxModelImageBytes)
+        throw std::runtime_error("Select an image of at most 4 MiB.");
+    if (QCryptographicHash::hash(bytes, QCryptographicHash::Sha256) != sourceSha256)
+        throw std::runtime_error("The selected image changed. Select it again before sending.");
+
+    const QByteArray format = bytes.startsWith(QByteArray::fromHex("89504e470d0a1a0a")) ? QByteArray("png") :
+                              bytes.startsWith(QByteArray::fromHex("ffd8ff")) ? QByteArray("jpeg") : QByteArray{};
+    if (format.isEmpty()) throw std::runtime_error("Select a PNG or JPEG image.");
+    QBuffer source(&bytes);
+    source.open(QIODevice::ReadOnly);
+    QImageReader reader(&source, format);
+    reader.setAutoTransform(true);
+    const auto size = reader.size();
+    constexpr int maximumSide = 4096;
+    constexpr qint64 maximumPixels = 8 * 1024 * 1024;
+    if (!size.isValid() || size.isEmpty() || size.width() > maximumSide || size.height() > maximumSide ||
+        qint64(size.width()) * size.height() > maximumPixels)
+        throw std::runtime_error("Select an image no larger than 4096 pixels per side and 8,388,608 pixels in total.");
+    const auto decoded = reader.read();
+    if (decoded.isNull()) throw std::runtime_error("Cannot decode this image.");
+
+    // Copy the oriented pixels into a fresh image so comments, EXIF and other source metadata never leave Loom.
+    QImage pixels(decoded.size(), format == "png" ? QImage::Format_ARGB32 : QImage::Format_RGB32);
+    if (pixels.isNull()) throw std::runtime_error("Cannot allocate the selected image.");
+    QPainter painter(&pixels);
+    painter.setCompositionMode(QPainter::CompositionMode_Source);
+    painter.drawImage(0, 0, decoded);
+    painter.end();
+    QByteArray image;
+    QBuffer target(&image);
+    target.open(QIODevice::WriteOnly);
+    QImageWriter writer(&target, format);
+    if (format == "jpeg") writer.setQuality(90);
+    if (!writer.write(pixels) || image.isEmpty() || image.size() > maxModelImageBytes)
+        throw std::runtime_error("Cannot prepare this image within the 4 MiB limit.");
+    return {QFileInfo(file).fileName(), std::move(image), format == "png" ? QStringLiteral("image/png") : QStringLiteral("image/jpeg"), {}};
+}
+
 QString prefsFile(const QString& directory) { return QDir(directory).filePath("models.ini"); }
 bool usesEndpoint(const ui::ModelSettings& settings) { return settings.provider == "vllm"; }
+bool imageRoute(const ui::ModelSettings& settings)
+{
+    return usesEndpoint(settings) && settings.imageInputEnabled && !settings.model.trimmed().isEmpty() &&
+           isLocalModelEndpoint(QUrl(settings.endpoint));
+}
+bool imageRouteMatches(const ui::ModelSettings& settings, const HistorySubmission& request)
+{
+    return imageRoute(settings) && request.provider == settings.provider && request.model == settings.model &&
+           request.endpoint == settings.endpoint && request.mode == "direct";
+}
 
 }
 
@@ -65,6 +124,8 @@ struct SessionController::Run {
     quint64 scheduledBinding = 0;
     bool scheduledRecurring = false;
     bool acceptsMaterials = true;
+    bool attachesImage = false;
+    QByteArray imageSourceSha256;
     QVector<ModelMessage> previous;
     pr::CancellationSource stop;
     QString draft;
@@ -175,7 +236,14 @@ std::unique_ptr<QWidget> SessionController::createPage()
             };
         }, [this](const QString& error) { showError(error); });
     });
-    connect(page_, &View::sendRequested, this, &SessionController::submit);
+    connect(page_, &View::sendRequested, this,
+        [this](const QString& text, const QString& path, bool upload, bool agentMode, const QString& id, const QString& preset) {
+            submit(text, path, upload, agentMode, id, preset);
+        });
+    connect(page_, &View::imageSendRequested, this,
+        [this](const QString& text, const QString& path, bool approved, const QString& id, const QByteArray& sourceSha256) {
+            submit(text, path, approved, false, id, {}, true, sourceSha256);
+        });
     connect(page_, &View::stopRequested, this, &SessionController::cancelSelected);
     connect(page_, &View::modelSettingsRequested, this, &SessionController::saveSettings);
     connect(page_, &View::approvalRequested, this, &SessionController::decide);
@@ -226,6 +294,10 @@ void SessionController::openDirectory(const QString& directory, bool remember)
         settings.model = prefs.value("model", "qwen35-4b").toString();
         settings.endpoint = prefs.value("endpoint", defaultVllmEndpoint().toString()).toString();
         settings.hasApiKey = hasModelCredential(QUrl(settings.endpoint));
+        settings.imageInputEnabled = usesEndpoint(settings) && !settings.model.trimmed().isEmpty() &&
+            isLocalModelEndpoint(QUrl(settings.endpoint)) &&
+            prefs.value("imageInputModel").toString() == settings.model &&
+            prefs.value("imageInputEndpoint").toString() == settings.endpoint;
         const auto reminderScope = db->reminderScope();
         const auto scheduleScope = db->scheduledWorkflowScope();
         const auto recurringScope = db->recurringWorkflowScope();
@@ -246,7 +318,8 @@ void SessionController::openDirectory(const QString& directory, bool remember)
     }, [this](const QString& reason) { opening_ = false; showError(reason); render(); });
 }
 
-void SessionController::saveSettings(QString provider, QString model, QString endpoint, const QString& key, bool clearKey)
+void SessionController::saveSettings(QString provider, QString model, QString endpoint, const QString& key, bool clearKey,
+                                     bool imageInputEnabled)
 {
     if (!open_ || stopping_) return;
     if (provider != "vllm" && provider != "replay") { showError(tr("未知模型提供方")); return; }
@@ -263,9 +336,12 @@ void SessionController::saveSettings(QString provider, QString model, QString en
     prefs.setValue("provider", provider);
     prefs.setValue("model", model.trimmed());
     prefs.setValue("endpoint", url.toString());
+    const bool images = provider == "vllm" && imageInputEnabled;
+    prefs.setValue("imageInputModel", images ? model.trimmed() : QString{});
+    prefs.setValue("imageInputEndpoint", images ? url.toString() : QString{});
     prefs.sync();
     if (prefs.status() != QSettings::NoError) { showError(tr("无法保存模型设置")); return; }
-    const Settings saved{provider, model.trimmed(), url.toString(), hasModelCredential(url)};
+    const Settings saved{provider, model.trimmed(), url.toString(), hasModelCredential(url), images};
     if (settings_.provider != saved.provider || settings_.model != saved.model || settings_.endpoint != saved.endpoint ||
         !key.isEmpty() || clearKey) {
         goalAgent_.revoke(selected_);
@@ -387,7 +463,7 @@ void SessionController::showError(const QString& message)
 }
 
 void SessionController::submit(const QString& text, const QString& path, bool upload, bool agentMode,
-                               const QString& submissionId, const QString& presetId)
+                               const QString& submissionId, const QString& presetId, bool image, const QByteArray& sourceSha256)
 {
     const QString before = selected_;
     auto reject = [&](const QString& why = {}) {
@@ -407,6 +483,8 @@ void SessionController::submit(const QString& text, const QString& path, bool up
     const bool withExcerpt = !excerpt.runId.isEmpty();
     const auto file = page_ ? page_->submittedFile(before, submissionId) : ui::WorkspaceFileDraft{};
     const bool withFile = !file.digest.isEmpty();
+    if (image && (path.isEmpty() || sourceSha256.size() != 32 || !upload || agentMode || !imageRoute(settings_)))
+        return reject(tr("请为当前本机模型启用图片输入，并确认本轮图片的发送范围。"));
     const bool withMaterial = withExcerpt || withFile || !path.isEmpty();
     if ((withExcerpt && withFile) || (!path.isEmpty() && (withExcerpt || withFile))) return reject(tr("每次可选择一个文件或一段历史回答"));
     const bool workspaceSearch = agentMode && presetId == ports::workspaceSearchPreset;
@@ -414,6 +492,8 @@ void SessionController::submit(const QString& text, const QString& path, bool up
     if (!acceptsMaterials && withMaterial) return reject(tr("此预设只接收文字，所选资料仍留在草稿中"));
     if (usesEndpoint(settings_) && withMaterial && !upload) return reject(tr("请确认本轮材料的发送范围"));
     auto run = std::make_shared<Run>();
+    run->attachesImage = image;
+    run->imageSourceSha256 = sourceSha256;
     run->input = {before, submissionId, text, settings_.provider, settings_.model,
         usesEndpoint(settings_) ? settings_.endpoint : QStringLiteral("local:replay"), {}, agentMode ? "agent" : "direct"};
     if (before.isEmpty()) run->input.workspaceId = filter_.workspace.value_or(QString{});
@@ -468,7 +548,7 @@ void SessionController::submit(const QString& text, const QString& path, bool up
         run->previous = summaries_.messagesForRun();
     }
     if (!usesOnlyCurrentText(run->presetId) && !withExcerpt && usesEndpoint(run->settings) && std::any_of(turns_.begin(), turns_.end(), [&](const HistoryTurn& turn) {
-        return turn.status == "completed" && (!turn.materials.isEmpty() || turn.endpoint != settings_.endpoint);
+        return turn.status == "completed" && (!turn.materials.isEmpty() || turn.image || turn.endpoint != settings_.endpoint);
     })) {
         const auto historyText = summaries_.usesStoredSummary() ? tr("已应用的会话摘要及后续问答") : tr("本会话以前已完成的问答文字");
         ui::askSendScope(page_, this, ui::SendScope::ConversationHistory,
@@ -477,7 +557,7 @@ void SessionController::submit(const QString& text, const QString& path, bool up
                 if (!consent || stopping_ || !page || page != page_ || selected_ != before || epoch != refresh_ ||
                     !historyReady_ || runs_.contains(before) || admitting_.contains(before) ||
                     settings_.model != run->settings.model || settings_.provider != run->settings.provider ||
-                    settings_.endpoint != run->settings.endpoint) {
+                    settings_.endpoint != run->settings.endpoint || (run->attachesImage && !imageRoute(settings_))) {
                     if (page) page->rejectSend(before, submissionId);
                     return;
                 }
@@ -508,6 +588,15 @@ void SessionController::retry(const QString& taskId)
     run->settings = {original.provider, original.model, original.endpoint, false};
     run->input = {origin, QUuid::createUuid().toString(QUuid::WithoutBraces), original.prompt, original.provider,
         original.model, original.endpoint, original.materials, original.mode};
+    if (original.image) {
+        if (!imageRouteMatches(settings_, run->input)) {
+            showError(tr("请选回本轮获准的本机模型，并启用图片输入后重试。"));
+            return;
+        }
+        run->settings = settings_;
+        run->attachesImage = true;
+        run->input.image = original.image;
+    }
     run->presetId = original.presetId;
     run->acceptsMaterials = original.mode != "agent" || presets_->acceptsMaterials(original.presetId);
     run->input.presetId = original.presetId;
@@ -521,6 +610,8 @@ void SessionController::retry(const QString& taskId)
         auto scopeText = usesOnlyCurrentText(original.presetId)
             ? tr("将原问题的本轮文字重新发送至 %1？").arg(original.endpoint)
             : tr("重发原问题及已选快照到 %1？\n%2").arg(original.endpoint, files.join(", "));
+        if (original.image) scopeText = tr("将原问题和保存的图片重新发送给 %1？\n%2\n图片：%3")
+            .arg(original.model, original.endpoint, original.image->name);
         if (original.presetId == "skill-routing") {
             QStringList entries;
             for (const auto& skill : run->routing.choices) entries.append(skill.name + " · " + skill.label);
@@ -529,7 +620,8 @@ void SessionController::retry(const QString& taskId)
         ui::askSendScope(page_, this, ui::SendScope::Retry, scopeText,
             [this, run, taskId, origin, page = page_, epoch = refresh_](std::optional<bool> consent) {
                 if (consent.value_or(false) && !stopping_ && page && page == page_ && origin == selected_ &&
-                    epoch == refresh_ && historyReady_ && !runs_.contains(origin) && !admitting_.contains(origin))
+                    epoch == refresh_ && historyReady_ && !runs_.contains(origin) && !admitting_.contains(origin) &&
+                    (!run->attachesImage || imageRouteMatches(settings_, run->input)))
                     admit(run, {}, false, taskId);
             });
         return;
@@ -584,8 +676,18 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
             run->input.materials.append(snapshotBytes(file.relative, std::move(run->workspaceBytes),
                                                      !usesEndpoint(run->settings) || upload, run->input.endpoint));
         }
-        if (!path.isEmpty()) run->input.materials.append(snapshot(path, !usesEndpoint(run->settings) || upload, run->input.endpoint));
-        run->admission = retryTask.isEmpty() ? db->submit(run->input) : db->retry(retryTask, run->input.requestKey);
+        if (!path.isEmpty()) {
+            if (run->attachesImage) run->input.image = snapshotImage(path, run->imageSourceSha256);
+            else run->input.materials.append(snapshot(path, !usesEndpoint(run->settings) || upload, run->input.endpoint));
+        }
+        if (run->attachesImage && !retryTask.isEmpty()) {
+            auto saved = db->imageForRetry(before, retryTask, run->input.model, run->input.endpoint);
+            if (!saved || !run->input.image || saved->sha256 != run->input.image->sha256)
+                throw std::runtime_error("Cannot verify the image from the original attempt.");
+            run->input.image = std::move(saved);
+        }
+        const auto approvedImage = run->input.image ? run->input.image->sha256 : QByteArray{};
+        run->admission = retryTask.isEmpty() ? db->submit(run->input) : db->retry(retryTask, run->input.requestKey, approvedImage);
         auto history = db->turns(run->admission.conversationId, HistoryTurnScope::OrdinaryContext);
         if (run->presetId == "material-workflow") {
             run->workflow.taskId = run->admission.taskId;
@@ -639,8 +741,16 @@ void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> 
     ModelRequest baseline;
     baseline.messages = std::move(run->previous);
     baseline.config = {usesEndpoint(run->settings) ? ModelProvider::Vllm : ModelProvider::Replay,
-        run->settings.model, QUrl(run->settings.endpoint)};
+        run->settings.model, QUrl(run->settings.endpoint), run->settings.imageInputEnabled};
     baseline.approvedEndpoint = baseline.config.endpoint;
+    if (run->attachesImage) {
+        if (!imageRouteMatches(settings_, run->input) || !run->input.image || run->stop.token().isCancellationRequested()) {
+            run->pending = pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Image authorization changed before dispatch"));
+            return;
+        }
+        baseline.image = ModelImage{run->input.image->content, run->input.image->mimeType, run->input.model,
+                                    QUrl(run->input.endpoint)};
+    }
     QVector<ports::Material> materials;
     QSet<QString> permitted;
     const bool enhanced = run->input.mode == "agent";

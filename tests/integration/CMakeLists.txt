@@ -16,6 +16,7 @@ option(LOOM_AI_TEST_SKILL_ROUTING "Verify live model skill selection, activation
 option(LOOM_AI_TEST_FILE_SEARCH "Verify file search and preview after upgrading the installed Files plugin" OFF)
 option(LOOM_AI_TEST_WORKSPACE_REVIEW "Verify opt-in local turn changes against an installed Files provider" OFF)
 option(LOOM_AI_TEST_MEDIA_PREVIEW "Verify local image, PDF and Markdown preview without model uploads" OFF)
+option(LOOM_AI_TEST_IMAGE_ATTACHMENT "Verify approved single-image input in an installed standalone LLM" OFF)
 option(LOOM_AI_TEST_GOAL_ROUNDS "Verify installed Wuwe work rounds and cold recovery with local vLLM" OFF)
 option(LOOM_AI_TEST_AGENT_WORKSPACE_SEARCH "Verify installed Wuwe workspace search and scoped local vLLM tool traffic" OFF)
 option(LOOM_AI_TEST_AGENT_WORKSPACE_QUERY "Verify installed Wuwe path and regex tools and their scoped local vLLM traffic" OFF)
@@ -45,7 +46,7 @@ foreach(module_lib IN ITEMS qt native requests abi)
         PATHS "${LOOM_AI_TEST_MODULE_BUILD}/src/module" NO_DEFAULT_PATH REQUIRED)
 endforeach()
 
-add_executable(loom_ai_installed_test installed_ai.cpp installed_host.cpp installed_chat.cpp installed_files.cpp installed_skills.cpp installed_reminders.cpp installed_calendar.cpp installed_workspace_review.cpp installed_media.cpp installed_goals.cpp installed_workspace_search.cpp installed_workspace_query.cpp installed_read.cpp)
+add_executable(loom_ai_installed_test installed_ai.cpp installed_host.cpp installed_chat.cpp installed_files.cpp installed_skills.cpp installed_reminders.cpp installed_calendar.cpp installed_workspace_review.cpp installed_media.cpp installed_images.cpp installed_goals.cpp installed_workspace_search.cpp installed_workspace_query.cpp installed_read.cpp)
 target_compile_features(loom_ai_installed_test PRIVATE cxx_std_17)
 target_compile_options(loom_ai_installed_test PRIVATE /utf-8 /permissive-)
 target_link_libraries(loom_ai_installed_test PRIVATE
@@ -79,8 +80,14 @@ if(BUILD_TESTING)
         set_tests_properties(ai.installed_package_upgrade PROPERTIES TIMEOUT 120)
     endif()
     if(LOOM_AI_TEST_LIVE_VLLM OR LOOM_AI_TEST_REMINDERS OR LOOM_AI_TEST_CALENDAR OR LOOM_AI_TEST_WORKSPACE_QUERY OR
-       LOOM_AI_TEST_SCHEDULED_WORKFLOW OR LOOM_AI_TEST_RECURRING_WORKFLOW)
+       LOOM_AI_TEST_SCHEDULED_WORKFLOW OR LOOM_AI_TEST_RECURRING_WORKFLOW OR LOOM_AI_TEST_IMAGE_ATTACHMENT)
         find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
+    endif()
+    if(LOOM_AI_TEST_IMAGE_ATTACHMENT)
+        add_test(NAME ai.installed_image_attachment COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/image_attachment_wire.py" $<TARGET_FILE:loom_ai_installed_test>
+            "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "" "" "" "${CMAKE_BINARY_DIR}/artifacts")
+        set_tests_properties(ai.installed_image_attachment PROPERTIES TIMEOUT 210 RESOURCE_LOCK loom_ai_local_model)
     endif()
     if(LOOM_AI_TEST_WORKSPACE_QUERY)
         if(NOT EXISTS "${LOOM_AI_TEST_FILES}" OR NOT EXISTS "${LOOM_AI_TEST_QUERY_PRIOR_FILES}")

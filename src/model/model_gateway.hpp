@@ -1,6 +1,8 @@
 #pragma once
+#include "../image_input_limits.hpp"
 #include "../model_usage.hpp"
 
+#include <QByteArray>
 #include <QJsonArray>
 #include <QStringList>
 #include <QUrl>
@@ -17,6 +19,7 @@ struct ModelConfig {
     ModelProvider provider = ModelProvider::Replay;
     QString model;
     QUrl endpoint;
+    bool imageInputEnabled = false;
 };
 
 struct ModelMessage {
@@ -32,6 +35,13 @@ struct ModelMaterial {
     bool allowModelSend = false;
 };
 
+struct ModelImage {
+    QByteArray bytes;
+    QString mimeType;
+    QString approvedModel;
+    QUrl approvedEndpoint;
+};
+
 struct ModelRequest {
     ModelConfig config;
     QVector<ModelMessage> messages;
@@ -40,6 +50,7 @@ struct ModelRequest {
     QJsonArray tools;
     QStringList materialIds;
     ModelOutput output = ModelOutput::Text;
+    std::optional<ModelImage> image;
 };
 
 enum class ModelStatus { Completed, Cancelled, Failed };

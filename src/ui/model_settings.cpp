@@ -1,5 +1,6 @@
 #include "workbench_view.hpp"
 #include "model_catalog_picker.hpp"
+#include "../model/model_gateway.hpp"
 
 #include <QCheckBox>
 #include <QComboBox>
@@ -42,18 +43,25 @@ void WorkbenchView::openModelSettings()
             return key->text().isEmpty() ? std::nullopt : std::optional<QByteArray>{key->text().toUtf8()};
         }, dialog);
     auto* modelId = catalog->editor();
+    auto* images = new QCheckBox(tr("模型支持图片输入"), dialog);
+    images->setObjectName(QStringLiteral("loomAiEnableImageInput"));
+    images->setToolTip(tr("启用后可在直接问答中选择 PNG 或 JPEG，发送前仍需确认。"));
+    images->setChecked(modelSettings_.provider == QStringLiteral("vllm") && modelSettings_.imageInputEnabled);
     fields->addRow(tr("提供方"), provider);
     fields->addRow(tr("模型 ID"), catalog);
     fields->addRow(tr("WSL vLLM 回环端点"), endpoint);
+    fields->addRow(images);
     fields->addRow(tr("API 密钥"), key);
     fields->addRow(clear);
     layout->addLayout(fields);
 
-    auto updateFields = [provider, catalog, endpoint, key, clear, saved = modelSettings_] {
+    auto updateFields = [provider, catalog, modelId, endpoint, key, clear, images, saved = modelSettings_] {
         const bool remote = provider->currentData() == QStringLiteral("vllm");
         const bool stored = remote && saved.hasApiKey && endpoint->text().trimmed() == saved.endpoint;
-        catalog->setSource(remote, QUrl(endpoint->text().trimmed(), QUrl::StrictMode));
+        const QUrl route(endpoint->text().trimmed(), QUrl::StrictMode);
+        catalog->setSource(remote, route);
         endpoint->setEnabled(remote);
+        images->setEnabled(remote && !modelId->text().trimmed().isEmpty() && loom_ai::isLocalModelEndpoint(route));
         key->setEnabled(remote && !clear->isChecked());
         key->setPlaceholderText(stored ? tr("已配置，留空保留") : tr("可选，服务启用鉴权时填写"));
         clear->setEnabled(stored);
@@ -63,14 +71,19 @@ void WorkbenchView::openModelSettings()
     connect(clear, &QCheckBox::toggled, catalog, &ModelCatalogPicker::invalidate);
     connect(dialog, &QDialog::finished, catalog, &ModelCatalogPicker::invalidate);
     connect(provider, QOverload<int>::of(&QComboBox::currentIndexChanged), dialog,
-        [updateFields](int) { updateFields(); });
+        [images, updateFields](int) { images->setChecked(false); updateFields(); });
+    connect(modelId, &QLineEdit::textChanged, dialog, [images, updateFields] {
+        images->setChecked(false);
+        updateFields();
+    });
     connect(clear, &QCheckBox::toggled, dialog, [key, updateFields](bool remove) {
         if (remove) key->clear();
         updateFields();
     });
-    connect(endpoint, &QLineEdit::textChanged, dialog, [key, clear, updateFields] {
+    connect(endpoint, &QLineEdit::textChanged, dialog, [key, clear, images, updateFields] {
         clear->setChecked(false);
         key->clear();
+        images->setChecked(false);
         updateFields();
     });
     auto* actions = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, dialog);
@@ -78,13 +91,14 @@ void WorkbenchView::openModelSettings()
     layout->addWidget(actions);
     connect(actions, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
     connect(dialog, &QDialog::finished, key, [key](int) { key->clear(); });
-    connect(actions, &QDialogButtonBox::accepted, this, [this, dialog, provider, modelId, endpoint, key, clear] {
+    connect(actions, &QDialogButtonBox::accepted, this, [this, dialog, provider, modelId, endpoint, key, clear, images] {
         const auto id = provider->currentData().toString();
         const bool remote = id == QStringLiteral("vllm");
         auto credential = remote && !clear->isChecked() ? key->text() : QString{};
         key->clear();
         emit modelSettingsRequested(id, remote ? modelId->text().trimmed() : QString{},
-            remote ? endpoint->text().trimmed() : QString{}, credential, remote && clear->isChecked());
+            remote ? endpoint->text().trimmed() : QString{}, credential, remote && clear->isChecked(),
+            images->isEnabled() && images->isChecked());
         credential.fill(QChar{});
         dialog->accept();
     });

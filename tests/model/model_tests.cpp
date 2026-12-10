@@ -61,6 +61,73 @@ static bool permissions()
     return true;
 }
 
+static bool imagePermissions()
+{
+    ModelRequest request;
+    const QUrl endpoint("http://127.0.0.1:1/v1/chat/completions");
+    request.config = {ModelProvider::Vllm, "configured", endpoint, true};
+    request.approvedEndpoint = endpoint;
+    request.messages.append({"user", "Describe this image."});
+    request.image = ModelImage{QByteArrayLiteral("\x89PNG\r\n\x1a\nPRIVATE-IMAGE"), "image/png", "configured", endpoint};
+    const auto rejected = [](const ModelRequest& denied, const QString& reason) {
+        int deltas = 0;
+        const auto result = runModel(denied, {}, [&](const QString&) { ++deltas; });
+        return result.status == ModelStatus::Failed && result.error.contains(reason) &&
+               !result.error.contains("PRIVATE-IMAGE") && deltas == 0;
+    };
+
+    auto denied = request;
+    denied.config.imageInputEnabled = false;
+    VERIFY(rejected(denied, QStringLiteral("未启用图片")));
+    denied = request;
+    denied.config.provider = ModelProvider::Replay;
+    VERIFY(rejected(denied, QStringLiteral("未启用图片")));
+    denied = request;
+    denied.config.model = "different-model";
+    VERIFY(rejected(denied, QStringLiteral("重新确认图片")));
+    denied = request;
+    denied.config.endpoint = QUrl("http://127.0.0.1:1/changed");
+    denied.approvedEndpoint = denied.config.endpoint;
+    VERIFY(rejected(denied, QStringLiteral("重新确认图片")));
+    denied = request;
+    denied.config.endpoint = QUrl("https://remote.invalid/v1/chat/completions");
+    denied.approvedEndpoint = denied.config.endpoint;
+    denied.image->approvedEndpoint = denied.config.endpoint;
+    VERIFY(rejected(denied, QStringLiteral("approved")));
+
+    denied = request;
+    denied.output = ModelOutput::Plan;
+    VERIFY(rejected(denied, QStringLiteral("直接问答")));
+    denied = request;
+    denied.tools.append(QJsonObject{{"type", "function"}});
+    VERIFY(rejected(denied, QStringLiteral("直接问答")));
+    denied = request;
+    denied.messages.prepend({"tool", "old result", "prior-action"});
+    VERIFY(rejected(denied, QStringLiteral("直接问答")));
+    denied = request;
+    denied.messages.append({"assistant", "old answer"});
+    VERIFY(rejected(denied, QStringLiteral("直接问答")));
+    denied = request;
+    denied.materialIds.append("prior-material");
+    VERIFY(rejected(denied, QStringLiteral("直接问答")));
+    denied = request;
+    denied.materials.append({"test", "text", true});
+    VERIFY(rejected(denied, QStringLiteral("直接问答")));
+
+    denied = request;
+    denied.image->mimeType = "image/svg+xml";
+    VERIFY(rejected(denied, QStringLiteral("PNG 或 JPEG")));
+    denied.image->mimeType = "image/jpeg";
+    VERIFY(rejected(denied, QStringLiteral("PNG 或 JPEG")));
+    denied = request;
+    denied.image->bytes.clear();
+    VERIFY(rejected(denied, QStringLiteral("PNG 或 JPEG")));
+    denied.image->bytes = request.image->bytes + QByteArray(static_cast<int>(maxModelImageBytes), 'x');
+    VERIFY(rejected(denied, QStringLiteral("PNG 或 JPEG")));
+    VERIFY(runModel(request, [] { return true; }, {}).status == ModelStatus::Cancelled);
+    return true;
+}
+
 static bool independentCalls()
 {
     ModelRequest first, second;
@@ -169,5 +236,5 @@ static bool sse()
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
-    return direct() && permissions() && credentialScope() && independentCalls() && tools() && sse() ? 0 : 1;
+    return direct() && permissions() && imagePermissions() && credentialScope() && independentCalls() && tools() && sse() ? 0 : 1;
 }

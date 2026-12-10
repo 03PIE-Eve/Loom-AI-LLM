@@ -56,6 +56,7 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
     for (const auto& turn : turns) {
         ui::Message prompt{ui::Message::Kind::User, turn.prompt};
         prompt.runId = turn.runId;
+        if (turn.image) prompt.imageName = turn.image->name;
         QHash<QString, ui::Reference> materials;
         for (const auto& item : turn.materials) {
             const ui::Reference ref{item.name, QString::fromUtf8(item.content), item.materialId};

@@ -4,8 +4,10 @@
 #include <QCryptographicHash>
 #include <QProcess>
 #include <QTemporaryDir>
+#include <sqlite3.h>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <stdexcept>
 
 using namespace loom_ai;
@@ -182,6 +184,109 @@ void checkUsage(const QString& directory)
     for (const auto& event : reopened.eventsAfter(branch, 0)) if (event.kind == "model_usage") seen = true;
     verify(seen, "Copied turn lost public usage evidence");
 }
+
+void checkImages(const QString& directory)
+{
+    const QString endpoint("http://127.0.0.1:8000/v1/chat/completions");
+    const QString model("vision-fixture");
+    const auto png = QByteArray::fromBase64("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pLYAAAAASUVORK5CYII=");
+    const auto sha = QCryptographicHash::hash(png, QCryptographicHash::Sha256).toHex();
+    HistoryAdmission admitted;
+    {
+        HistoryStore store(directory);
+        HistorySubmission input{{}, "image", "what is in this picture?", "vllm", model, endpoint};
+        input.image = HistoryImage{QStringLiteral("样图.png"), png, "image/png", {}};
+        admitted = store.submit(input);
+        verify(store.submit(input).runId == admitted.runId && store.submit(input).replayed,
+               "Image delivery did not reuse the original admission");
+
+        auto bad = input;
+        bad.image->content[16] = 0x10;
+        expectFailure([&] { store.submit(bad); });
+        bad = input;
+        bad.image->name = "alternate.png";
+        expectFailure([&] { store.submit(bad); });
+
+        bad = input;
+        bad.requestKey = "invalid-image";
+        bad.image->sha256 = QByteArray(64, '0');
+        expectFailure([&] { store.submit(bad); });
+        bad.image->sha256.clear();
+        bad.image->mimeType = "image/jpeg";
+        expectFailure([&] { store.submit(bad); });
+        bad.image = input.image;
+        bad.image->name = "C:/private/fixture.png";
+        expectFailure([&] { store.submit(bad); });
+        bad.image = input.image;
+        bad.image->content.resize(4 * 1024 * 1024 + 1);
+        expectFailure([&] { store.submit(bad); });
+        bad.image = input.image;
+        bad.mode = "agent";
+        expectFailure([&] { store.submit(bad); });
+        bad.mode = "direct";
+        bad.endpoint = "https://elsewhere.invalid/v1/chat/completions";
+        expectFailure([&] { store.submit(bad); });
+        bad.endpoint = endpoint;
+        bad.materials.append({"manual.txt", "text", true, endpoint});
+        expectFailure([&] { store.submit(bad); });
+        verify(store.conversations().size() == 1 && store.turns(admitted.conversationId).size() == 1,
+               "Rejected image input left a conversation or task behind");
+        verify(store.finish(admitted.runId, admitted.attemptId, HistoryOutcome::Completed, "one blue square"),
+               "Image task did not settle");
+    }
+    {
+        HistoryStore store(directory);
+        const auto& conversation = admitted.conversationId;
+        const auto turn = store.turns(conversation).front();
+        verify(turn.image && turn.image->name == QStringLiteral("样图.png") && turn.image->content.isEmpty() &&
+               turn.image->mimeType == "image/png" && turn.image->sha256 == sha && turn.materials.isEmpty(),
+               "Restored transcript lost image metadata or loaded image bytes into legacy materials");
+        verify(!store.turns(conversation, HistoryTurnScope::OrdinaryContext).front().image,
+               "Image metadata escaped into ordinary context");
+        verify(store.searchMessages("blue square").size() == 1 && store.searchMessages(QStringLiteral("样图.png")).isEmpty(),
+               "Image attachment changed message-only search behavior");
+        const auto restored = store.imageForRetry(conversation, turn.taskId, model, endpoint);
+        verify(restored && restored->content == png && restored->sha256 == sha, "Original image snapshot failed to restore");
+        verify(!store.imageForRetry(conversation, turn.taskId, "changed-model", endpoint) &&
+               !store.imageForRetry(conversation, turn.taskId, model, "http://127.0.0.1:8001/v1/chat/completions") &&
+               !store.imageForRetry("other", turn.taskId, model, endpoint), "Image was released for the wrong owner or route");
+        expectFailure([&] { store.retry(turn.taskId, "retry"); });
+        expectFailure([&] { store.retry(turn.taskId, "retry", QByteArray(64, '0')); });
+        const auto retry = store.retry(turn.taskId, "retry", sha);
+        verify(retry.runId != admitted.runId && retry.taskId == admitted.taskId && store.retry(turn.taskId, "retry", sha).replayed,
+               "Approved image retry did not create a distinct, idempotent attempt");
+        verify(store.finish(retry.runId, retry.attemptId, HistoryOutcome::Cancelled, "stopped"), "Image retry did not settle");
+
+        const auto branch = store.branchFrom(admitted.runId);
+        const auto copied = store.turns(branch).front();
+        verify(copied.taskId != turn.taskId && copied.materials.isEmpty() && copied.image && copied.image->sha256 == sha &&
+               copied.image->content.isEmpty() && !store.turns(branch, HistoryTurnScope::OrdinaryContext).front().image,
+               "Branch did not preserve photo metadata without forwarding it");
+        const auto branchImage = store.imageForRetry(branch, copied.taskId, model, endpoint);
+        verify(branchImage && branchImage->content == png && !store.imageForRetry(branch, turn.taskId, model, endpoint),
+               "Branch retry did not validate the copied task's own scope");
+    }
+    {
+        sqlite3* raw = nullptr;
+        const auto opened = sqlite3_open_v2((directory + "/history.sqlite3").toUtf8().constData(), &raw, SQLITE_OPEN_READWRITE, nullptr);
+        const std::unique_ptr<sqlite3, decltype(&sqlite3_close_v2)> legacy(raw, sqlite3_close_v2);
+        verify(opened == SQLITE_OK, "Legacy SQL fixture could not read the image database");
+        sqlite3_stmt* statement = nullptr;
+        const auto prepared = sqlite3_prepare_v2(raw, "SELECT user_version,(SELECT count(*) FROM materials) FROM pragma_user_version",
+                                                 -1, &statement, nullptr);
+        std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> proof(statement, sqlite3_finalize);
+        verify(prepared == SQLITE_OK && sqlite3_step(statement) == SQLITE_ROW && sqlite3_column_int(statement, 0) == 10 &&
+               sqlite3_column_int(statement, 1) == 0, "Image data reached legacy material rows or changed the history schema version");
+        proof.reset();
+        verify(sqlite3_exec(raw, "UPDATE task_image_snapshots_v1 SET content=CAST(substr(content,1,16)||X'10'||substr(content,18) AS BLOB)",
+                            nullptr, nullptr, nullptr) == SQLITE_OK, "Could not simulate image data corruption");
+    }
+    HistoryStore reopened(directory);
+    verify(!reopened.imageForRetry(admitted.conversationId, admitted.taskId, model, endpoint),
+           "Corrupted image was available for retry");
+    expectFailure([&] { reopened.retry(admitted.taskId, "after-corruption", sha); });
+    verify(reopened.turns(admitted.conversationId).size() == 2, "Corrupted image retry added a Run");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -196,10 +301,12 @@ int main(int argc, char** argv)
         }
         QTemporaryDir history;
         QTemporaryDir crash;
-        verify(history.isValid() && crash.isValid(), "Could not create test directories");
+        QTemporaryDir images;
+        verify(history.isValid() && crash.isValid() && images.isValid(), "Could not create test directories");
         checkHistory(history.path());
         checkUsage(history.path());
         checkCrashRecovery(crash.path());
+        checkImages(images.path());
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

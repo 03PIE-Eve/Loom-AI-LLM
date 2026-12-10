@@ -13,6 +13,7 @@
 #include <QTimer>
 #include <QFileDialog>
 #include <QFile>
+#include <QImage>
 #include <QInputDialog>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -193,6 +194,136 @@ void overlappingSends(WorkbenchView& view)
     require(prompt->toPlainText() == "message in B", "failed admission retains the draft");
 }
 
+void directImageComposerFlow()
+{
+    WorkbenchView view;
+    view.resize(980, 660);
+    view.show();
+    const QVector<SessionSummary> sessions{{"image", "Images"}, {"text", "Text"}};
+    view.setSessions(sessions, "image");
+    auto* prompt = item<QPlainTextEdit>(view, "loomAiPrompt");
+    auto* image = item<QPushButton>(view, "loomAiAddImage");
+    auto* send = item<QPushButton>(view, "loomAiSend");
+    auto* consent = item<QCheckBox>(view, "loomAiAllowMaterialUpload");
+    auto* attachment = item<QLabel>(view, "loomAiMaterial");
+    QTemporaryDir source;
+    require(source.isValid(), "temporary image attachment source");
+    const auto path = source.filePath("preview.png");
+    QImage png(3, 2, QImage::Format_RGB32);
+    png.fill(Qt::yellow);
+    require(png.save(path, "PNG"), "write image fixture");
+    QFile imageFile(path);
+    require(imageFile.open(QIODevice::ReadOnly), "read image fixture");
+    const auto expectedDigest = QCryptographicHash::hash(imageFile.readAll(), QCryptographicHash::Sha256);
+    imageFile.close();
+    ModelSettings settings{"vllm", "vision-model", "http://127.0.0.1:8000/v1/chat/completions", false};
+    view.setModelSettings(settings);
+    prompt->setPlainText(" describe the image ");
+    require(image->isHidden() && send->isEnabled(), "default model permits text and does not expose image input");
+    settings.imageInputEnabled = true;
+    view.setModelSettings(settings);
+    require(!image->isHidden() && image->isEnabled() && consent->isHidden(), "explicit vLLM capability makes image selection available");
+
+    auto selectImage = [&](const QString& selectedPath) {
+        image->click();
+        auto* chooser = item<QFileDialog>(view, "loomAiImagePicker");
+        require(chooser->nameFilters().join(' ').contains("*.png *.jpg *.jpeg"), "picker lists supported image formats");
+        require(QMetaObject::invokeMethod(chooser, "fileSelected", Qt::DirectConnection, Q_ARG(QString, selectedPath)),
+                "local image picker publishes the selected path");
+        chooser->reject();
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    };
+    selectImage(path);
+    require(attachment->text().contains("preview.png") && !consent->isHidden() && !consent->isChecked() && !send->isEnabled(),
+            "image is visible and cannot leave before consent");
+    require(consent->text().contains(settings.endpoint) && consent->text().contains(settings.model), "image consent names model and endpoint");
+
+    QString submission, sentPath, sentPrompt;
+    QByteArray sentDigest;
+    int imageCalls = 0, textCalls = 0;
+    bool approved = false;
+    QObject calls;
+    QObject::connect(&view, &WorkbenchView::imageSendRequested, &calls,
+        [&](const QString& text, const QString& file, bool allow, const QString& token, const QByteArray& digest) {
+            ++imageCalls;
+            sentPrompt = text;
+            sentPath = file;
+            approved = allow;
+            submission = token;
+            sentDigest = digest;
+        });
+    QObject::connect(&view, &WorkbenchView::sendRequested, &calls, [&] { ++textCalls; });
+    auto* shortcut = prompt->findChild<QShortcut*>();
+    require(shortcut && QMetaObject::invokeMethod(shortcut, "activated"), "trigger image send shortcut without consent");
+    require(imageCalls == 0 && textCalls == 0, "shortcut does not send an unapproved image or a fallback text");
+
+    consent->click();
+    view.setModelSettings(settings);
+    require(consent->isChecked() && send->isEnabled(), "rerendering the same route preserves consent");
+    view.setSessions(sessions, "text");
+    require(attachment->isHidden() && consent->isHidden(), "image and approval respect draft ownership");
+    view.setSessions(sessions, "image");
+    require(consent->isChecked(), "return restores the same consented draft");
+    settings.model = "other-vision-model";
+    view.setModelSettings(settings);
+    require(!consent->isChecked() && !send->isEnabled(), "model change invalidates image consent");
+    consent->click();
+    settings.endpoint = "http://127.0.0.1:8001/v1/chat/completions";
+    view.setModelSettings(settings);
+    require(!consent->isChecked() && !send->isEnabled(), "endpoint change invalidates image consent");
+    consent->click();
+    settings.imageInputEnabled = false;
+    view.setModelSettings(settings);
+    require(image->isHidden() && consent->isHidden() && !send->isEnabled(), "losing image capability preserves the draft without sending");
+    settings.imageInputEnabled = true;
+    view.setModelSettings(settings);
+    require(!consent->isChecked() && !send->isEnabled(), "restored capability requires renewed consent");
+
+    consent->click();
+    view.setAgentAvailable(true);
+    auto* mode = item<QComboBox>(view, "loomAiMode");
+    mode->setCurrentIndex(mode->findData(true));
+    require(image->isHidden() && !send->isEnabled(), "Agent mode never accepts a direct image draft");
+    mode->setCurrentIndex(mode->findData(false));
+    require(!consent->isChecked(), "returning from Agent requires renewed consent");
+    consent->click();
+    selectImage(source.filePath("missing.png"));
+    require(!consent->isChecked() && !send->isEnabled() && attachment->text().contains("preview.png"),
+            "unreadable replacement cannot reuse the previous approval");
+    consent->click();
+    png.fill(Qt::blue);
+    require(png.save(path, "PNG"), "replace the original image after consent");
+    send->click();
+    require(imageCalls == 1 && textCalls == 0 && approved && sentPath == path && sentPrompt == "describe the image" &&
+            !submission.isEmpty() && sentDigest == expectedDigest,
+            "image sends through the separate direct-image entry with scoped consent");
+    view.rejectSend("image", submission);
+    require(!attachment->isHidden() && !prompt->toPlainText().isEmpty(), "rejected image send retains the draft");
+    send->click();
+    view.acceptSend("image", submission);
+    require(imageCalls == 2 && attachment->isHidden() && consent->isHidden() && prompt->toPlainText().isEmpty(),
+            "accepting the current image submission clears the draft");
+
+    selectImage(path);
+    prompt->setPlainText("Return to text");
+    item<QPushButton>(view, "loomAiRemoveMaterial")->click();
+    require(attachment->isHidden() && send->isEnabled(), "removing the attachment restores text-only send");
+    send->click();
+    require(textCalls == 1, "ordinary text still uses the original send entry");
+
+    Message prior;
+    prior.kind = Message::Kind::User;
+    prior.text = "Recognize the image";
+    prior.runId = "image-run";
+    view.setTranscript({prior});
+    require(view.findChild<QLabel*>("loomAiHistoryImage") == nullptr, "plain history has no image label");
+    prior.imageName = "<sample>.png";
+    view.setTranscript({prior});
+    auto* historyImage = item<QLabel>(view, "loomAiHistoryImage");
+    require(historyImage->text().contains(prior.imageName) && historyImage->textFormat() == Qt::PlainText,
+            "loaded image metadata updates the bubble and displays the literal name");
+}
+
 void catalogActions(WorkbenchView& view)
 {
     QObject owner;
@@ -311,22 +442,29 @@ void modelSettingsFlow(WorkbenchView& view)
 {
     const auto id = QStringLiteral("example-chat");
     const auto endpoint = QStringLiteral("http://127.0.0.1:8000/v1/chat/completions");
-    view.setModelSettings({QStringLiteral("vllm"), id, endpoint, true});
+    view.setModelSettings({QStringLiteral("vllm"), id, endpoint, true, true});
     item<QPushButton>(view, "loomAiModel")->click();
     auto* dialog = item<QDialog>(view, "loomAiModelSettings");
     auto* field = item<QLineEdit>(*dialog, "loomAiApiKey");
+    auto* model = item<QLineEdit>(*dialog, "loomAiModelId");
+    auto* imageInput = item<QCheckBox>(*dialog, "loomAiEnableImageInput");
     require(field->text().isEmpty() && field->echoMode() == QLineEdit::Password,
         "a saved credential is never returned and entry is masked");
     bool saved = false;
     QObject calls;
     QObject::connect(&view, &WorkbenchView::modelSettingsRequested, &calls,
-        [&](const QString& provider, const QString& model, const QString& url, const QString& key, bool clear) {
-            saved = provider == QStringLiteral("vllm") && model == id && url == endpoint
-                && key == QStringLiteral("test-value") && !clear;
+        [&](const QString& provider, const QString& savedModel, const QString& url, const QString& key, bool clear, bool images) {
+            saved = provider == QStringLiteral("vllm") && savedModel == id && url == endpoint
+                && key == QStringLiteral("test-value") && !clear && images;
         });
+    require(imageInput->isEnabled() && imageInput->isChecked(), "stored image capability applies to the same vLLM route");
+    model->setText("different-model");
+    require(!imageInput->isChecked(), "editing the model clears opt-in for the old route");
+    model->setText(id);
+    imageInput->click();
     field->setText(QStringLiteral("test-value"));
     item<QDialogButtonBox>(*dialog, "loomAiModelActions")->button(QDialogButtonBox::Save)->click();
-    require(saved && field->text().isEmpty(), "save hands credential to controller then clears its widget");
+    require(saved && field->text().isEmpty(), "save hands capability and credential to controller then clears its credential widget");
 }
 
 void presetFlow(WorkbenchView& view)
@@ -1197,6 +1335,7 @@ int main(int argc, char* argv[])
     view.resize(980, 660);
     view.show();
     composerFlow(view);
+    directImageComposerFlow();
     overlappingSends(view);
     QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     transcriptAndApproval(view);

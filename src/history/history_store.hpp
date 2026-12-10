@@ -53,6 +53,13 @@ struct HistoryMaterial {
     QByteArray sha256;  // Lowercase hex, calculated by the store.
 };
 
+struct HistoryImage {
+    QString name;
+    QByteArray content;
+    QString mimeType;
+    QByteArray sha256; // Lowercase hex, calculated by the store.
+};
+
 struct HistorySubmission {
     QString conversationId, requestKey, prompt, provider, model, endpoint;
     QVector<HistoryMaterial> materials;
@@ -60,6 +67,7 @@ struct HistorySubmission {
     QString presetId;
     QString workspaceId; // Used only on first submission, before a conversation exists.
     bool reviewFiles = false;
+    std::optional<HistoryImage> image;
 };
 
 struct HistoryAdmission {
@@ -73,6 +81,7 @@ struct HistoryTurn {
     QVector<HistoryMaterial> materials;
     QString mode;
     QString presetId;
+    std::optional<HistoryImage> image; // Transcript metadata; bytes are loaded only for an approved retry.
 };
 
 struct HistoryEvent {
@@ -207,7 +216,9 @@ public:
     void setPreferredPreset(const QString& id, const QString& presetId);
     QString branchFrom(const QString& completedRunId, const QString& title = {});
     HistoryAdmission submit(const HistorySubmission& submission);
-    HistoryAdmission retry(const QString& taskId, const QString& requestKey);
+    HistoryAdmission retry(const QString& taskId, const QString& requestKey, const QByteArray& approvedImageSha256 = {});
+    std::optional<HistoryImage> imageForRetry(const QString& conversationId, const QString& taskId,
+                                              const QString& model, const QString& endpoint) const;
     bool requestCancel(const QString& runId);
     bool finish(const QString& runId, const QString& attemptId, HistoryOutcome outcome, const QString& text,
                 const QStringList& references = {}, const ModelUsage& usage = {}, const QString& reviewMetadata = {},

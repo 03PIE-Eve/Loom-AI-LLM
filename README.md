@@ -17,6 +17,10 @@ cmake --build --preset msvc-release --target loom_ai_llm_package
 
 已启动本机 vLLM 后，可在配置阶段设置 `-DLOOM_AI_LIVE_VLLM_TESTS=ON`，并执行 `ctest --preset msvc-release -L live --output-on-failure`。测试在临时历史库中发送合成消息，验证连续两轮回答和取消。可通过 `LOOM_AI_VLLM_ENDPOINT`、`LOOM_AI_VLLM_MODEL` 指定其他本机部署。
 
+## 图片问答
+
+本机 vLLM 的模型与部署均支持图片时，在模型设置中勾选「模型支持图片输入」。在直接问答中添加一张 PNG 或 JPEG，再确认发送给当前模型。文件上限为 4 MiB，最长边为 4096 像素，总像素最多 8,388,608。Loom 发送当前消息的获准图片快照，在历史中显示文件名，并为显式重试保存快照。普通追问可携带获准的问答文字，历史图片本身留在原任务库。图片输入可随时在模型设置中关闭。
+
 ## 会话目标
 
 启用支持目标运行的 Agent 后，通过「目标」或输入 `/goal` 打开目标面板。填写目标和最大工作轮数，核对接收模型与端点后启动。Agent 使用 Wuwe 执行各轮，会话展示已完成的报告。暂停执行、切换会话或退出工作台会解除续跑许可。打开原会话后可以查看已完成的报告，再通过目标面板选择恢复。
