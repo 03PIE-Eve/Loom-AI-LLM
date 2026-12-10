@@ -1631,6 +1631,61 @@ void delegatedReviewScope()
     require(!child && !view.findChild<QWidget*>("loomAiDelegatedReview"), "late review recreated a dismissed child");
 }
 
+void workspaceDirectoryDraft()
+{
+    WorkbenchView view;
+    view.resize(900, 640);
+    view.show();
+    view.activateWindow();
+    const QVector<SessionSummary> sessions{{"one", "One"}, {"two", "Two"}};
+    view.setSessions(sessions, "one");
+    const files::WorkspaceRoot root{"C:/project-a", "identity-a"};
+    view.setFileScope("project-a", root, true);
+    auto* prompt = item<QPlainTextEdit>(view, "loomAiPrompt");
+    auto* menu = item<QListWidget>(view, "loomAiComposerMenu");
+    auto* send = item<QPushButton>(view, "loomAiSend");
+    prompt->setFocus();
+    QApplication::processEvents();
+    QObject::connect(&view, &WorkbenchView::directoryCandidatesRequested, &view,
+                    [&](quint64 request, const QString& workspace, const files::WorkspaceRoot& actual, const QString& parent) {
+        require(workspace == "project-a" && actual.path == root.path && actual.identity == root.identity && parent.isEmpty(),
+                "directory completion uses the current registered root");
+        QTimer::singleShot(0, &view, [&view, request] { view.setDirectoryCandidates(request, {"reports 2026"}); });
+    });
+    prompt->insertPlainText("Inspect @rep");
+    QApplication::processEvents();
+    require(menu->isVisible() && menu->count() == 1, "matching directory appears in its own completion row");
+    QKeyEvent enter(QEvent::KeyPress, Qt::Key_Return, Qt::NoModifier);
+    QApplication::sendEvent(prompt, &enter);
+    require(prompt->toPlainText().trimmed() == "Inspect @\"reports 2026/\"" && prompt->extraSelections().size() == 1,
+            "selected directory is canonical text and highlighted in the draft");
+
+    prompt->moveCursor(QTextCursor::Start);
+    prompt->insertPlainText("Please ");
+    view.setSessions(sessions, "two");
+    require(prompt->toPlainText().isEmpty() && prompt->extraSelections().isEmpty(), "another draft carries no selected directory");
+    view.setSessions(sessions, "one");
+    require(prompt->toPlainText().trimmed() == "Please Inspect @\"reports 2026/\"" && prompt->extraSelections().size() == 1,
+            "restoring the draft restores the shifted occurrence");
+
+    QString submission;
+    QObject::connect(&view, &WorkbenchView::sendRequested, &view,
+                    [&](const QString&, const QString&, bool, bool, const QString& id) { submission = id; });
+    view.setFileScope("project-b", {"C:/project-b", "identity-b"}, true);
+    send->click();
+    const auto selected = view.submittedDirectories("one", submission);
+    require(selected.size() == 1 && selected.first().workspace == "project-a" &&
+            selected.first().root.identity == root.identity && selected.first().relative == "reports 2026",
+            "switching scope never rebinds a selected reference to the new root");
+    view.rejectSend("one", submission);
+    auto cursor = prompt->textCursor();
+    cursor.setPosition(prompt->toPlainText().indexOf('@') + 3);
+    cursor.deleteChar();
+    require(prompt->extraSelections().isEmpty(), "editing a selected occurrence releases its binding");
+    send->click();
+    require(view.submittedDirectories("one", submission).isEmpty(), "manually edited text is not a discovered reference");
+}
+
 void delegatedReviewNavigation()
 {
     WorkbenchView view;
@@ -2168,6 +2223,7 @@ int main(int argc, char* argv[])
     contributedBrowserSearchResults();
     coldSearchPreviewHandoff();
     workspaceSearchArtifactResults();
+    workspaceDirectoryDraft();
     delegatedReviewScope();
     delegatedReviewNavigation();
     conversationDeliverablesFlow();

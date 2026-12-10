@@ -1412,6 +1412,8 @@ int main(int argc, char** argv)
                                             "session-catalog-reopen", "session-catalog-move"};
             const QStringList orderPhases{"session-order-init", "session-order-arrange",
                                           "session-order-reopen", "session-order-reset"};
+            const QStringList directoryReferencePhases{"directory-reference-init", "directory-reference-reopen",
+                                                       "directory-reference-replaced-root"};
             const QStringList reminderPhases{"reminder-init", "reminder-init-other", "reminder-create", "reminder-check-other",
                                             "reminder-deliver", "reminder-reopen", "calendar-old", "calendar-create",
                                             "calendar-reopen", "calendar-deliver", "calendar-final", "reminder-init-management",
@@ -1419,7 +1421,7 @@ int main(int argc, char** argv)
             const QStringList artifactPhases{"live-agent-workspace-artifact", "reopen-agent-workspace-artifact",
                                              "legacy-agent-workspace-artifact", "restore-agent-workspace-artifact"};
             verify(live.isEmpty() || compactionPhases.contains(live) || titlePhases.contains(live) || indexedHistoryPhases.contains(live) ||
-                catalogPhases.contains(live) || orderPhases.contains(live) ||
+                catalogPhases.contains(live) || orderPhases.contains(live) || directoryReferencePhases.contains(live) ||
                 artifactPhases.contains(live) || workflowPhases.contains(live) || scheduledPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
@@ -1493,6 +1495,12 @@ int main(int argc, char** argv)
             if (orderPhases.contains(live)) {
                 const auto shared = qEnvironmentVariable("LOOM_AI_SESSION_ORDER_TRIAL");
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated session order trial");
+                child(arguments, live, shared);
+                return 0;
+            }
+            if (directoryReferencePhases.contains(live)) {
+                const auto shared = qEnvironmentVariable("LOOM_AI_DIRECTORY_REFERENCE_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated directory-reference trial");
                 child(arguments, live, shared);
                 return 0;
             }
@@ -1846,6 +1854,19 @@ int main(int argc, char** argv)
             host.showChat();
             waitForDirectOnly(host);
             exerciseInstalledSessionOrder(host, phase);
+            host.close();
+        }
+        else if (phase.startsWith("directory-reference-")) {
+            const QDir trial(root);
+            InstalledHost host(input.runtime, trial.filePath("workspace"));
+            if (phase == "directory-reference-init") {
+                install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+            }
+            host.showChat();
+            waitForDirectOnly(host);
+            exerciseInstalledDirectoryReference(host, qEnvironmentVariable("LOOM_AI_TEST_FILES_PACKAGE"),
+                                                root, input.evidence, phase);
             host.close();
         }
         else if (phase == QStringLiteral("live-summary")) exerciseLiveSummary(input, root);

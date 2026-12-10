@@ -5,6 +5,7 @@
 #include "scheduled_workflow_dialog.hpp"
 #include <loom_ai/agent_presets.hpp>
 #include "workspace_browser.hpp"
+#include "workspace_directory_reference.hpp"
 #include "workspace_review_pane.hpp"
 #include "workspace_search_view.hpp"
 
@@ -203,6 +204,8 @@ public:
     void openWorkspaceReview(const QString& metadata, std::shared_ptr<const ReviewReport> report);
     WorkspaceFileDraft submittedFile(const QString& originSession, const QString& submissionId) const;
     HistoryExcerpt submittedExcerpt(const QString& originSession, const QString& submissionId) const;
+    void setDirectoryCandidates(quint64 request, const QStringList& directories);
+    QVector<WorkspaceDirectoryReference> submittedDirectories(const QString& origin, const QString& submissionId) const;
 
 Q_SIGNALS:
     void newSessionRequested();
@@ -254,12 +257,19 @@ Q_SIGNALS:
     void workspaceSearchArtifactRequested(const QString& conversation, const QString& run);
     void workspaceRootRequested(const QString& workspace, const QString& path);
     void workspaceBrowserSelectionInvalidated();
+    void directoryCandidatesRequested(quint64 request, const QString& workspace, const files::WorkspaceRoot& root,
+                                      const QString& relativeParent);
+    void directoryCandidatesCancelled();
     void retryRequested(const QString& taskId);
 
 protected:
     bool eventFilter(QObject* object, QEvent* event) override;
 
 private:
+    struct DirectoryMention {
+        int start, length;
+        WorkspaceDirectoryReference reference;
+    };
     struct ComposerDraft {
         QString text;
         QString materialPath;
@@ -268,6 +278,7 @@ private:
         HistoryExcerpt excerpt;
         QString excerptPreview;
         WorkspaceFileDraft file;
+        QVector<DirectoryMention> directories;
         bool upload = false;
         quint64 revision = 0;
         bool hasMaterial() const
@@ -285,6 +296,10 @@ private:
     };
 
     void buildPage();
+    void buildDirectoryPresentation();
+    void chooseDirectoryMention(int start, const QString& relative, const QString& mention);
+    void updateDirectoryCompletionAvailability();
+    void updateDirectoryDraftHighlights();
     void buildConversationStatistics();
     void openConversationDiagnostics();
     void closeConversationDiagnostics();
@@ -463,6 +478,7 @@ private:
         QVector<loom_ai::ports::AgentPreset> skills;
         loom_ai::ports::WorkspaceSearchScope search;
         bool lockAttachmentApproval = false;
+        QVector<WorkspaceDirectoryReference> directories;
     };
     QHash<QString, Submitted> submissions_;
     QVector<loom_ai::ports::AgentPreset> routingSkills_;

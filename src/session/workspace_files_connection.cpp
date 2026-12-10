@@ -9,6 +9,12 @@ WorkspaceFilesConnection::WorkspaceFilesConnection(std::function<void()> changed
 
 bool WorkspaceFilesConnection::available() const { return ref_ && !lifetime_.isCancellationRequested(); }
 
+bool WorkspaceFilesConnection::matchesWorkspace(const QString& workspace, const ports::WorkspaceRoot& root) const
+{
+    return available() && !identifying_ && !workspace.isEmpty() && workspace == group_.id &&
+        !root.identity.isEmpty() && root.identity == group_.rootIdentity && root.path == group_.rootPath;
+}
+
 void WorkspaceFilesConnection::cancelPanel()
 {
     cancelRootSelection();
@@ -28,6 +34,8 @@ bool WorkspaceFilesConnection::cancelRootSelection()
 
 void WorkspaceFilesConnection::cancelReads()
 {
+    directoryScopeStop_.requestCancel();
+    directoryScopeStop_ = pr::CancellationSource{};
     for (const auto& source : reads_) source.requestCancel();
 }
 
@@ -115,6 +123,25 @@ void WorkspaceFilesConnection::bind(Browser* panel)
                  if (panel && !token.isCancellationRequested()) panel->previewResult(request, *out, error);
              });
     });
+}
+
+void WorkspaceFilesConnection::listDirectory(const QString& workspace, const ports::WorkspaceRoot& root, const QString& relative,
+                                             pr::CancellationSource stop, Listed done)
+{
+    if (!matchesWorkspace(workspace, root)) {
+        done(tr("所选目录的工作区或根目录已变更，请重新选择"), {});
+        return;
+    }
+    auto out = std::make_shared<ports::WorkspaceListing>();
+    const auto id = ++nextRead_;
+    reads_.insert(id, stop);
+    const auto token = stop.token();
+    call(token, [root, relative, token, out](auto& port) { return port.list(root, relative, token, out); },
+         [this, id, out, done = std::move(done)](QString error) {
+             reads_.remove(id);
+             const bool ok = error.isEmpty();
+             done(std::move(error), ok ? std::move(*out) : ports::WorkspaceListing{});
+         });
 }
 
 void WorkspaceFilesConnection::snapshot(const File& file, pr::CancellationSource stop, Read done)

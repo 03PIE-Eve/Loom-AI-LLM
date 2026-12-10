@@ -1,4 +1,5 @@
 #include "session_controller.hpp"
+#include "workspace_directory_reference.hpp"
 #include "context_compaction.hpp"
 #include "history_location.hpp"
 #include "local_data_uninstall.hpp"
@@ -122,6 +123,9 @@ struct SessionController::Run {
     SkillRoutingAdmission routing;
     QString routedToken;
     ui::WorkspaceFileDraft file;
+    QVector<ui::WorkspaceDirectoryReference> directories;
+    QPointer<View> directoryPage;
+    pr::CancellationToken directoryScope;
     QByteArray workspaceBytes;
     WorkspaceReviewConnection::Job review;
     ports::WorkspaceSearchScope searchScope;
@@ -197,15 +201,20 @@ void SessionController::bindTo(pr::CancellationToken token)
 std::unique_ptr<QWidget> SessionController::createPage()
 {
     cancelHistorySearch();
+    cancelDirectoryCandidates();
     if (page_) page_->closeHistorySearch();
     for (const auto& run : admitting_)
-        if (run->preparingBudget) run->stop.requestCancel();
+        if (run->preparingBudget || !run->directories.isEmpty()) run->stop.requestCancel();
     auto view = std::make_unique<View>();
     page_ = view.get();
     connect(view.get(), &QObject::destroyed, this, [this] {
-        if (!page_) cancelHistorySearch();
+        if (!page_) {
+            cancelHistorySearch();
+            cancelDirectoryCandidates();
+        }
         for (const auto& run : admitting_)
-            if (run->preparingBudget && run->compactionPage.isNull()) run->stop.requestCancel();
+            if ((run->preparingBudget && run->compactionPage.isNull()) ||
+                (!run->directories.isEmpty() && run->directoryPage.isNull())) run->stop.requestCancel();
     });
     goalAgent_.bind(*view);
     view->setCatalogFilter(filter_.title, filter_.archived);
@@ -229,6 +238,13 @@ std::unique_ptr<QWidget> SessionController::createPage()
     reminders_.bind(page_);
     schedules_.bind(*view);
     files_.bind(page_->fileBrowser());
+    connect(view.get(), &View::directoryCandidatesRequested, this,
+        [this, owner = view.get()](quint64 request, const QString& workspace, const ports::WorkspaceRoot& root, const QString& parent) {
+            if (page_ == owner) requestDirectoryCandidates(request, workspace, root, parent);
+        });
+    connect(view.get(), &View::directoryCandidatesCancelled, this, [this, owner = view.get()] {
+        if (page_ == owner) cancelDirectoryCandidates();
+    });
     fileSearch_.bind(page_->fileBrowser());
     fileMedia_.bind(page_->fileBrowser());
     connect(page_, &View::workspaceRootRequested, this, [this](const QString& workspace, const QString& path) {
@@ -321,6 +337,39 @@ void SessionController::openDelegatedReview(const QString& conversation, const Q
     if (review == delegatedReviews_.cend()) return;
     page_->showDelegatedReview(conversation, review->runId, review->childId, review->prompt,
                               review->report, review->model, review->copied);
+}
+
+void SessionController::cancelDirectoryCandidates()
+{
+    directoryCandidatesStop_.requestCancel();
+    directoryCandidatesStop_ = pr::CancellationSource{};
+}
+
+void SessionController::requestDirectoryCandidates(quint64 request, const QString& workspace, const ports::WorkspaceRoot& root,
+                                                   const QString& relativeParent)
+{
+    cancelDirectoryCandidates();
+    if (!page_ || stopping_ || !historyReady_) return;
+    const auto owner = selected_.isEmpty() ? filter_.workspace.value_or(QString{}) : selectedWorkspaceId_;
+    if (workspace != owner || !ui::isWorkspaceDirectoryPath(relativeParent, true)) {
+        page_->setDirectoryCandidates(request, {});
+        return;
+    }
+    const auto token = directoryCandidatesStop_.token();
+    files_.listDirectory(workspace, root, relativeParent, directoryCandidatesStop_,
+        [this, page = page_, request, relativeParent, token](QString error, ports::WorkspaceListing listing) {
+            if (!page || page != page_ || stopping_ || token.isCancellationRequested() || !historyReady_) return;
+            QStringList directories;
+            if (error.isEmpty()) {
+                const auto prefix = relativeParent.isEmpty() ? QString{} : relativeParent + '/';
+                for (const auto& entry : listing.entries) {
+                    const auto directory = prefix + entry.name;
+                    if (entry.directory && !entry.name.isEmpty() && !entry.name.contains('/') && ui::isWorkspaceDirectoryPath(directory))
+                        directories.append(directory);
+                }
+            }
+            page->setDirectoryCandidates(request, directories);
+        });
 }
 
 void SessionController::openHistoryImage(const QString& conversation, const QString& run)
@@ -496,9 +545,11 @@ void SessionController::saveSettings(QString provider, QString model, QString en
 void SessionController::load(const QString& id)
 {
     if (!open_ || stopping_) return;
+    cancelDirectoryCandidates();
     for (const auto& run : admitting_) {
-        if (run->preparingBudget && (id != run->input.conversationId || filter_.workspace != run->originFilter.workspace ||
-                filter_.archived != run->originFilter.archived))
+        if ((run->preparingBudget || !run->directories.isEmpty()) &&
+            (id != run->input.conversationId || filter_.workspace != run->originFilter.workspace ||
+             filter_.archived != run->originFilter.archived))
             run->stop.requestCancel();
     }
     historyReady_ = false;
@@ -673,6 +724,22 @@ void SessionController::submit(const QString& text, const QString& path, bool up
     run->input.allowAutomaticTitle = before.isEmpty() && !agentMode && settings_.autoTitle;
     run->titlePolicyGeneration = titlePolicyGeneration_;
     run->file = file;
+    if (page_) {
+        const auto directories = page_->submittedDirectories(before, submissionId);
+        const auto owner = before.isEmpty() ? run->input.workspaceId : selectedWorkspaceId_;
+        QSet<QString> paths;
+        for (const auto& dir : directories) {
+            if (dir.workspace != owner || !files_.matchesWorkspace(owner, dir.root) || !ui::isWorkspaceDirectoryPath(dir.relative))
+                return reject(tr("目录引用已失效。请重新选择目录，或移除引用后发送。"));
+            if (paths.contains(dir.relative)) continue;
+            paths.insert(dir.relative);
+            run->directories.append(dir);
+        }
+        if (!run->directories.isEmpty()) {
+            run->directoryPage = page_;
+            run->directoryScope = files_.directoryScopeLifetime();
+        }
+    }
     const auto review = page_ ? page_->submittedReview(before, submissionId) : ui::WorkspaceReviewScope{};
     if (!review.workspace.isEmpty()) {
         run->review = fileReview_.request(review);
@@ -819,6 +886,53 @@ void SessionController::admit(std::shared_ptr<Run> run, const QString& path, boo
     admitting_.insert(before, run);
     lastError_.clear();
     run->originFilter = filter_;
+    if (!run->directories.isEmpty()) {
+        render();
+        return verifyDirectoryReferences(run, path, upload);
+    }
+    prepareAdmission(run, path, upload, retryTask);
+}
+
+bool SessionController::directoryReferencesCurrent(const Run& run) const
+{
+    if (run.directories.isEmpty()) return true;
+    const auto& reference = run.directories.first();
+    const auto owner = selected_.isEmpty() ? run.input.workspaceId : selectedWorkspaceId_;
+    return !stopping_ && open_ && run.directoryPage && run.directoryPage == page_ &&
+        selected_ == run.input.conversationId && filter_.workspace == run.originFilter.workspace &&
+        filter_.archived == run.originFilter.archived && !run.directoryScope.isCancellationRequested() &&
+        !run.stop.token().isCancellationRequested() && reference.workspace == owner &&
+        files_.matchesWorkspace(owner, reference.root);
+}
+
+void SessionController::revokeDirectoryReferences(const QString& conversation, const QString& workspace)
+{
+    for (const auto& run : admitting_) {
+        if (run->directories.isEmpty() || (!conversation.isEmpty() && conversation != run->input.conversationId) ||
+            (!workspace.isEmpty() && workspace != run->directories.first().workspace)) continue;
+        run->stop.requestCancel();
+    }
+}
+
+void SessionController::verifyDirectoryReferences(std::shared_ptr<Run> run, const QString& path, bool upload, int index)
+{
+    const auto reject = [this, run] {
+        rejectAdmission(run->input.conversationId, run->input.requestKey,
+                        tr("目录引用已失效。草稿已保留，请重新选择目录，或移除引用后发送。"));
+    };
+    if (!directoryReferencesCurrent(*run)) return reject();
+    if (index == run->directories.size()) return prepareAdmission(run, path, upload, {});
+    const auto& reference = run->directories.at(index);
+    files_.listDirectory(reference.workspace, reference.root, reference.relative, run->stop,
+        [this, run, path, upload, index, reject](QString error, ports::WorkspaceListing) {
+            if (!error.isEmpty()) return reject();
+            verifyDirectoryReferences(run, path, upload, index + 1);
+        });
+}
+
+void SessionController::prepareAdmission(std::shared_ptr<Run> run, const QString& path, bool upload, const QString& retryTask)
+{
+    const auto before = run->input.conversationId;
     const bool attached = !path.isEmpty() || !run->file.digest.isEmpty() || !run->input.materials.isEmpty();
     std::optional<QVector<ContextSummaryTurn>> budgetTurns;
     if (run->settings.autoCompactContext && settings_.autoCompactContext && retryTask.isEmpty() &&
@@ -880,7 +994,7 @@ void SessionController::captureAdmissionInput(HistoryStore& db, Run& run, const 
 
 bool SessionController::compactionCurrent(const Run& run) const
 {
-    return run.preparingBudget && run.compactionPage &&
+    return run.preparingBudget && run.compactionPage && directoryReferencesCurrent(run) &&
         run.compactionPage == page_ && !stopping_ && !run.stop.token().isCancellationRequested() &&
         selected_ == run.input.conversationId && admitting_.value(selected_).get() == &run &&
         filter_.workspace == run.originFilter.workspace && filter_.archived == run.originFilter.archived &&
@@ -900,9 +1014,9 @@ void SessionController::startCompaction(const std::shared_ptr<Run>& run, QVector
         run->compaction.emplace(std::async(std::launch::async,
             [input = run->input, turns = std::move(turns), expected = summaries_.storedSummary(),
              approvedPrevious = run->previous, allowAttachedHistoryText = run->includeHistoryConfirmed,
-             imageInputEnabled = run->settings.imageInputEnabled, token = run->stop.token()] {
+             imageInputEnabled = run->settings.imageInputEnabled, token = run->stop.token(), directories = run->directoryScope] {
                 return compactContext(input, turns, expected, approvedPrevious, allowAttachedHistoryText,
-                                      imageInputEnabled, [&] { return token.isCancellationRequested(); });
+                                      imageInputEnabled, [&] { return token.isCancellationRequested() || directories.isCancellationRequested(); });
             }));
     } catch (const std::exception& error) {
         rejectAdmission(before, run->input.requestKey, QString::fromUtf8(error.what()));
@@ -935,7 +1049,18 @@ void SessionController::pollCompaction(const std::shared_ptr<Run>& run)
 void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString& path, bool upload, const QString& retryTask)
 {
     const auto before = run->input.conversationId;
+    if (!directoryReferencesCurrent(*run))
+        return rejectAdmission(before, run->input.requestKey, tr("目录引用已失效，草稿已保留。"));
     lane_.post([this, run, before, path, upload, retryTask, scope = run->originFilter.workspace, archived = run->originFilter.archived](HistoryLane::Storage& db) {
+        if (!run->directories.isEmpty()) {
+            const auto& directory = run->directories.first();
+            const auto conversation = before.isEmpty() ? std::optional<HistoryConversation>{} : db->conversation(before);
+            const bool ownerMatches = before.isEmpty() ? directory.workspace == run->input.workspaceId :
+                conversation && conversation->workspaceId == directory.workspace && conversation->archived == archived;
+            if (!ownerMatches || run->stop.token().isCancellationRequested() || run->directoryScope.isCancellationRequested() ||
+                !db->workspaceRootMatches(directory.workspace, directory.root.path, directory.root.identity))
+                throw std::runtime_error("The directory reference scope changed. The draft was kept.");
+        }
         if (run->preparingBudget && !before.isEmpty()) {
             const auto owner = db->conversation(before);
             if (!owner || owner->archived != archived || owner->workspaceId != run->compactionWorkspace)
@@ -962,8 +1087,10 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
             run->input.image = std::move(saved);
         }
         const auto approvedImage = run->input.image ? run->input.image->sha256 : QByteArray{};
-        const std::function<bool()> cancelled = run->preparingBudget
-            ? std::function<bool()>{[token = run->stop.token()] { return token.isCancellationRequested(); }}
+        const std::function<bool()> cancelled = run->preparingBudget || !run->directories.isEmpty()
+            ? std::function<bool()>{[token = run->stop.token(), directories = run->directoryScope] {
+                return token.isCancellationRequested() || directories.isCancellationRequested();
+            }}
             : std::function<bool()>{};
         run->admission = retryTask.isEmpty() ? db->submit(run->input, run->summaryUpdate, cancelled)
                                             : db->retry(retryTask, run->input.requestKey, approvedImage);
@@ -983,11 +1110,16 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
             }
         }
         return [this, run, before, history, scope, archived] {
-            const bool follow = selected_ == before && filter_.workspace == scope && filter_.archived == archived;
+            const bool staleDirectories = !directoryReferencesCurrent(*run);
+            const bool follow = !staleDirectories && selected_ == before && filter_.workspace == scope && filter_.archived == archived;
             if (run->preparingBudget && !compactionCurrent(*run)) run->stop.requestCancel();
             admitting_.remove(before);
             if (stopping_) run->stop.requestCancel();
-            if (page_) page_->acceptSend(before, run->input.requestKey, run->admission.conversationId);
+            if (staleDirectories) {
+                run->stop.requestCancel();
+                if (page_) page_->rejectSend(before, run->input.requestKey);
+                showError(tr("目录引用已失效，草稿已保留。"));
+            } else if (page_) page_->acceptSend(before, run->input.requestKey, run->admission.conversationId);
             if (follow && before.isEmpty() && archived) {
                 ++catalogOrderScope_;
                 filter_.archived = false;
@@ -997,7 +1129,7 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
                 if (follow) load(run->admission.conversationId);
                 return;
             }
-            if (run->input.allowAutomaticTitle && run->titlePolicyGeneration == titlePolicyGeneration_ && !stopping_)
+            if (!staleDirectories && run->input.allowAutomaticTitle && run->titlePolicyGeneration == titlePolicyGeneration_ && !stopping_)
                 titleJobs_.insert(run->admission.conversationId, TitleJob{run->input.workspaceId, {}});
             runs_.insert(run->admission.conversationId, run);
             if (follow) load(run->admission.conversationId);
@@ -1006,8 +1138,9 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
                 fileReview_.begin(run->review, [this, run, history] { dispatch(run, history); });
             else dispatch(run, history);
         };
-    }, [this, before, token = run->input.requestKey](const QString& error) {
-        rejectAdmission(before, token, error);
+    }, [this, before, run](const QString& error) {
+        rejectAdmission(before, run->input.requestKey, directoryReferencesCurrent(*run) ? error :
+                        tr("目录引用已失效，草稿已保留。"));
     });
 }
 
@@ -1021,6 +1154,10 @@ void SessionController::rejectAdmission(const QString& before, const QString& to
 
 void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> history)
 {
+    if (!run->directories.isEmpty() && (run->stop.token().isCancellationRequested() || run->directoryScope.isCancellationRequested())) {
+        run->pending = pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Directory reference scope changed before dispatch"));
+        return;
+    }
     ModelRequest baseline;
     baseline.messages = std::move(run->previous);
     baseline.config = {usesEndpoint(run->settings) ? ModelProvider::Vllm : ModelProvider::Replay,
@@ -1461,6 +1598,7 @@ ports::Task SessionController::stop()
     if (stopping_) return stopped_.task();
     stopping_ = true;
     cancelHistorySearch();
+    cancelDirectoryCandidates();
     goalAgent_.detach();
     reminders_.stop();
     schedules_.stop();
