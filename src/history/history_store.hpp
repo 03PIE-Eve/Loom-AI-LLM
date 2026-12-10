@@ -71,6 +71,7 @@ struct HistorySubmission {
     QString workspaceId; // Used only on first submission, before a conversation exists.
     bool reviewFiles = false;
     std::optional<HistoryImage> image;
+    bool allowAutomaticTitle = false;
 };
 
 struct HistoryAdmission {
@@ -272,6 +273,10 @@ public:
     bool finish(const QString& runId, const QString& attemptId, HistoryOutcome outcome, const QString& text,
                 const QStringList& references = {}, const ModelUsage& usage = {}, const QString& reviewMetadata = {},
                 const QString& searchMetadata = {}, const std::optional<HistoryWorkspaceSearchReference>& artifact = {});
+    std::optional<QString> firstTurnTitlePrompt(const HistoryAdmission&, const QString& model, const QString& endpoint) const;
+    // An empty or invalid result consumes the candidate and keeps the fallback.
+    bool applyFirstTurnTitle(const HistoryAdmission&, const QString& model, const QString& endpoint, const QString& title,
+                             const std::function<bool()>& cancelled = {});
     ConversationStatistics statistics(const QString& conversationId) const;
     std::optional<ConversationDiagnostics> diagnostics(const QString& conversationId, bool archived,
                                                         const std::optional<QString>& workspace) const;

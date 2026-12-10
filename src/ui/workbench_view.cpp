@@ -598,7 +598,7 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
         item->setData(Qt::UserRole + 2, session.pinned);
         item->setData(Qt::UserRole + 3, session.archived);
         item->setData(Qt::UserRole + 4, session.workspaceId);
-        item->setToolTip(displayTitle);
+        item->setToolTip(QStringLiteral("<qt>%1</qt>").arg(displayTitle.toHtmlEscaped()));
         if (session.id == activeId_) {
             title_->setText(displayTitle);
             selected = item;

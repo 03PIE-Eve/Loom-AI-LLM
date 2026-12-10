@@ -337,6 +337,21 @@ CREATE TABLE IF NOT EXISTS task_image_snapshots_v1(
 )sql";
 static_assert(maxModelImageBytes == 4194304, "Image snapshot limit changes require a schema migration");
 
+// A title job is scoped to this open history and never restarts after reopening it.
+// Invalidate even an explicit rename to the unchanged fallback, and workspace removal via ON DELETE SET NULL.
+constexpr const char* PendingTitleSchema = R"sql(
+CREATE TEMP TABLE pending_first_turn_titles(
+    conversation TEXT PRIMARY KEY NOT NULL,
+    run TEXT NOT NULL UNIQUE,
+    fallback TEXT NOT NULL) WITHOUT ROWID;
+CREATE TEMP TRIGGER invalidate_first_turn_title_on_edit
+    AFTER UPDATE OF title,archived,workspace ON main.conversations
+    BEGIN DELETE FROM pending_first_turn_titles WHERE conversation=OLD.id; END;
+CREATE TEMP TRIGGER invalidate_first_turn_title_on_delete
+    AFTER DELETE ON main.conversations
+    BEGIN DELETE FROM pending_first_turn_titles WHERE conversation=OLD.id; END;
+)sql";
+
 void bindWorkspaceFilter(Statement& statement, int index, const std::optional<QString>& workspace)
 {
     if (workspace) statement.bind(index, *workspace);
@@ -524,6 +539,7 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
     execute(db, ScheduledWorkflowSchema);
     execute(db, RecurringWorkflowSchema);
     execute(db, ImageSnapshotSchema);
+    execute(db, PendingTitleSchema);
     execute(db, "INSERT INTO events(run,kind,text) SELECT id,'interrupted','' FROM runs"
                 " WHERE status IN ('running','cancelling');"
                 "UPDATE runs SET status='interrupted' WHERE status IN ('running','cancelling');"
@@ -1649,6 +1665,7 @@ HistoryAdmission HistoryStore::submit(const HistorySubmission& input, const std:
     Transaction transaction(db);
     const auto hash = fingerprint(input);
     QString conversation = input.conversationId;
+    QString fallbackTitle;
     if (conversation.isEmpty()) {
         Statement previous(db, "SELECT conversation,initial_workspace FROM first_submissions WHERE request_key=?");
         previous.bind(1, input.requestKey);
@@ -1656,7 +1673,8 @@ HistoryAdmission HistoryStore::submit(const HistorySubmission& input, const std:
             require(previous.string(1) == input.workspaceId, "Request key already used in a different workspace");
             conversation = previous.string(0);
         } else {
-            conversation = createConversation(conversationTitle(input.prompt), input.workspaceId);
+            fallbackTitle = conversationTitle(input.prompt);
+            conversation = createConversation(fallbackTitle, input.workspaceId);
             Statement link(db, "INSERT INTO first_submissions(request_key,conversation,initial_workspace) VALUES(?,?,?)");
             link.bind(1, input.requestKey);
             link.bind(2, conversation);
@@ -1665,6 +1683,15 @@ HistoryAdmission HistoryStore::submit(const HistorySubmission& input, const std:
         }
     }
     const auto admitted = submitInConversation(db, input, conversation, hash);
+    if (!fallbackTitle.isEmpty() && input.allowAutomaticTitle && input.mode == "direct" &&
+        localModelRouteValid({input.provider, input.model, input.endpoint}) &&
+        QUrl(input.endpoint).path(QUrl::FullyEncoded) == "/v1/chat/completions") {
+        Statement title(db, "INSERT INTO pending_first_turn_titles(conversation,run,fallback) VALUES(?,?,?)");
+        title.bind(1, conversation);
+        title.bind(2, admitted.runId);
+        title.bind(3, fallbackTitle);
+        title.next();
+    }
     if (!admitted.replayed && summary) {
         const auto& replacement = summary->replacement;
         const bool hasCurrentInputDigest = !summary->currentInputDigest.isEmpty();
@@ -1831,6 +1858,11 @@ bool HistoryStore::finish(const QString& runId, const QString& attemptId, Histor
     auto* db = database_->handle;
     Transaction transaction(db);
     if (!finishRun(db, false, runId, attemptId, outcome, text, references, usage, reviewMetadata, searchMetadata)) return false;
+    if (outcome != HistoryOutcome::Completed) {
+        Statement discard(db, "DELETE FROM pending_first_turn_titles WHERE run=?");
+        discard.bind(1, runId);
+        discard.next();
+    }
     const auto owner = artifact ? workspaceSearchOwner(reminderScope()) : QByteArray{};
     if (artifact && !owner.isEmpty()) {
         const auto& key = artifact->key;
@@ -1847,6 +1879,63 @@ bool HistoryStore::finish(const QString& runId, const QString& attemptId, Histor
     }
     transaction.commit();
     return true;
+}
+
+std::optional<QString> HistoryStore::firstTurnTitlePrompt(const HistoryAdmission& admission, const QString& model,
+                                                          const QString& endpoint) const
+{
+    if (admission.replayed) return {};
+    Statement candidate(database_->handle, R"sql(SELECT substr(t.prompt,1,1024)
+        FROM pending_first_turn_titles p
+        JOIN conversations c ON c.id=p.conversation
+        JOIN runs r ON r.id=p.run AND r.conversation=c.id
+        JOIN tasks t ON t.id=r.task
+        WHERE c.id=? AND r.id=? AND r.task=? AND r.attempt=? AND t.model=? AND t.endpoint=?
+            AND c.archived=0 AND c.title=p.fallback AND r.status='completed'
+            AND t.mode='direct' AND t.provider='vllm')sql");
+    candidate.bind(1, admission.conversationId);
+    candidate.bind(2, admission.runId);
+    candidate.bind(3, admission.taskId);
+    candidate.bind(4, admission.attemptId);
+    candidate.bind(5, model);
+    candidate.bind(6, endpoint);
+    if (!candidate.next()) return {};
+    auto prompt = candidate.string(0).left(1024);
+    if (!prompt.isEmpty() && prompt.at(prompt.size() - 1).isHighSurrogate()) prompt.chop(1);
+    if (prompt.trimmed().isEmpty()) return {};
+    return prompt;
+}
+
+bool HistoryStore::applyFirstTurnTitle(const HistoryAdmission& admission, const QString& model, const QString& endpoint,
+                                       const QString& title, const std::function<bool()>& cancelled)
+{
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto normalized = title.trimmed();
+    const bool validTitle = !normalized.isEmpty() && normalized.size() <= 64 && title.isValidUtf16() &&
+        std::none_of(title.cbegin(), title.cend(), [](QChar ch) {
+            return ch.category() == QChar::Other_Control || ch.category() == QChar::Separator_Line ||
+                   ch.category() == QChar::Separator_Paragraph;
+        });
+    const bool eligible = validTitle && firstTurnTitlePrompt(admission, model, endpoint).has_value() && !(cancelled && cancelled());
+    if (eligible) {
+        Statement update(db, "UPDATE conversations SET title=? WHERE id=?");
+        update.bind(1, normalized);
+        update.bind(2, admission.conversationId);
+        update.next();
+        require(sqlite3_changes(db) == 1, "Unknown conversation");
+    }
+    if (!admission.replayed) {
+        Statement discard(db, R"sql(DELETE FROM pending_first_turn_titles WHERE conversation=? AND run=?
+            AND EXISTS(SELECT 1 FROM runs r WHERE r.id=pending_first_turn_titles.run AND r.task=? AND r.attempt=?))sql");
+        discard.bind(1, admission.conversationId);
+        discard.bind(2, admission.runId);
+        discard.bind(3, admission.taskId);
+        discard.bind(4, admission.attemptId);
+        discard.next();
+    }
+    transaction.commit();
+    return eligible;
 }
 
 namespace {

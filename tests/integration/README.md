@@ -56,6 +56,8 @@ ctest --preset msvc-release --no-tests=error
 
 配置 `-DLOOM_AI_TEST_AUTO_COMPACTION=ON` 后运行 `ctest --preset msvc-release -R '^ai\.installed_auto_compaction$' --no-tests=error`。使用 LLM 0.21.0 或更新的独立安装包，通过模型设置开启自动压缩。测试检查 4096 token 上限内外的实际请求、冷启动无模型请求、后续问答复用摘要、取消后保留草稿以及增量摘要只读取新增覆盖的历史。SQLite 原始问答与摘要覆盖范围会在进程关闭后核对。默认使用确定性的回环测试服务。设置 `LOOM_AI_TEST_AUTO_COMPACTION_ENDPOINT` 为本机 4096 上下文 vLLM 的完整 HTTP `/v1/chat/completions` 地址后，基础验收将已核对的合成请求转发给该服务。可用 `LOOM_AI_TEST_AUTO_COMPACTION_MODEL` 指定模型，默认 `qwen35-4b`。
 
+配置 `-DLOOM_AI_TEST_AUTO_TITLE=ON` 后运行 `ctest --preset msvc-release -R '^ai\.installed_auto_title$' --no-tests=error`。测试通过模型设置启用和关闭首轮自动标题，核对标题只收到有长度上限的首条问题，同时覆盖附件、自定义标题、无效结果、首轮取消和冷启动。设置 `LOOM_AI_TEST_TITLE_ENDPOINT` 为本机 vLLM 的完整回环 HTTP `/v1/chat/completions` 地址后，会额外验收真实模型输出与已保存标题一致。`LOOM_AI_TEST_TITLE_MODEL` 默认使用 `qwen35-4b`。
+
 配置 `-DLOOM_AI_TEST_CALENDAR=ON` 和 `-DLOOM_AI_TEST_PRIOR_HARNESS=<Harness 0.3.0 包>` 后，可用 `ctest --preset msvc-release -R installed_calendar --no-tests=error` 单独验收日历。用例先在安装旧 Harness 的工作区检查固定间隔编辑器，审核安装新 Harness，再通过同一会话创建每日、每周和五字段 Cron 规则。测试进程根据当前 UTC 时间推算下一次整分，在非本机 IANA 时区校对实际列表的当地日期、时间与规则。工作台退出后自然经过 Cron 时刻，再次启动时核对收件箱、桌面通知与下次执行时间，随后取消日程并冷启动复查。测试使用独立历史目录和调度目录，整个流程的模型调用数须为零。之前的安装验收可保留原包并关闭此选项。
 
 ## 回合文件变更审阅

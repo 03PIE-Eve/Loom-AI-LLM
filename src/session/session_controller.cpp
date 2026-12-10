@@ -105,7 +105,7 @@ bool imageRouteMatches(const ui::ModelSettings& settings, const HistorySubmissio
            request.endpoint == settings.endpoint && request.mode == "direct";
 }
 
-bool automaticContextRoute(const ui::ModelSettings& settings)
+bool standardLocalChatRoute(const ui::ModelSettings& settings)
 {
     const QUrl endpoint(settings.endpoint);
     return usesEndpoint(settings) && !settings.model.trimmed().isEmpty() && isLocalModelEndpoint(endpoint) &&
@@ -139,6 +139,7 @@ struct SessionController::Run {
     bool includeHistoryConfirmed = false;
     bool inputCaptured = false;
     bool preparingBudget = false;
+    quint64 titlePolicyGeneration = 0;
     QPointer<View> compactionPage;
     QString compactionWorkspace;
     QByteArray imageSourceSha256;
@@ -363,6 +364,8 @@ void SessionController::openConversationDiagnostics(const QString& conversation,
 void SessionController::openDirectory(const QString& directory, bool remember)
 {
     if (open_ || opening_ || stopping_ || !runs_.isEmpty() || !admitting_.isEmpty()) return;
+    for (auto& title : titleJobs_) title.stop.requestCancel();
+    titleJobs_.clear();
     opening_ = true;
     lane_.post([this, directory, remember](HistoryLane::Storage& db) {
         db.reset();
@@ -387,9 +390,12 @@ void SessionController::openDirectory(const QString& directory, bool remember)
             isLocalModelEndpoint(QUrl(settings.endpoint)) &&
             prefs.value("imageInputModel").toString() == settings.model &&
             prefs.value("imageInputEndpoint").toString() == settings.endpoint;
-        settings.autoCompactContext = automaticContextRoute(settings) &&
+        const bool standardLocalChat = standardLocalChatRoute(settings);
+        settings.autoCompactContext = standardLocalChat &&
             prefs.value("autoCompactModel").toString() == settings.model &&
             prefs.value("autoCompactEndpoint").toString() == settings.endpoint;
+        settings.autoTitle = standardLocalChat && prefs.value("autoTitleModel").toString() == settings.model &&
+            prefs.value("autoTitleEndpoint").toString() == settings.endpoint;
         const auto reminderScope = db->reminderScope();
         const auto scheduleScope = db->scheduledWorkflowScope();
         const auto recurringScope = db->recurringWorkflowScope();
@@ -411,7 +417,7 @@ void SessionController::openDirectory(const QString& directory, bool remember)
 }
 
 void SessionController::saveSettings(QString provider, QString model, QString endpoint, const QString& key, bool clearKey,
-                                     bool imageInputEnabled, bool autoCompactContext)
+                                     bool imageInputEnabled, bool autoCompactContext, bool autoTitle)
 {
     if (!open_ || stopping_) return;
     if (provider != "vllm" && provider != "replay") { showError(tr("未知模型提供方")); return; }
@@ -427,6 +433,10 @@ void SessionController::saveSettings(QString provider, QString model, QString en
         for (const auto& run : admitting_)
             if (run->preparingBudget) run->stop.requestCancel();
     }
+    if (routeChanged || !autoTitle) {
+        ++titlePolicyGeneration_;
+        for (auto& title : titleJobs_) title.stop.requestCancel();
+    }
     QString error;
     if (clearKey) error = clearModelCredential(url);
     else if (!key.isEmpty()) error = saveModelCredential(url, key);
@@ -438,9 +448,13 @@ void SessionController::saveSettings(QString provider, QString model, QString en
     prefs.setValue("imageInputModel", images ? model.trimmed() : QString{});
     prefs.setValue("imageInputEndpoint", images ? url.toString() : QString{});
     Settings saved{provider, model.trimmed(), url.toString(), hasModelCredential(url), images};
-    saved.autoCompactContext = autoCompactContext && automaticContextRoute(saved);
+    const bool standardLocalChat = standardLocalChatRoute(saved);
+    saved.autoCompactContext = autoCompactContext && standardLocalChat;
     prefs.setValue("autoCompactModel", saved.autoCompactContext ? saved.model : QString{});
     prefs.setValue("autoCompactEndpoint", saved.autoCompactContext ? saved.endpoint : QString{});
+    saved.autoTitle = autoTitle && standardLocalChat;
+    prefs.setValue("autoTitleModel", saved.autoTitle ? saved.model : QString{});
+    prefs.setValue("autoTitleEndpoint", saved.autoTitle ? saved.endpoint : QString{});
     prefs.sync();
     if (prefs.status() != QSettings::NoError) { showError(tr("无法保存模型设置")); return; }
     if (routeChanged) {
@@ -621,6 +635,8 @@ void SessionController::submit(const QString& text, const QString& path, bool up
     run->input = {before, submissionId, text, settings_.provider, settings_.model,
         usesEndpoint(settings_) ? settings_.endpoint : QStringLiteral("local:replay"), {}, agentMode ? "agent" : "direct"};
     if (before.isEmpty()) run->input.workspaceId = filter_.workspace.value_or(QString{});
+    run->input.allowAutomaticTitle = before.isEmpty() && !agentMode && settings_.autoTitle;
+    run->titlePolicyGeneration = titlePolicyGeneration_;
     run->file = file;
     const auto review = page_ ? page_->submittedReview(before, submissionId) : ui::WorkspaceReviewScope{};
     if (!review.workspace.isEmpty()) {
@@ -945,6 +961,8 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
                 if (follow) load(run->admission.conversationId);
                 return;
             }
+            if (run->input.allowAutomaticTitle && run->titlePolicyGeneration == titlePolicyGeneration_ && !stopping_)
+                titleJobs_.insert(run->admission.conversationId, TitleJob{run->input.workspaceId, {}});
             runs_.insert(run->admission.conversationId, run);
             if (follow) load(run->admission.conversationId);
             else load(selected_);
@@ -1354,14 +1372,22 @@ void SessionController::settle(const std::shared_ptr<Run>& run, HistoryOutcome o
         if (!db->finish(run->admission.runId, run->admission.attemptId, outcome, text, references, usage, metadata,
                         searchMetadata, searchArtifact))
             throw std::runtime_error("The public history rejected the run settlement.");
-        return [this, run, report] {
+        return [this, run, report, outcome] {
             fileReview_.remember(run->admission.runId, report);
             runs_.remove(run->admission.conversationId);
             load(selected_);
+            if (run->input.allowAutomaticTitle) {
+                if (outcome == HistoryOutcome::Completed && !run->stop.token().isCancellationRequested())
+                    requestConversationTitle(run->admission, run->input.model, run->input.endpoint);
+                else
+                    titleJobs_.remove(run->admission.conversationId);
+            }
         };
     }, [this, run](const QString& error) {
         runs_.remove(run->admission.conversationId);
+        if (run->input.allowAutomaticTitle) titleJobs_.remove(run->admission.conversationId);
         for (const auto& active : runs_) active->stop.requestCancel();
+        for (auto& title : titleJobs_) title.stop.requestCancel();
         open_ = false; showError(error); render();
     });
 }
@@ -1415,6 +1441,7 @@ ports::Task SessionController::stop()
     fileSearch_.detachArtifact();
     files_.detach();
     for (const auto& run : admitting_) run->stop.requestCancel();
+    for (auto& title : titleJobs_) title.stop.requestCancel();
     summaries_.closeDialog();
     for (const auto& run : runs_) run->stop.requestCancel();
     timer_.start();

@@ -696,6 +696,30 @@ ports::Task ModelDispatch::evaluate(QString id, pr::CancellationToken stop, std:
     return state_->start(admission, call, admission->baseline);
 }
 
+ports::Task ModelDispatch::generateConversationTitle(const ModelConfig& config, const QString& firstPrompt,
+                                                      pr::CancellationToken stop, std::shared_ptr<ModelReply> output)
+{
+    if (thread() != QThread::currentThread())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "Conversation titles require the owner's thread"));
+    if (state_->closing || stop.isCancellationRequested())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Conversation title cancelled"));
+    auto request = conversationTitleRequest(config, firstPrompt);
+    if (!request || !output)
+        return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Conversation title request is unavailable"));
+
+    auto admission = std::make_shared<Admission>();
+    auto call = std::make_shared<Call>();
+    call->ownerStop = std::move(stop);
+    call->output = std::move(output);
+    // Temporary worker entries have no public Run or usage record and retire when the call settles.
+    admission->released = true;
+    const auto id = QUuid::createUuid().toString(QUuid::WithoutBraces);
+    state_->runs.insert(id, admission);
+    auto task = state_->start(admission, call, std::move(*request));
+    if (!admission->call) state_->runs.remove(id);
+    return task;
+}
+
 ModelUsage ModelDispatch::usage(const QString& id) const
 {
     const auto a = state_->runs.value(id);

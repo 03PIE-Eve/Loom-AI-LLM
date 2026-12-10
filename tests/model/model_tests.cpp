@@ -129,6 +129,57 @@ static bool imagePermissions()
     return true;
 }
 
+static bool conversationTitles()
+{
+    const auto endpoint = QUrl(QStringLiteral("http://127.0.0.1:1/v1/chat/completions"));
+    const ModelConfig config{ModelProvider::Vllm, QStringLiteral("fixture"), endpoint};
+    const QString prefix(1023, QLatin1Char('x'));
+    const QString supplementary = QString::fromUtf8("\xf0\x9f\x8c\xbf");
+    const auto request = conversationTitleRequest(config, prefix + supplementary + QStringLiteral("tail"));
+    VERIFY(request && request->approvedEndpoint == endpoint && request->config.model == config.model);
+    VERIFY(request->output == ModelOutput::ConversationTitle && request->messages.size() == 2);
+    VERIFY(request->messages.last().role == "user" && request->messages.last().content == prefix);
+    VERIFY(!conversationTitleRequest(config, QStringLiteral(" \n")));
+    VERIFY(!conversationTitleRequest(ModelConfig{ModelProvider::Replay, "fixture", endpoint}, "proposal"));
+    VERIFY(!conversationTitleRequest(ModelConfig{ModelProvider::Vllm, "fixture", QUrl("http://localhost/proxy/v1/chat/completions")},
+                                     "proposal"));
+    VERIFY(!conversationTitleRequest(ModelConfig{ModelProvider::Vllm, "fixture", QUrl("http://remote.invalid/v1/chat/completions")},
+                                     "proposal"));
+
+    const auto rejected = [](const ModelRequest& invalid) {
+        const auto result = runModel(invalid, {}, {});
+        return result.status == ModelStatus::Failed && result.error.contains(QStringLiteral("首条提问"));
+    };
+    auto invalid = *request;
+    invalid.messages.append({"assistant", "unapproved answer"});
+    VERIFY(rejected(invalid));
+    invalid = *request;
+    invalid.materials.append({"document", "unapproved title material", true});
+    VERIFY(rejected(invalid));
+    invalid = *request;
+    invalid.messages.last().content += QStringLiteral("too long");
+    VERIFY(rejected(invalid));
+    invalid = *request;
+    invalid.image = ModelImage{QByteArray(32, 'x'), "image/png", config.model, endpoint};
+    VERIFY(rejected(invalid));
+
+    const auto quotedTitle = decodeConversationTitle(QString::fromUtf8(R"({"title":"  设计, \"方案\"  "})"));
+    VERIFY(quotedTitle == QStringLiteral("设计, \"方案\""));
+    for (const auto& malformed : {R"(["title"])", R"({"title":42})", R"({"title":" "})",
+                                  R"({"title":"ok","title":"other"})", R"({"title":"ok","other":true})",
+                                  R"({"title":"two\nlines"})", R"({"title":"nul\u0000here"})",
+                                  R"({"title":"two\u2028lines"})", R"({"title":"ok"} {})"}) {
+        VERIFY(!decodeConversationTitle(QString::fromLatin1(malformed)));
+    }
+    const auto encodedTitle = [](const QString& title) {
+        return QString::fromUtf8(QJsonDocument(QJsonObject{{"title", title}}).toJson(QJsonDocument::Compact));
+    };
+    const QString title(62, QLatin1Char('x'));
+    VERIFY(decodeConversationTitle(encodedTitle(title + supplementary)) == title + supplementary);
+    VERIFY(!decodeConversationTitle(encodedTitle(title + supplementary + QLatin1Char('x'))));
+    return true;
+}
+
 static bool independentCalls()
 {
     ModelRequest first, second;
@@ -255,6 +306,6 @@ static bool reminderTiming()
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
-    return direct() && permissions() && imagePermissions() && credentialScope() && independentCalls() && tools() && sse() &&
-        reminderTiming() ? 0 : 1;
+    return direct() && permissions() && imagePermissions() && conversationTitles() && credentialScope() &&
+        independentCalls() && tools() && sse() && reminderTiming() ? 0 : 1;
 }

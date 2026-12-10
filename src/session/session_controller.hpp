@@ -47,6 +47,7 @@ private:
     using Settings = loom::ai::ui::ModelSettings;
     struct Run;
     struct SearchJump { QString conversation, run; bool answer = false; };
+    struct TitleJob { QString workspace; plugin_runtime::CancellationSource stop; };
     void openDirectory(const QString& directory, bool remember = false);
     void load(const QString& conversation);
     void catalog(const CatalogCommand& command);
@@ -62,7 +63,10 @@ private:
     void render();
     void showError(const QString& message);
     void saveSettings(QString provider, QString model, QString endpoint, const QString& key, bool clearKey,
-                      bool imageInputEnabled, bool autoCompactContext);
+                      bool imageInputEnabled, bool autoCompactContext, bool autoTitle);
+    void requestConversationTitle(const HistoryAdmission&, const QString& model, const QString& endpoint);
+    void storeConversationTitle(const HistoryAdmission&, const QString& model, const QString& endpoint,
+                                QString title, plugin_runtime::CancellationToken stop = {});
     void submit(const QString& text, const QString& path, bool upload, bool agentMode, const QString& submissionId,
                 const QString& presetId, bool image = false, const QByteArray& sourceSha256 = {});
     void admit(std::shared_ptr<Run> run, const QString& path, bool upload, const QString& retryTask = {});
@@ -107,6 +111,7 @@ private:
     quint64 refresh_ = 0;
     quint64 searchGeneration_ = 0;
     quint64 imagePreviewGeneration_ = 0;
+    quint64 titlePolicyGeneration_ = 0;
     std::optional<SearchJump> jump_;
     QPointer<View> page_;
     QVector<HistoryWorkspace> workspaces_;
@@ -117,6 +122,7 @@ private:
     QVector<loom::ai::ui::Message> transcript_;
     QHash<QString, std::shared_ptr<Run>> runs_;
     QHash<QString, std::shared_ptr<Run>> admitting_;
+    QHash<QString, TitleJob> titleJobs_;
     HistoryLane lane_;
     ReminderController reminders_;
     ScheduledWorkflowConnection schedules_;
