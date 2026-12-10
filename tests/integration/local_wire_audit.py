@@ -42,10 +42,12 @@ class AuditHandler(BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def audit_model_calls(classify, handler=AuditHandler):
-    endpoint = urlsplit(os.environ.get("LOOM_AI_VLLM_ENDPOINT") or "http://127.0.0.1:8000/v1/chat/completions")
-    if endpoint.scheme != "http" or endpoint.hostname not in ("127.0.0.1", "localhost", "::1") or endpoint.username or endpoint.password:
-        raise ValueError("Installed wire audit requires the configured local WSL HTTP vLLM endpoint")
+def audit_model_calls(classify, handler=AuditHandler, *, upstream=True, endpoint_url=None):
+    endpoint = None
+    if upstream:
+        endpoint = urlsplit(endpoint_url or os.environ.get("LOOM_AI_VLLM_ENDPOINT") or "http://127.0.0.1:8000/v1/chat/completions")
+        if endpoint.scheme != "http" or endpoint.hostname not in ("127.0.0.1", "localhost", "::1") or endpoint.username or endpoint.password:
+            raise ValueError("Installed wire audit requires the configured local WSL HTTP vLLM endpoint")
     with ThreadingHTTPServer(("127.0.0.1", 0), handler) as server:
         server.endpoint = endpoint
         server.events = []

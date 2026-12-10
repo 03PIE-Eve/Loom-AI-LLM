@@ -4,6 +4,7 @@
 #include "installed_files.hpp"
 #include "installed_workspace_query.hpp"
 #include "installed_goals.hpp"
+#include "installed_images.hpp"
 #include "installed_workspace_search.hpp"
 #include "installed_read.hpp"
 
@@ -341,6 +342,27 @@ void exerciseLive(const Inputs& input, const QString& root)
             && answersWith(host, QStringLiteral("quartz")) == 1;
     }, "the isolated installed LLM did not receive the expected local vLLM response", 45000);
     host.capture(QDir(input.evidence).absoluteFilePath(QStringLiteral("vllm-llm-only.png")));
+    host.close();
+}
+
+void exerciseImages(const Inputs& input, const QString& root, bool reopen)
+{
+    const QDir trial(root);
+    const auto history = reopen ? trial.filePath(QStringLiteral("history")) : prepareHistory(trial, QStringLiteral("vllm"));
+    if (!reopen) {
+        QSettings models(QDir(history).filePath(QStringLiteral("models.ini")), QSettings::IniFormat);
+        models.setValue(QStringLiteral("imageInputEnabled"), true);
+        models.setValue(QStringLiteral("imageInputModel"), QStringLiteral("obsolete-vision-model"));
+        models.setValue(QStringLiteral("imageInputEndpoint"), QStringLiteral("http://127.0.0.1:1/v1/chat/completions"));
+        models.sync();
+        verify(models.status() == QSettings::NoError, "could not seed the other route's image capability");
+    }
+    InstalledHost host(input.runtime, trial.filePath(QStringLiteral("workspace")));
+    if (!reopen) install(host, input.llmPackage, llm);
+    host.configureHistory(history);
+    host.showChat();
+    waitForDirectOnly(host);
+    exerciseInstalledImages(host, root, input.evidence, reopen);
     host.close();
 }
 
@@ -1096,11 +1118,11 @@ void child(const QStringList& original, const QString& phase, const QString& dir
     }
     const bool liveModel = phase.startsWith("live") || phase == "workflow-retry" || phase == "scheduled-deliver" ||
                            phase.startsWith("recurring-") ||
-                           phase == "run-media-preview";
+                           phase == "run-media-preview" || phase == "image-attach";
     const auto timeout = phase == "live-agent-workspace-query" ? 415000 :
         (phase == "live-agent-workspace-search" || phase == "live-agent-workspace-read" ||
          phase == "live-agent-workspace-artifact") ? 235000 : phase.startsWith("goal-") ? 155000 :
-        phase == "run-workspace-review" ? 145000 : (liveModel ? 105000 : 30000);
+        phase == "image-attach" ? 175000 : phase == "run-workspace-review" ? 145000 : (liveModel ? 105000 : 30000);
     if (!process.waitForFinished(timeout)) {
         process.kill();
         process.waitForFinished();
@@ -1160,7 +1182,7 @@ int main(int argc, char** argv)
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
                 live == "live-agent-workspace-search" || live == "legacy-agent-workspace-search" ||
                 live == "live-agent-workspace-query" || live == "live-agent-workspace-read" ||
-                live == "workspace-query-upgrade" || live == "default-history" ||
+                live == "workspace-query-upgrade" || live == "default-history" || live == "image-attach" ||
                 live == QStringLiteral("live") || live == QStringLiteral("live-tool")
                 || live == QStringLiteral("live-plan") || live == QStringLiteral("live-summary") || live == QStringLiteral("live-catalog"),
                 "unknown optional integration mode");
@@ -1207,6 +1229,13 @@ int main(int argc, char** argv)
                 child(arguments, live, shared);
                 child(arguments, "run-media-preview", shared);
                 child(arguments, "reopen-media-preview", shared);
+                return 0;
+            }
+            if (live == "image-attach") {
+                const auto shared = qEnvironmentVariable("LOOM_AI_IMAGE_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated image attachment trial");
+                child(arguments, live, shared);
+                child(arguments, "image-reopen", shared);
                 return 0;
             }
             if (live.endsWith("-agent-workspace-search")) {
@@ -1307,6 +1336,7 @@ int main(int argc, char** argv)
         else if (phase == QStringLiteral("reopen")) exerciseReopen(input, root);
         else if (phase == QStringLiteral("reverse")) exerciseReverse(input, root);
         else if (phase == QStringLiteral("live")) exerciseLive(input, root);
+        else if (phase == "image-attach" || phase == "image-reopen") exerciseImages(input, root, phase == "image-reopen");
         else if (phase == QStringLiteral("live-catalog")) exerciseLiveCatalog(input, root, false);
         else if (phase == QStringLiteral("reopen-catalog")) exerciseLiveCatalog(input, root, true);
         else if (phase == "live-delegation" || phase == "reopen-delegation")

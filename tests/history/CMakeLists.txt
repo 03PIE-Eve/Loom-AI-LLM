@@ -1,5 +1,5 @@
 add_executable(loom_ai_history_test history_test.cpp)
-target_link_libraries(loom_ai_history_test PRIVATE loom_ai_history)
+target_link_libraries(loom_ai_history_test PRIVATE loom_ai_history loom_ai_sqlite)
 add_test(NAME llm.history COMMAND loom_ai_history_test)
 add_executable(loom_ai_catalog_test catalog_test.cpp)
 target_link_libraries(loom_ai_catalog_test PRIVATE loom_ai_history loom_ai_sqlite)

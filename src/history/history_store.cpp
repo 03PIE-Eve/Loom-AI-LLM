@@ -1,4 +1,5 @@
 #include "history_store.hpp"
+#include "../image_input_limits.hpp"
 #include "workspace_review_metadata.hpp"
 #include "../context_scope.hpp"
 
@@ -118,6 +119,26 @@ bool hexDigest(const QByteArray& value)
     return value.size() == 64 && QByteArray::fromHex(value).toHex() == value;
 }
 
+bool validImageMetadata(const HistoryImage& image)
+{
+    return !image.name.trimmed().isEmpty() && image.name.size() <= 255 &&
+        !image.name.contains('/') && !image.name.contains('\\') &&
+        QString::fromUtf8(image.name.toUtf8()) == image.name &&
+        std::none_of(image.name.cbegin(), image.name.cend(), [](QChar ch) { return ch.category() == QChar::Other_Control; }) &&
+        (image.mimeType == "image/png" || image.mimeType == "image/jpeg");
+}
+
+bool validImageBytes(const HistoryImage& image)
+{
+    if (image.content.isEmpty() || image.content.size() > maxModelImageBytes) return false;
+    if (image.mimeType == "image/png") {
+        return image.content.startsWith(QByteArrayLiteral("\x89PNG\r\n\x1a\n")) &&
+               image.content.endsWith(QByteArrayLiteral("\x00\x00\x00\x00IEND\xae\x42\x60\x82"));
+    }
+    return image.mimeType == "image/jpeg" && image.content.startsWith(QByteArrayLiteral("\xff\xd8\xff")) &&
+           image.content.endsWith(QByteArrayLiteral("\xff\xd9"));
+}
+
 QByteArray fingerprint(const HistorySubmission& input)
 {
     QByteArray data;
@@ -145,6 +166,12 @@ QByteArray fingerprint(const HistorySubmission& input)
         tag = QByteArrayLiteral("submit-preset:");
     }
     if (input.reviewFiles) tag.prepend("review-");
+    if (input.image) {
+        field(input.image->name);
+        field(input.image->mimeType);
+        stream << digest(input.image->content);
+        tag.prepend("image-");
+    }
     return tag + digest(data);
 }
 
@@ -290,6 +317,16 @@ CREATE TABLE goal_rounds(run TEXT PRIMARY KEY NOT NULL REFERENCES runs(id),goal 
 PRAGMA user_version=10;
 )sql";
 
+constexpr const char* ImageSnapshotSchema = R"sql(
+CREATE TABLE IF NOT EXISTS task_image_snapshots_v1(
+    task TEXT PRIMARY KEY NOT NULL REFERENCES tasks(id),
+    name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 255),
+    content BLOB NOT NULL CHECK(typeof(content)='blob' AND length(content) BETWEEN 1 AND 4194304),
+    mime_type TEXT NOT NULL CHECK(mime_type IN ('image/png','image/jpeg')),
+    sha256 BLOB NOT NULL CHECK(typeof(sha256)='blob' AND length(sha256)=64));
+)sql";
+static_assert(maxModelImageBytes == 4194304, "Image snapshot limit changes require a schema migration");
+
 void bindWorkspaceFilter(Statement& statement, int index, const std::optional<QString>& workspace)
 {
     if (workspace) statement.bind(index, *workspace);
@@ -404,6 +441,15 @@ HistoryAdmission submitInConversation(sqlite3* db, const HistorySubmission& inpu
         snapshot.bind(7, material.approvedEndpoint);
         snapshot.next();
     }
+    if (input.image) {
+        Statement snapshot(db, "INSERT INTO task_image_snapshots_v1(task,name,content,mime_type,sha256) VALUES(?,?,?,?,?)");
+        snapshot.bind(1, taskId);
+        snapshot.bind(2, input.image->name);
+        snapshot.bind(3, input.image->content);
+        snapshot.bind(4, input.image->mimeType);
+        snapshot.bind(5, digest(input.image->content));
+        snapshot.next();
+    }
     const auto admitted = createRun(db, conversation, taskId, input.requestKey, hash);
     if (input.reviewFiles) storeEvent(db, admitted.runId, QStringLiteral("workspace_review_requested"), {});
     return admitted;
@@ -467,6 +513,7 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
     if (version < 10) execute(db, GoalsMigration);
     execute(db, ScheduledWorkflowSchema);
     execute(db, RecurringWorkflowSchema);
+    execute(db, ImageSnapshotSchema);
     execute(db, "INSERT INTO events(run,kind,text) SELECT id,'interrupted','' FROM runs"
                 " WHERE status IN ('running','cancelling');"
                 "UPDATE runs SET status='interrupted' WHERE status IN ('running','cancelling');"
@@ -544,7 +591,7 @@ bool scheduledText(const QString& text, int limit)
         });
 }
 
-bool scheduledRouteValid(const HistoryScheduledRoute& route)
+bool localModelRouteValid(const HistoryScheduledRoute& route)
 {
     if (route.provider != "vllm" || route.model != route.model.trimmed() || !scheduledText(route.model, 512) ||
         route.model.contains('\r') || route.model.contains('\n') || route.model.contains('\t') ||
@@ -671,7 +718,7 @@ HistoryScheduledWorkflow HistoryStore::saveScheduledWorkflow(const HistorySchedu
     const auto& definition = grant.definition;
     const auto materialHash = digest(grant.materialBytes);
     require(scheduledDefinitionValid(definition, scheduledWorkflowScope()) && scheduledText(grant.title, 160) &&
-            scheduledText(grant.prompt, 4096) && scheduledRouteValid(grant.route) &&
+            scheduledText(grant.prompt, 4096) && localModelRouteValid(grant.route) &&
             scheduledMaterialNameValid(grant.materialName) && scheduledMaterialValid(grant.materialBytes) && nowUtcMs > 0 &&
             grant.expiresAtUtcMs > definition.dueAtUtcMs && grant.expiresAtUtcMs <= lastScheduleUtcMs,
             "Invalid scheduled workflow grant");
@@ -1064,7 +1111,7 @@ HistoryRecurringWorkflow HistoryStore::saveRecurringWorkflow(const HistoryRecurr
 {
     const auto& definition = grant.definition;
     require(recurringDefinitionValid(definition, recurringWorkflowScope()) && scheduledText(grant.title, 160) &&
-            scheduledText(grant.prompt, 4096) && scheduledRouteValid(grant.route) &&
+            scheduledText(grant.prompt, 4096) && localModelRouteValid(grant.route) &&
             scheduledMaterialNameValid(grant.materialName) && scheduledMaterialValid(grant.materialBytes) &&
             nowUtcMs > 0 && grant.expiresAtUtcMs <= lastScheduleUtcMs && grant.approvedRuns > 0,
             "Invalid recurring workflow grant");
@@ -1498,6 +1545,11 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
             material.bind(1, copy);
             material.bind(2, sourceTask);
             material.next();
+            Statement image(db, R"sql(INSERT INTO task_image_snapshots_v1(task,name,content,mime_type,sha256)
+                SELECT ?,name,content,mime_type,sha256 FROM task_image_snapshots_v1 WHERE task=?)sql");
+            image.bind(1, copy);
+            image.bind(2, sourceTask);
+            image.next();
             copiedTasks.insert(sourceTask, copy);
         }
         const auto runId = newId();
@@ -1535,6 +1587,14 @@ HistoryAdmission HistoryStore::submit(const HistorySubmission& input)
     require(!input.requestKey.isEmpty() && !input.prompt.trimmed().isEmpty(), "Missing request key or prompt");
     require(input.mode != "goal", "Goal rounds require a current conversation goal");
     require(input.presetId.isEmpty() || input.mode == "agent", "Only Agent tasks select a preset");
+    if (input.image) {
+        const auto& image = *input.image;
+        require(input.mode == "direct" && input.materials.isEmpty() &&
+                localModelRouteValid({input.provider, input.model, input.endpoint}),
+                "Image authorization requires the pinned direct local model and no other attachments");
+        require(validImageMetadata(image) && validImageBytes(image) &&
+                (image.sha256.isEmpty() || image.sha256 == digest(image.content)), "Invalid image snapshot");
+    }
     auto* db = database_->handle;
     Transaction transaction(db);
     const auto hash = fingerprint(input);
@@ -1560,20 +1620,45 @@ HistoryAdmission HistoryStore::submit(const HistorySubmission& input)
     return admitted;
 }
 
-HistoryAdmission HistoryStore::retry(const QString& taskId, const QString& requestKey)
+HistoryAdmission HistoryStore::retry(const QString& taskId, const QString& requestKey, const QByteArray& approvedImageSha256)
 {
     require(!requestKey.isEmpty(), "Missing retry request key");
     auto* db = database_->handle;
     Transaction transaction(db);
-    Statement task(db, "SELECT conversation FROM tasks WHERE id=? AND mode<>'goal'");
+    Statement task(db, R"sql(SELECT t.conversation,i.sha256,t.model,t.endpoint FROM tasks t
+        LEFT JOIN task_image_snapshots_v1 i ON i.task=t.id WHERE t.id=? AND t.mode<>'goal')sql");
     task.bind(1, taskId);
     require(task.next(), "Unknown task");
     const auto conversation = task.string(0);
-    const auto hash = QByteArrayLiteral("retry:") + taskId.toUtf8();
+    const auto storedImageSha256 = task.bytes(1);
+    require(storedImageSha256 == approvedImageSha256, "Retry requires approval of the saved image digest");
+    if (!approvedImageSha256.isEmpty()) {
+        require(imageForRetry(conversation, taskId, task.string(2), task.string(3)).has_value(),
+                "The approved image snapshot is unavailable or changed");
+    }
+    const auto hash = approvedImageSha256.isEmpty() ? QByteArrayLiteral("retry:") + taskId.toUtf8() :
+        QByteArrayLiteral("retry-image:") + taskId.toUtf8() + ':' + approvedImageSha256;
     if (const auto known = previousAdmission(db, conversation, requestKey, hash)) return *known;
     const auto admitted = createRun(db, conversation, taskId, requestKey, hash);
     transaction.commit();
     return admitted;
+}
+
+std::optional<HistoryImage> HistoryStore::imageForRetry(const QString& conversationId, const QString& taskId,
+                                                        const QString& model, const QString& endpoint) const
+{
+    if (!localModelRouteValid({QStringLiteral("vllm"), model, endpoint})) return {};
+    Statement snapshot(database_->handle, R"sql(SELECT i.name,i.content,i.mime_type,i.sha256
+        FROM task_image_snapshots_v1 i JOIN tasks t ON t.id=i.task
+        WHERE t.id=? AND t.conversation=? AND t.provider='vllm' AND t.mode='direct' AND t.model=? AND t.endpoint=?)sql");
+    snapshot.bind(1, taskId);
+    snapshot.bind(2, conversationId);
+    snapshot.bind(3, model);
+    snapshot.bind(4, endpoint);
+    if (!snapshot.next()) return {};
+    HistoryImage image{snapshot.string(0), snapshot.bytes(1), snapshot.string(2), snapshot.bytes(3)};
+    if (!validImageMetadata(image) || !validImageBytes(image) || image.sha256 != digest(image.content)) return {};
+    return image;
 }
 
 bool HistoryStore::requestCancel(const QString& runId)
@@ -2064,10 +2149,13 @@ QVector<HistoryTurn> HistoryStore::turns(const QString& conversationId, HistoryT
 {
     auto* db = database_->handle;
     Statement query(db, R"sql(SELECT t.id,r.id,r.attempt,t.prompt,t.provider,t.model,t.endpoint,
-        r.status,r.text,t.mode,t.preset FROM runs r JOIN tasks t ON r.task=t.id
+        r.status,r.text,t.mode,t.preset,i.name,i.mime_type,i.sha256 FROM runs r JOIN tasks t ON r.task=t.id
+        LEFT JOIN task_image_snapshots_v1 i ON i.task=t.id AND ?
         WHERE r.conversation=? AND (? OR t.mode<>'goal') ORDER BY r.rowid)sql");
-    query.bind(1, conversationId);
-    query.bind(2, qint64(scope == HistoryTurnScope::Transcript));
+    const auto transcript = qint64(scope == HistoryTurnScope::Transcript);
+    query.bind(1, transcript);
+    query.bind(2, conversationId);
+    query.bind(3, transcript);
     QVector<HistoryTurn> result;
     while (query.next()) {
         HistoryTurn turn{query.string(0), query.string(1), query.string(2), query.string(3), query.string(4),
@@ -2079,6 +2167,8 @@ QVector<HistoryTurn> HistoryStore::turns(const QString& conversationId, HistoryT
             turn.materials.push_back({materials.string(0), materials.bytes(1), materials.number(2) != 0,
                                       materials.string(3), materials.string(4), materials.bytes(5)});
         }
+        const HistoryImage image{query.string(11), {}, query.string(12), query.bytes(13)};
+        if (validImageMetadata(image) && hexDigest(image.sha256)) turn.image = image;
         result.push_back(std::move(turn));
     }
     return result;

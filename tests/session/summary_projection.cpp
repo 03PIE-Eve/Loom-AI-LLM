@@ -88,10 +88,10 @@ int main(int argc, char** argv)
         waitFor([&] { return view.findChildren<QPushButton*>("loomAiReport").size() == 2; });
         send(view, "first follow-up", true);
         send(view, "fresh question", false);
-        view.modelSettingsRequested("vllm", "another-model", endpoint, {}, false);
+        view.modelSettingsRequested("vllm", "another-model", endpoint, {}, false, false);
         send(view, "different model", true);
         view.fullHistoryRequested(conversation);
-        view.modelSettingsRequested("vllm", "first-model", endpoint, {}, false);
+        view.modelSettingsRequested("vllm", "first-model", endpoint, {}, false, false);
         send(view, "restored", true);
         auto* prompt = view.findChild<QPlainTextEdit*>("loomAiPrompt");
         auto* submit = view.findChild<QPushButton*>("loomAiSend");
@@ -100,7 +100,7 @@ int main(int argc, char** argv)
         submit->click();
         auto* stale = qobject_cast<QDialog*>(QApplication::activeModalWidget());
         require(stale && stale->objectName() == "loomAiHistoryConsent", "missing history consent");
-        view.modelSettingsRequested("vllm", "another-model", endpoint, {}, false);
+        view.modelSettingsRequested("vllm", "another-model", endpoint, {}, false, false);
         stale->findChild<QPushButton*>("loomAiIncludeHistory")->click();
         require(prompt->toPlainText() == "must stay in draft", "obsolete consent discarded a draft");
         view.retryRequested(retryTask);

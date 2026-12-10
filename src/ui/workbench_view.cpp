@@ -1,5 +1,7 @@
 #include "workbench_view.hpp"
 #include "local_markdown_browser.hpp"
+#include "../image_input_limits.hpp"
+#include "../model/model_gateway.hpp"
 #include "../skill_scope.hpp"
 #include <loom_ai/skill_routing.hpp>
 #include "composer_menu.hpp"
@@ -9,9 +11,11 @@
 #include <QAbstractTextDocumentLayout>
 #include <QCheckBox>
 #include <QComboBox>
+#include <QCryptographicHash>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QFile>
 #include <QFileDialog>
 #include <QFileInfo>
 #include <QHBoxLayout>
@@ -76,7 +80,7 @@ bool sameTranscript(const QVector<Message>& previous, const QVector<Message>& ne
         const auto& b = next.at(i);
         if (a.kind != b.kind || a.text != b.text || a.detail != b.detail || a.runId != b.runId || a.retryTaskId != b.retryTaskId
             || a.workspaceReview != b.workspaceReview || a.workspaceSearch != b.workspaceSearch
-            || a.hasWorkspaceSearchArtifact != b.hasWorkspaceSearchArtifact
+            || a.hasWorkspaceSearchArtifact != b.hasWorkspaceSearchArtifact || a.imageName != b.imageName
             || a.references.size() != b.references.size() || a.planSteps != b.planSteps) return false;
         for (int j = 0; j < a.references.size(); ++j) {
             if (a.references.at(j).label != b.references.at(j).label
@@ -389,6 +393,7 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
             }
         } else {
             choices.append({"file", tr("本地文档…")});
+            if (canSendImage()) choices.append({"image", tr("本地图片…")});
             if (!historyLoading_ && transcriptSession_ == activeId_ && !activeId_.isEmpty()) {
                 for (auto it = messages_.crbegin(); it != messages_.crend(); ++it) {
                     if (it->kind != Message::Kind::Assistant || it->runId.isEmpty() || it->text.isEmpty()) continue;
@@ -415,6 +420,7 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
             sessionSearch_->setFocus();
             sessionSearch_->selectAll();
         } else if (action == "file") chooseMaterial();
+        else if (action == "image") chooseImage();
         else if (action == "model") openModelSettings();
         else {
             const auto found = std::find_if(messages_.cbegin(), messages_.cend(),
@@ -441,6 +447,8 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
     auto* actions = new QHBoxLayout;
     addMaterial_ = new QPushButton(tr("添加资料…"), composer);
     addMaterial_->setObjectName(QStringLiteral("loomAiAddMaterial"));
+    addImage_ = new QPushButton(tr("添加图片…"), composer);
+    addImage_->setObjectName(QStringLiteral("loomAiAddImage"));
     model_ = new QPushButton(composer);
     model_->setObjectName(QStringLiteral("loomAiModel"));
     mode_ = new QComboBox(composer);
@@ -457,6 +465,7 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
     stop_ = new QPushButton(tr("停止"), composer);
     stop_->setObjectName(QStringLiteral("loomAiStop"));
     actions->addWidget(addMaterial_);
+    actions->addWidget(addImage_);
     actions->addWidget(model_);
     actions->addWidget(mode_);
     actions->addWidget(preset_);
@@ -467,13 +476,10 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
     layout.addWidget(composer);
 
     connect(addMaterial_, &QPushButton::clicked, this, &WorkbenchView::chooseMaterial);
+    connect(addImage_, &QPushButton::clicked, this, &WorkbenchView::chooseImage);
     connect(removeMaterial_, &QPushButton::clicked, this, [this] {
         auto& draft = drafts_[activeId_];
-        draft.materialPath.clear();
-        draft.file = {};
-        draft.excerpt = {};
-        draft.excerptPreview.clear();
-        draft.upload = false;
+        draft.clearAttachment();
         ++draft.revision;
         updateControls();
     });
@@ -490,7 +496,15 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
         updateControls();
     });
     connect(model_, &QPushButton::clicked, this, &WorkbenchView::openModelSettings);
-    connect(mode_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this] { updateControls(); });
+    connect(mode_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this] {
+        auto& draft = drafts_[activeId_];
+        if (!draft.imagePath.isEmpty() && draft.upload) {
+            draft.upload = false;
+            ++draft.revision;
+        }
+        composerMenu_->refreshIfOpen();
+        updateControls();
+    });
     connect(preset_, QOverload<int>::of(&QComboBox::activated), this, [this] {
         if (preset_->currentData(Qt::UserRole + 1).toBool())
             emit presetRequested(activeId_, preset_->currentData().toString());
@@ -543,6 +557,7 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
         ++scrollRevision_;
         navigation_->resetConversation();
         pressedApproval_.clear();
+        upload_->setDown(false);
         composerMenu_->hide();
         const QSignalBlocker inputBlocker(prompt_);
         prompt_->setPlainText(drafts_.value(activeId_).text);
@@ -607,13 +622,21 @@ void WorkbenchView::setModelSettings(const ModelSettings& settings)
 {
     const bool routeChanged = modelSettings_.provider != settings.provider
         || modelSettings_.endpoint != settings.endpoint || modelSettings_.model != settings.model;
+    const bool imageCapabilityChanged = modelSettings_.imageInputEnabled != settings.imageInputEnabled;
     modelSettings_ = settings;
     if (routeChanged) {
         retireContextSummary();
         retireScheduledWorkflowReview();
+    }
+    if (routeChanged || imageCapabilityChanged) {
+        upload_->setDown(false);
         for (auto& draft : drafts_) {
-            if (draft.upload) { draft.upload = false; ++draft.revision; }
+            if (draft.upload && (routeChanged || !draft.imagePath.isEmpty())) {
+                draft.upload = false;
+                ++draft.revision;
+            }
         }
+        composerMenu_->refreshIfOpen();
     }
     const auto label = providerLabel(settings.provider);
     model_->setText(settings.model.isEmpty() || settings.provider == QStringLiteral("replay")
@@ -696,11 +719,20 @@ void WorkbenchView::setHistoryLoading(bool loading)
     updateControls();
 }
 
+bool WorkbenchView::canSendImage() const
+{
+    return !(agentAvailable_ && mode_->currentData().toBool()) && modelSettings_.imageInputEnabled &&
+        modelSettings_.provider == QStringLiteral("vllm") && !modelSettings_.model.isEmpty() &&
+        loom_ai::isLocalModelEndpoint(QUrl(modelSettings_.endpoint, QUrl::StrictMode));
+}
+
 void WorkbenchView::updateControls()
 {
     updateScheduledWorkflowAction();
     const auto draft = drafts_.value(activeId_);
     const bool attached = draft.hasMaterial();
+    const bool withImage = !draft.imagePath.isEmpty();
+    const bool imageAvailable = canSendImage();
     const bool enhanced = agentAvailable_ && mode_->currentData().toBool();
     const bool onlyMessages = enhanced && preset_->count() && !preset_->currentData(Qt::UserRole + 2).toBool();
     const auto selectedPreset = preset_->currentData().toString();
@@ -729,9 +761,10 @@ void WorkbenchView::updateControls()
         skillScope_->setToolTip(selectedPreset);
         skillScope_->setAccessibleDescription(selectedPreset);
     }
-    const bool remoteUpload = attached && !onlyMessages && modelSettings_.provider == QStringLiteral("vllm");
-    QString name = QFileInfo(draft.materialPath).fileName();
-    QString tooltip = draft.materialPath;
+    const bool remoteUpload = withImage ? imageAvailable
+        : attached && !onlyMessages && modelSettings_.provider == QStringLiteral("vllm");
+    QString tooltip = withImage ? draft.imagePath : draft.materialPath;
+    QString name = QFileInfo(tooltip).fileName();
     if (!draft.excerpt.runId.isEmpty()) {
         name = tr("公开回答 %1 · “%2”").arg(draft.excerpt.runId.left(8), draft.excerptPreview);
         tooltip = draft.excerpt.materialName();
@@ -739,7 +772,11 @@ void WorkbenchView::updateControls()
         name = draft.file.relative;
         tooltip = QDir(draft.file.root.path).filePath(draft.file.relative);
     }
-    material_->setText(onlyMessages && attached ? tr("%1 · 本轮只发送消息，资料留在草稿中").arg(name) : name);
+    if (withImage && !imageAvailable)
+        name = tr("%1 · 图片需要启用支持图片的本机 vLLM 直接问答").arg(name);
+    else if (!withImage && onlyMessages && attached)
+        name = tr("%1 · 本轮只发送消息，资料留在草稿中").arg(name);
+    material_->setText(name);
     material_->setToolTip(tooltip);
     material_->setVisible(attached);
     removeMaterial_->setVisible(attached);
@@ -748,7 +785,8 @@ void WorkbenchView::updateControls()
         upload_->setChecked(remoteUpload && draft.upload);
     }
     upload_->setVisible(remoteUpload);
-    upload_->setText(tr("允许本轮将所选资料发送至本机模型 %1").arg(modelSettings_.endpoint));
+    upload_->setText(withImage ? tr("允许仅在本轮将图片发送至 %1（%2）").arg(modelSettings_.model, modelSettings_.endpoint)
+                               : tr("允许本轮将所选资料发送至本机模型 %1").arg(modelSettings_.endpoint));
     const auto emptyText = historyRequired_ ? (historyLoading_ ? tr("正在打开任务历史…") : tr("打开任务历史后开始会话"))
                                            : tr("在下方输入第一条消息");
     if (emptyMessage_->text() != emptyText) emptyMessage_->setText(emptyText);
@@ -761,6 +799,8 @@ void WorkbenchView::updateControls()
     historySearch_->setEnabled(!historyRequired_);
     prompt_->setEnabled(!historyRequired_);
     addMaterial_->setEnabled(!historyRequired_);
+    addImage_->setVisible(imageAvailable);
+    addImage_->setEnabled(!historyRequired_ && !historyLoading_ && !running_);
     reviewTurn_->setEnabled(!running_ && !historyLoading_ && !historyRequired_);
     mode_->setEnabled(agentAvailable_ && !running_ && !historyRequired_);
     preset_->setVisible(enhanced && preset_->count() > 0);
@@ -768,7 +808,7 @@ void WorkbenchView::updateControls()
     const bool presetReady = !enhanced || !preset_->count() || preset_->currentData(Qt::UserRole + 1).toBool();
     send_->setVisible(!running_);
     send_->setEnabled(presetReady && searchReady && (!routing || !routingSkills_.isEmpty()) && !running_ && !historyLoading_ && !historyRequired_ && approval_.id.isEmpty()
-        && !draft.text.trimmed().isEmpty() && (!remoteUpload || draft.upload));
+        && !draft.text.trimmed().isEmpty() && (!withImage || imageAvailable) && (!remoteUpload || draft.upload));
     stop_->setVisible(running_);
     stop_->setEnabled(running_ && !stopping_);
     stop_->setText(stopping_ ? tr("正在停止…") : tr("停止"));
@@ -783,12 +823,38 @@ void WorkbenchView::chooseMaterial()
     const auto session = activeId_;
     connect(chooser, &QFileDialog::fileSelected, this, [this, session](const QString& path) {
         auto& draft = drafts_[session];
+        draft.clearAttachment();
         draft.materialPath = path;
-        draft.file = {};
-        draft.excerpt = {};
-        draft.excerptPreview.clear();
+        ++draft.revision;
+        updateControls();
+    });
+    chooser->open();
+}
+
+void WorkbenchView::chooseImage()
+{
+    if (!addImage_->isEnabled() || !canSendImage()) return;
+    auto* chooser = new QFileDialog(this, tr("选择图片"));
+    chooser->setObjectName(QStringLiteral("loomAiImagePicker"));
+    chooser->setAttribute(Qt::WA_DeleteOnClose);
+    chooser->setFileMode(QFileDialog::ExistingFile);
+    chooser->setNameFilter(tr("图片 (*.png *.jpg *.jpeg)"));
+    connect(chooser, &QFileDialog::fileSelected, this, [this, session = activeId_](const QString& path) {
+        if (session != activeId_ || !addImage_->isEnabled() || !canSendImage() || path.isEmpty()) return;
+        auto& draft = drafts_[session];
         draft.upload = false;
         ++draft.revision;
+        QFile source(path);
+        const auto bytes = QFileInfo(source).isFile() && source.open(QIODevice::ReadOnly)
+            ? source.read(loom_ai::maxModelImageBytes + 1) : QByteArray{};
+        if (bytes.isEmpty() || bytes.size() > loom_ai::maxModelImageBytes || source.error() != QFileDevice::NoError) {
+            showStatus(tr("无法读取图片，或图片超过 4 MiB。"));
+            updateControls();
+            return;
+        }
+        draft.clearAttachment();
+        draft.imagePath = path;
+        draft.imageSha256 = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256);
         updateControls();
     });
     chooser->open();
@@ -817,11 +883,9 @@ void WorkbenchView::chooseExcerpt(const Message& answer)
         const auto cursor = text->textCursor();
         if (!cursor.hasSelection()) return;
         auto& draft = drafts_[session];
-        draft.materialPath.clear();
-        draft.file = {};
+        draft.clearAttachment();
         draft.excerpt = {id, cursor.selectionStart(), cursor.selectionEnd() - cursor.selectionStart()};
         draft.excerptPreview = cursor.selectedText().left(80).simplified();
-        draft.upload = false;
         ++draft.revision;
         updateControls();
         dialog->accept();
@@ -965,6 +1029,10 @@ void WorkbenchView::submit()
                                     reviewTurn_->isChecked() ? reviewRoot_ : WorkspaceReviewScope{},
                                     enhanced && preset_->currentData() == "skill-routing" ? routingSkills_ : QVector<loom_ai::ports::AgentPreset>{},
                                     std::move(search)});
+    if (!draft.imagePath.isEmpty()) {
+        emit imageSendRequested(draft.text.trimmed(), draft.imagePath, draft.upload, token, draft.imageSha256);
+        return;
+    }
     const bool remoteUpload = !onlyMessages && modelSettings_.provider == QStringLiteral("vllm")
         && draft.hasMaterial() && draft.upload;
     emit sendRequested(draft.text.trimmed(), onlyMessages ? QString{} : draft.materialPath, remoteUpload, enhanced, token,
@@ -1035,8 +1103,16 @@ TranscriptEntry WorkbenchView::addMessage(const Message& message, int index)
     if (message.kind == Message::Kind::User) {
         line->addStretch(1);
         body->setObjectName(QStringLiteral("loomAiUserBubble"));
-        const auto width = body->fontMetrics().horizontalAdvance(message.text.left(500)) + 24;
-        body->setMaximumWidth(qBound(48, width, 680));
+        const auto metrics = body->fontMetrics();
+        int width = metrics.horizontalAdvance(message.text.left(500));
+        if (!message.imageName.isEmpty()) {
+            const auto label = tr("图片 · %1").arg(message.imageName);
+            auto* image = plainLabel(label, body);
+            image->setObjectName(QStringLiteral("loomAiHistoryImage"));
+            parts->addWidget(image);
+            width = qMax(width, metrics.horizontalAdvance(label));
+        }
+        body->setMaximumWidth(qBound(48, width + 24, 680));
         auto* text = plainLabel(message.text, body);
         parts->addWidget(text);
         entry = {QStringLiteral("question-") + (message.runId.isEmpty() ? QString::number(index) : message.runId), HistoryExcerpt::displayText(message.text), text, true};

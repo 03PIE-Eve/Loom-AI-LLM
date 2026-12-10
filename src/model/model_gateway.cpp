@@ -3,11 +3,20 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QThread>
+#include <algorithm>
 
 namespace loom_ai {
 namespace {
 
 ModelResult failure(const QString& why) { return {ModelStatus::Failed, why, {}, {}}; }
+
+bool supportedImage(const ModelImage& image)
+{
+    if (image.bytes.size() > maxModelImageBytes) return false;
+    if (image.mimeType == QStringLiteral("image/png")) return image.bytes.startsWith("\x89PNG\r\n\x1a\n");
+    if (image.mimeType == QStringLiteral("image/jpeg")) return image.bytes.startsWith("\xff\xd8\xff");
+    return false;
+}
 
 QJsonObject functionCall(const QString& materialId)
 {
@@ -82,6 +91,20 @@ ModelResult runModel(const ModelRequest& input, const Cancelled& stopped, const 
             return failure(QStringLiteral("The local vLLM endpoint has not been approved."));
         if (request.config.model.trimmed().isEmpty()) return failure(QStringLiteral("A model name is required."));
     }
+    if (request.image) {
+        const auto& image = *request.image;
+        if (request.config.provider != ModelProvider::Vllm || !request.config.imageInputEnabled)
+            return failure(QStringLiteral("当前模型未启用图片输入。"));
+        if (image.approvedModel != request.config.model || image.approvedEndpoint != request.config.endpoint)
+            return failure(QStringLiteral("模型或端点已变更，请重新确认图片。"));
+        const bool hasToolHistory = std::any_of(request.messages.cbegin(), request.messages.cend(), [](const auto& message) {
+            return message.role == "tool" || !message.toolCalls.isEmpty() || !message.toolCallId.isEmpty();
+        });
+        if (request.output != ModelOutput::Text || request.messages.last().role != "user" || hasToolHistory ||
+            !request.materials.isEmpty() || !request.materialIds.isEmpty() || !request.tools.isEmpty())
+            return failure(QStringLiteral("图片仅可随本轮直接问答发送。"));
+        if (!supportedImage(image)) return failure(QStringLiteral("请选择不超过 4 MiB 的 PNG 或 JPEG 图片。"));
+    }
     QJsonArray messages;
     for (const auto& msg : request.messages) {
         if (msg.role != "system" && msg.role != "user" && msg.role != "assistant" && msg.role != "tool")
@@ -120,6 +143,16 @@ ModelResult runModel(const ModelRequest& input, const Cancelled& stopped, const 
         messages.replace(user, original);
     }
     if (request.config.provider == ModelProvider::Replay) return replay(request, stopped, delta);
+    if (request.image) {
+        const auto& image = *request.image;
+        const auto dataUrl = QStringLiteral("data:%1;base64,%2").arg(image.mimeType, QString::fromLatin1(image.bytes.toBase64()));
+        auto user = messages.last().toObject();
+        user.insert("content", QJsonArray{
+            QJsonObject{{"type", "text"}, {"text", request.messages.last().content}},
+            QJsonObject{{"type", "image_url"}, {"image_url", QJsonObject{{"url", dataUrl}}}}
+        });
+        messages.replace(messages.size() - 1, user);
+    }
     QJsonObject payload{{"messages", messages}, {"model", request.config.model}, {"stream", true},
                         {"stream_options", QJsonObject{{"include_usage", true}}}};
     if (!request.tools.isEmpty()) payload.insert("tools", request.tools);

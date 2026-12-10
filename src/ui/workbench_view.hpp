@@ -8,6 +8,7 @@
 #include "workspace_review_pane.hpp"
 #include "workspace_search_view.hpp"
 
+#include <QByteArray>
 #include <QHash>
 #include <QPointer>
 #include <QString>
@@ -82,6 +83,7 @@ struct Message {
     QString workspaceReview;
     QString workspaceSearch;
     bool hasWorkspaceSearchArtifact = false;
+    QString imageName;
 };
 
 struct Approval {
@@ -95,6 +97,7 @@ struct ModelSettings {
     QString model = QStringLiteral("qwen35-4b");
     QString endpoint = QStringLiteral("http://127.0.0.1:8000/v1/chat/completions");
     bool hasApiKey = false;
+    bool imageInputEnabled = false;
 };
 
 struct PresetChoice {
@@ -182,10 +185,12 @@ Q_SIGNALS:
                        const QString& objective, int roundLimit, const ModelSettings& settings);
     void sendRequested(const QString& text, const QString& materialPath,
                        bool allowMaterialUpload, bool agentMode, const QString& submissionId, const QString& presetId);
+    void imageSendRequested(const QString& prompt, const QString& path, bool approved, const QString& submissionId,
+                            const QByteArray& sourceSha256);
     void presetRequested(const QString& conversationId, const QString& presetId);
     void stopRequested();
     void modelSettingsRequested(const QString& provider, const QString& model,
-                                const QString& endpoint, const QString& apiKey, bool clearApiKey);
+                                const QString& endpoint, const QString& apiKey, bool clearApiKey, bool imageInputEnabled);
     void approvalRequested(const QString& id, bool allow);
     void planStepCheckRequested(const QString& conversationId, const QString& runId, const QString& stepId, bool checked);
     void renameSessionRequested(const QString& id, const QString& title);
@@ -211,12 +216,25 @@ private:
     struct ComposerDraft {
         QString text;
         QString materialPath;
+        QString imagePath;
+        QByteArray imageSha256;
         HistoryExcerpt excerpt;
         QString excerptPreview;
         WorkspaceFileDraft file;
         bool upload = false;
         quint64 revision = 0;
-        bool hasMaterial() const { return !materialPath.isEmpty() || !excerpt.runId.isEmpty() || !file.digest.isEmpty(); }
+        bool hasMaterial() const
+        { return !materialPath.isEmpty() || !imagePath.isEmpty() || !excerpt.runId.isEmpty() || !file.digest.isEmpty(); }
+        void clearAttachment()
+        {
+            materialPath.clear();
+            imagePath.clear();
+            imageSha256.clear();
+            excerpt = {};
+            excerptPreview.clear();
+            file = {};
+            upload = false;
+        }
     };
 
     void buildPage();
@@ -231,6 +249,8 @@ private:
     void buildComposer(QVBoxLayout& layout);
     void buildApproval(QVBoxLayout& layout);
     void chooseMaterial();
+    void chooseImage();
+    bool canSendImage() const;
     void chooseExcerpt(const Message& answer);
     void openModelSettings();
     void openGoal();
@@ -316,6 +336,7 @@ private:
     QLabel* skillScope_ = nullptr;
     QPushButton* removeMaterial_ = nullptr;
     QPushButton* addMaterial_ = nullptr;
+    QPushButton* addImage_ = nullptr;
     QCheckBox* upload_ = nullptr;
     QComboBox* mode_ = nullptr;
     QComboBox* preset_ = nullptr;
