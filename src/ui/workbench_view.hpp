@@ -128,6 +128,9 @@ public:
     void setHistorySearchResults(const QString& requestId, const QVector<HistorySearchHit>& hits, const QString& error = {});
     void revealHistoryHit(const QString& sessionId, const QString& runId, bool answer);
     void setTranscript(const QVector<Message>& messages, const QString& draft = {});
+    void showHistoryImage(const QString& conversation, const QString& run, const QString& name,
+                          const QByteArray& encoded);
+    void closeHistoryImage();
     void showDelegatedReview(const QString& conversation, const QString& run, const QString& childId,
                              const QString& prompt, const QString& report, const QString& model, bool copied);
     void closeDelegatedReview();
@@ -194,6 +197,7 @@ Q_SIGNALS:
     void moveSessionRequested(const QString& sessionId, const QString& workspaceId);
     void historySearchRequested(const QString& requestId, const QString& query);
     void historyHitRequested(const QString& sessionId, const QString& runId, bool answer);
+    void historyImageRequested(const QString& conversation, const QString& run);
     void openHistoryRequested();
     void goalRequested(const QString& conversation, const QString& goalId, quint64 revision, GoalAction action,
                        const QString& objective, int roundLimit, const ModelSettings& settings);
@@ -282,6 +286,9 @@ private:
     TranscriptEntry addMessage(const Message& message, int index);
     void followEndAfterLayout();
     void showReference(const Reference& reference);
+    void requestHistoryImage(const QString& conversation, const QString& run, const QString& name);
+    void updateHistoryImageActions();
+    bool historyImageCurrent(const QString& conversation, const QString& run, const QString& name) const;
     void showReport(const Message& message, QWidget* owner = nullptr);
     void showMarkdownReport(QString markdown, QWidget* owner);
     void openDeliverables();
@@ -320,6 +327,16 @@ private:
     QPushButton* workspaceActions_ = nullptr;
     QPushButton* historySearch_ = nullptr;
     QPointer<QDialog> historySearchDialog_;
+    struct HistoryImageSelection {
+        QString conversation, run, name;
+        bool pending = true;
+    };
+    std::optional<HistoryImageSelection> historyImage_;
+    QPointer<QDialog> historyImageDialog_;
+    QLabel* historyImageName_ = nullptr;
+    QLabel* historyImageStatus_ = nullptr;
+    QLabel* historyImagePixels_ = nullptr;
+    QScrollArea* historyImageScroll_ = nullptr;
     QString searchRequest_;
     QVector<WorkspaceSummary> workspaces_;
     QString selectedWorkspace_;

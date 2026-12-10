@@ -2,11 +2,14 @@
 #include "installed_chat.hpp"
 
 #include <QCheckBox>
+#include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFileDialog>
+#include <QImage>
 #include <QLabel>
 #include <QPlainTextEdit>
+#include <QPixmap>
 #include <QPushButton>
 #include <QSaveFile>
 
@@ -46,6 +49,25 @@ void expectImageHistory(const InstalledHost& host, bool includesFollowup)
                control<QPushButton>(host, "loomAiStop")->isHidden();
     }, "installed history did not restore the image label and its answers", live ? 80000 : 15000);
 }
+
+void expectLocalPreview(const InstalledHost& host, const QString& screenshot)
+{
+    auto* open = control<QPushButton>(host, "loomAiOpenHistoryImage");
+    until([&] { return open->isVisible() && open->isEnabled(); },
+        "the admitted image should have a preview action");
+    open->click();
+    auto* dialog = control<QDialog>(host, "loomAiHistoryImagePreview");
+    auto* pixels = dialog->findChild<QLabel*>("loomAiHistoryImagePixels");
+    verify(pixels != nullptr, "the preview did not create the image view");
+    until([&] { return dialog->isVisible() && !pixels->pixmap(Qt::ReturnByValue).isNull(); },
+        "the preview did not decode stored pixels");
+    const auto frame = pixels->pixmap(Qt::ReturnByValue).toImage();
+    verify(frame.pixelColor(frame.width() / 4, frame.height() / 2) == QColor(224, 33, 42)
+            && frame.pixelColor(frame.width() * 3 / 4, frame.height() / 2) == QColor(26, 78, 223),
+        "the preview did not use the original admitted pixels");
+    verify(dialog->grab().save(screenshot), "could not capture the local image preview");
+    dialog->reject();
+}
 }
 
 void exerciseInstalledImages(InstalledHost& host, const QString& trial, const QString& evidence, bool reopen)
@@ -60,6 +82,7 @@ void exerciseInstalledImages(InstalledHost& host, const QString& trial, const QS
     if (reopen) {
         verify(!QFile::exists(sourcePath) && addImage->isVisible(), "cold start did not retain the model's image setting");
         expectImageHistory(host, true);
+        expectLocalPreview(host, captures.filePath(QStringLiteral("image-preview-reopened.png")));
         host.capture(captures.filePath(QStringLiteral("image-reopened.png")));
         return;
     }
@@ -107,6 +130,7 @@ void exerciseInstalledImages(InstalledHost& host, const QString& trial, const QS
     expectImageHistory(host, false);
     host.capture(captures.filePath(QStringLiteral("image-answer.png")));
     verify(QFile::remove(sourcePath), "could not remove the approved source after its Run completed");
+    expectLocalPreview(host, captures.filePath(QStringLiteral("image-preview.png")));
 
     submit(host, followupPrompt);
     auto* history = control<QDialog>(host, "loomAiHistoryConsent");

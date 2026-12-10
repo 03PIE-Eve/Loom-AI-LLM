@@ -2,6 +2,7 @@
 #include "context_compaction.hpp"
 #include "history_location.hpp"
 #include "local_data_uninstall.hpp"
+#include "../image_input_limits.hpp"
 #include "../skill_scope.hpp"
 #include "transcript.hpp"
 #include "send_scope.hpp"
@@ -67,10 +68,8 @@ HistoryImage snapshotImage(const QString& path, const QByteArray& sourceSha256)
     QImageReader reader(&source, format);
     reader.setAutoTransform(true);
     const auto size = reader.size();
-    constexpr int maximumSide = 4096;
-    constexpr qint64 maximumPixels = 8 * 1024 * 1024;
-    if (!size.isValid() || size.isEmpty() || size.width() > maximumSide || size.height() > maximumSide ||
-        qint64(size.width()) * size.height() > maximumPixels)
+    if (!size.isValid() || size.isEmpty() || size.width() > maxModelImageSide || size.height() > maxModelImageSide ||
+        qint64(size.width()) * size.height() > maxModelImagePixels)
         throw std::runtime_error("Select an image no larger than 4096 pixels per side and 8,388,608 pixels in total.");
     const auto decoded = reader.read();
     if (decoded.isNull()) throw std::runtime_error("Cannot decode this image.");
@@ -232,6 +231,7 @@ std::unique_ptr<QWidget> SessionController::createPage()
     });
     connect(page_, &View::workspaceSearchArtifactRequested, this, &SessionController::openWorkspaceSearchArtifact);
     connect(page_, &View::delegatedReviewRequested, this, &SessionController::openDelegatedReview);
+    connect(page_, &View::historyImageRequested, this, &SessionController::openHistoryImage);
     connect(page_, &View::retryRequested, this, &SessionController::retry);
     connect(page_, &View::planStepCheckRequested, this,
             [this](const QString& conversation, const QString& id, const QString& step, bool checked) {
@@ -299,6 +299,33 @@ void SessionController::openDelegatedReview(const QString& conversation, const Q
     if (review == delegatedReviews_.cend()) return;
     page_->showDelegatedReview(conversation, review->runId, review->childId, review->prompt,
                               review->report, review->model, review->copied);
+}
+
+void SessionController::openHistoryImage(const QString& conversation, const QString& run)
+{
+    if (!page_ || stopping_ || !historyReady_ || conversation.isEmpty() || conversation != selected_) return;
+    const auto turn = std::find_if(turns_.cbegin(), turns_.cend(), [&](const auto& candidate) {
+        return candidate.runId == run && candidate.image.has_value();
+    });
+    if (turn == turns_.cend()) return;
+
+    const auto workspace = filter_.workspace;
+    const bool archived = filter_.archived;
+    const auto request = ++imagePreviewGeneration_;
+    const auto deliver = [this, page = page_, conversation, run, generation = refresh_, workspace, archived,
+                          request, name = turn->image->name, sha256 = turn->image->sha256](const std::optional<HistoryImage>& image) {
+        if (!page || page != page_ || stopping_ || !historyReady_ || generation != refresh_ || request != imagePreviewGeneration_ ||
+            conversation != selected_ || workspace != filter_.workspace || archived != filter_.archived) return;
+        if (image && image->name == name && image->sha256 == sha256) {
+            page->showHistoryImage(conversation, run, image->name, image->content);
+        } else {
+            page->showHistoryImage(conversation, run, {}, {});
+        }
+    };
+    lane_.post([conversation, run, workspace, archived, deliver](HistoryLane::Storage& db) {
+        auto image = db ? db->imageForPreview(conversation, run, archived, workspace) : std::nullopt;
+        return [deliver, image = std::move(image)] { deliver(image); };
+    }, [deliver](const QString&) { deliver(std::nullopt); });
 }
 
 void SessionController::openDirectory(const QString& directory, bool remember)
@@ -1274,6 +1301,7 @@ ports::Task SessionController::stop()
     if (page_) {
         page_->closeDelegatedReview();
         page_->closeDeliverables();
+        page_->closeHistoryImage();
         page_->closeConversationStatistics();
         page_->setFileScope({}, {}, false);
     }

@@ -83,7 +83,7 @@ struct HistoryTurn {
     QVector<HistoryMaterial> materials;
     QString mode;
     QString presetId;
-    std::optional<HistoryImage> image; // Transcript metadata; bytes are loaded only for an approved retry.
+    std::optional<HistoryImage> image; // Transcript metadata only. Preview and retry load bytes on demand.
 };
 
 struct HistoryEvent {
@@ -240,6 +240,8 @@ public:
     HistoryAdmission submit(const HistorySubmission& submission, const std::optional<HistorySummaryUpdate>& = {},
                             const std::function<bool()>& cancelled = {});
     HistoryAdmission retry(const QString& taskId, const QString& requestKey, const QByteArray& approvedImageSha256 = {});
+    std::optional<HistoryImage> imageForPreview(const QString& conversationId, const QString& runId,
+                                                bool archived, const std::optional<QString>& workspace) const;
     std::optional<HistoryImage> imageForRetry(const QString& conversationId, const QString& taskId,
                                               const QString& model, const QString& endpoint) const;
     bool requestCancel(const QString& runId);

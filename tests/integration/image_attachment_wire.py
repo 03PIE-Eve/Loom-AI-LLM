@@ -206,4 +206,4 @@ if __name__ == "__main__":
         raise RuntimeError("Installed image attachment acceptance needs Python assertions enabled")
     with tempfile.TemporaryDirectory(prefix="loom-image-wire-") as temp:
         run(sys.argv[1:], Path(temp))
-    print("One approved image, exact PNG pixels without source metadata, text-only follow-up and no replay on cold reopen.")
+    print("One approved image, exact PNG pixels without source metadata, text-only follow-up and zero model calls for image preview or cold reopen.")

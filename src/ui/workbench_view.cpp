@@ -10,6 +10,7 @@
 #include "plan_checklist.hpp"
 
 #include <QAbstractTextDocumentLayout>
+#include <QBuffer>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCryptographicHash>
@@ -21,12 +22,15 @@
 #include <QFileInfo>
 #include <QFormLayout>
 #include <QHBoxLayout>
+#include <QImage>
+#include <QImageReader>
 #include <QLabel>
 #include <QInputDialog>
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
 #include <QPlainTextEdit>
+#include <QPixmap>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QScrollBar>
@@ -100,6 +104,26 @@ bool hasDelegatedReview(const Message& message)
            !message.delegatedReviewChildId.isEmpty() && !message.text.trimmed().isEmpty();
 }
 
+QImage decodeHistoryImage(const QByteArray& bytes)
+{
+    static const auto png = QByteArray::fromHex("89504e470d0a1a0a");
+    static const auto jpeg = QByteArray::fromHex("ffd8ff");
+    if (bytes.size() > loom_ai::maxModelImageBytes) return {};
+    const QByteArray format = bytes.startsWith(png) ? QByteArray("png") :
+                              bytes.startsWith(jpeg) ? QByteArray("jpeg") : QByteArray{};
+    if (format.isEmpty()) return {};
+    QBuffer input;
+    input.setData(bytes);
+    if (!input.open(QIODevice::ReadOnly)) return {};
+    QImageReader reader(&input, format);
+    reader.setAutoDetectImageFormat(false);
+    const auto size = reader.size();
+    if (size.isEmpty() || size.width() > loom_ai::maxModelImageSide || size.height() > loom_ai::maxModelImageSide ||
+        qint64(size.width()) * size.height() > loom_ai::maxModelImagePixels) return {};
+    const auto image = reader.read();
+    return image.size() == size ? image : QImage{};
+}
+
 QString providerLabel(const QString& id)
 {
     return id == QStringLiteral("vllm") ? QObject::tr("本机 vLLM") : QObject::tr("离线重放");
@@ -159,6 +183,7 @@ void WorkbenchView::buildPage()
     connect(search, &QLineEdit::textChanged, this, filter);
     connect(archived, &QCheckBox::toggled, this, [this, filter] {
         closeHistorySearch();
+        closeHistoryImage();
         closeDelegatedReview();
         closeDeliverables();
         closeConversationStatistics();
@@ -584,11 +609,13 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
     if (changed || scheduledWorkflowOwnerArchived_) dismissScheduledWorkflows();
     if (changed) {
         dismissWorkspaceSearchArtifact();
+        closeHistoryImage();
         closeDelegatedReview();
         closeDeliverables();
         closeConversationStatistics();
         updateDelegatedReviewActions();
         updateDeliverables();
+        updateHistoryImageActions();
         if (goalDialog_) goalDialog_->close();
         reviewTurn_->setChecked(false);
         reviewPane_->hide();
@@ -615,10 +642,13 @@ void WorkbenchView::setTranscript(const QVector<Message>& messages, const QStrin
         delegatedReviewsMenu_->close();
         if (delegatedReview_ && !delegatedReviewCurrent(delegatedReview_->conversation, delegatedReview_->run, delegatedReview_->childId))
             closeDelegatedReview();
+        if (historyImage_ && !historyImageCurrent(historyImage_->conversation, historyImage_->run, historyImage_->name))
+            closeHistoryImage();
         validateContextSummarySource();
         renderMessages();
         updateDelegatedReviewActions();
         updateDeliverables();
+        updateHistoryImageActions();
         composerMenu_->refreshIfOpen();
     }
     setStreamingDraft(draft);
@@ -657,6 +687,7 @@ void WorkbenchView::setHistoryRequired(bool required, bool canChoose)
     if (required) {
         dismissWorkspaceSearchArtifact();
         dismissScheduledWorkflows();
+        closeHistoryImage();
         closeDelegatedReview();
         closeDeliverables();
     }
@@ -665,6 +696,7 @@ void WorkbenchView::setHistoryRequired(bool required, bool canChoose)
     if (required) closeConversationStatistics();
     updateDelegatedReviewActions();
     if (changed) updateDeliverables();
+    if (changed) updateHistoryImageActions();
     updateControls();
 }
 
@@ -765,12 +797,14 @@ void WorkbenchView::setHistoryLoading(bool loading)
     if (historyLoading_ == loading) return;
     if (loading) {
         dismissWorkspaceSearchArtifact();
+        closeHistoryImage();
         delegatedReviewsMenu_->close();
     }
     historyLoading_ = loading;
     setConversationStatistics({}, {});
     updateDelegatedReviewActions();
     updateDeliverables();
+    updateHistoryImageActions();
     composerMenu_->refreshIfOpen();
     updateControls();
 }
@@ -1233,8 +1267,20 @@ TranscriptEntry WorkbenchView::addMessage(const Message& message, int index)
             const auto label = tr("图片 · %1").arg(message.imageName);
             auto* image = plainLabel(label, body);
             image->setObjectName(QStringLiteral("loomAiHistoryImage"));
-            parts->addWidget(image);
-            width = qMax(width, metrics.horizontalAdvance(label));
+            auto* attachment = new QHBoxLayout;
+            attachment->addWidget(image, 1);
+            int attachmentWidth = metrics.horizontalAdvance(label);
+            if (!message.runId.isEmpty()) {
+                auto* preview = new QPushButton(tr("预览图片"), body);
+                preview->setObjectName(QStringLiteral("loomAiOpenHistoryImage"));
+                preview->setAccessibleName(tr("预览图片 · %1").arg(message.imageName));
+                connect(preview, &QPushButton::clicked, this, [this, conversation = activeId_, run = message.runId,
+                        name = message.imageName] { requestHistoryImage(conversation, run, name); });
+                attachment->addWidget(preview);
+                attachmentWidth += preview->sizeHint().width() + qMax(0, attachment->spacing());
+            }
+            parts->addLayout(attachment);
+            width = qMax(width, attachmentWidth);
         }
         body->setMaximumWidth(qBound(48, width + 24, 680));
         auto* text = plainLabel(message.text, body);
@@ -1452,6 +1498,86 @@ void WorkbenchView::showReference(const Reference& reference)
     box->addWidget(actions);
     connect(actions, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
     dialog->open();
+}
+
+bool WorkbenchView::historyImageCurrent(const QString& conversation, const QString& run, const QString& name) const
+{
+    return !historyRequired_ && !historyLoading_ && !conversation.isEmpty() && !run.isEmpty() && !name.isEmpty() &&
+        activeId_ == conversation && transcriptSession_ == conversation &&
+        std::any_of(messages_.cbegin(), messages_.cend(), [&](const Message& message) {
+            return message.kind == Message::Kind::User && message.runId == run && message.imageName == name;
+        });
+}
+
+void WorkbenchView::updateHistoryImageActions()
+{
+    const bool available = !historyRequired_ && !historyLoading_ && !activeId_.isEmpty() && transcriptSession_ == activeId_;
+    for (auto* button : scroll_->findChildren<QPushButton*>(QStringLiteral("loomAiOpenHistoryImage")))
+        button->setEnabled(available);
+}
+
+void WorkbenchView::requestHistoryImage(const QString& conversation, const QString& run, const QString& name)
+{
+    if (!historyImageCurrent(conversation, run, name)) return;
+    if (!historyImageDialog_) {
+        historyImageDialog_ = new QDialog(this);
+        historyImageDialog_->setAttribute(Qt::WA_DeleteOnClose);
+        historyImageDialog_->setObjectName(QStringLiteral("loomAiHistoryImagePreview"));
+        historyImageDialog_->setWindowTitle(tr("图片预览"));
+        historyImageDialog_->resize(620, 450);
+        auto* layout = new QVBoxLayout(historyImageDialog_);
+        historyImageName_ = plainLabel({}, historyImageDialog_);
+        historyImageStatus_ = plainLabel({}, historyImageDialog_);
+        historyImageStatus_->setObjectName(QStringLiteral("loomAiHistoryImagePreviewStatus"));
+        historyImageScroll_ = new QScrollArea(historyImageDialog_);
+        historyImageScroll_->setAlignment(Qt::AlignCenter);
+        historyImagePixels_ = new QLabel;
+        historyImagePixels_->setObjectName(QStringLiteral("loomAiHistoryImagePixels"));
+        historyImageScroll_->setWidget(historyImagePixels_);
+        layout->addWidget(historyImageName_);
+        layout->addWidget(historyImageStatus_);
+        layout->addWidget(historyImageScroll_, 1);
+        auto* actions = new QDialogButtonBox(QDialogButtonBox::Close, historyImageDialog_);
+        connect(actions, &QDialogButtonBox::rejected, historyImageDialog_.data(), &QDialog::reject);
+        layout->addWidget(actions);
+        connect(historyImageDialog_.data(), &QDialog::finished, this, [this] {
+            historyImage_.reset();
+            historyImagePixels_->clear();
+            historyImageDialog_.clear();
+        });
+    }
+    historyImage_ = HistoryImageSelection{conversation, run, name};
+    historyImagePixels_->clear();
+    historyImagePixels_->setAccessibleName(tr("预览图片 · %1").arg(name));
+    historyImageScroll_->hide();
+    historyImageName_->setText(name);
+    historyImageStatus_->setText(tr("正在读取图片…"));
+    historyImageStatus_->show();
+    if (!historyImageDialog_->isVisible()) historyImageDialog_->open();
+    emit historyImageRequested(conversation, run);
+}
+
+void WorkbenchView::showHistoryImage(const QString& conversation, const QString& run, const QString& name,
+                                     const QByteArray& encoded)
+{
+    if (!historyImageDialog_ || !historyImage_ || !historyImage_->pending || historyImage_->conversation != conversation ||
+        historyImage_->run != run || !historyImageCurrent(conversation, run, historyImage_->name)) return;
+    historyImage_->pending = false;
+    const auto image = name == historyImage_->name ? decodeHistoryImage(encoded) : QImage{};
+    const auto pixmap = QPixmap::fromImage(image);
+    if (pixmap.isNull()) {
+        historyImageStatus_->setText(tr("无法预览这张图片。"));
+        return;
+    }
+    historyImagePixels_->setPixmap(pixmap);
+    historyImagePixels_->resize(pixmap.size());
+    historyImageStatus_->hide();
+    historyImageScroll_->show();
+}
+
+void WorkbenchView::closeHistoryImage()
+{
+    if (historyImageDialog_) historyImageDialog_->reject();
 }
 
 void WorkbenchView::showReport(const Message& message, QWidget* owner)

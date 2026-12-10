@@ -4,6 +4,7 @@
 
 #include <QApplication>
 #include <QAction>
+#include <QBuffer>
 #include <QCheckBox>
 #include <QComboBox>
 #include <QCryptographicHash>
@@ -25,6 +26,7 @@
 #include <QMetaObject>
 #include <QMenu>
 #include <QMouseEvent>
+#include <QPixmap>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QPushButton>
@@ -325,6 +327,101 @@ void directImageComposerFlow()
     auto* historyImage = item<QLabel>(view, "loomAiHistoryImage");
     require(historyImage->text().contains(prior.imageName) && historyImage->textFormat() == Qt::PlainText,
             "loaded image metadata updates the bubble and displays the literal name");
+}
+
+void historyImagePreviewFlow()
+{
+    WorkbenchView view;
+    view.resize(980, 660);
+    view.show();
+    view.setModelSettings({QStringLiteral("replay"), {}, {}, false});
+    const QVector<WorkspaceSummary> groups{{"images", "Images"}, {"other", "Other"}};
+    const QVector<SessionSummary> sessions{{"first", "Original"}, {"second", "Other"}};
+    view.setWorkspaces(groups, "images", false);
+    view.setSessions(sessions, "first");
+
+    Message first{Message::Kind::User, "First image"};
+    first.runId = "run-1";
+    view.setTranscript({first});
+    require(!view.findChild<QPushButton*>("loomAiOpenHistoryImage"), "text history should not show an image preview action");
+    first.imageName = "first.png";
+    Message second{Message::Kind::User, "Second image"};
+    second.runId = "run-2";
+    second.imageName = "<second>.png";
+    view.setTranscript({first, second});
+
+    QImage fixture(3, 2, QImage::Format_RGB32);
+    fixture.fill(qRgb(19, 78, 143));
+    fixture.setPixel(2, 1, qRgb(231, 116, 12));
+    QByteArray bytes;
+    QBuffer output(&bytes);
+    require(output.open(QIODevice::WriteOnly) && fixture.save(&output, "PNG"), "encode the local preview fixture");
+
+    QStringList requests;
+    QObject::connect(&view, &WorkbenchView::historyImageRequested, &view,
+                     [&](const QString& conversation, const QString& run) { requests.append(conversation + '/' + run); });
+
+    auto preview = [&] { return item<QDialog>(view, "loomAiHistoryImagePreview"); };
+    auto pixels = [](QDialog& dialog) {
+        return item<QLabel>(dialog, "loomAiHistoryImagePixels")->pixmap(Qt::ReturnByValue);
+    };
+    auto actions = view.findChildren<QPushButton*>("loomAiOpenHistoryImage");
+    require(actions.size() == 2, "each stored image gets a preview action even with a text-only model");
+    actions.first()->click();
+    require(requests == QStringList({"first/run-1"}) && preview()->isVisible() && pixels(*preview()).isNull(),
+            "preview should initially request only the selected history run");
+    preview()->reject();
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+    actions.last()->click();
+    require(requests == QStringList({"first/run-1", "first/run-2"}), "the second image should request its own run");
+    view.showHistoryImage("first", first.runId, first.imageName, bytes);
+    view.showHistoryImage("second", second.runId, second.imageName, bytes);
+    require(pixels(*preview()).isNull(), "a completion from another run or conversation replaced the selected image");
+    view.showHistoryImage("first", second.runId, second.imageName, bytes);
+    const auto rendered = pixels(*preview()).toImage();
+    require(rendered.size() == fixture.size() && rendered.pixel(0, 0) == fixture.pixel(0, 0) &&
+            rendered.pixel(2, 1) == fixture.pixel(2, 1), "the preview should render the persisted PNG pixels");
+
+    QPointer<QDialog> retired = preview();
+    view.setWorkspaces(groups, "other", false);
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    view.showHistoryImage("first", second.runId, second.imageName, bytes);
+    require(!retired && !view.findChild<QDialog*>("loomAiHistoryImagePreview"),
+            "a workspace change should retire the visible preview and ignore the old result");
+
+    view.setWorkspaces(groups, "images", false);
+    view.setSessions(sessions, "first");
+    view.setTranscript({first});
+    for (const auto& unavailable : {QByteArray("invalid PNG"), QByteArray{}}) {
+        item<QPushButton>(view, "loomAiOpenHistoryImage")->click();
+        view.showHistoryImage("first", first.runId, unavailable.isEmpty() ? QString{} : first.imageName, unavailable);
+        auto* dialog = preview();
+        const auto* status = item<QLabel>(*dialog, "loomAiHistoryImagePreviewStatus");
+        require(dialog->isVisible() && status->isVisible() && status->text() == QStringLiteral("无法预览这张图片。") &&
+                pixels(*dialog).isNull(),
+                "invalid or missing snapshot should show a local failure without pixels");
+        view.closeHistoryImage();
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    }
+
+    auto* action = item<QPushButton>(view, "loomAiOpenHistoryImage");
+    action->click();
+    view.setHistoryLoading(true);
+    require(!action->isEnabled(), "a history reload should temporarily disable image preview actions");
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    view.showHistoryImage("first", first.runId, first.imageName, bytes);
+    require(!view.findChild<QDialog*>("loomAiHistoryImagePreview"), "a pending preview should retire when history starts loading");
+    view.setHistoryLoading(false);
+    require(action->isEnabled(), "image preview should be available again on the same loaded transcript");
+
+    action->click();
+    retired = preview();
+    view.setSessions(sessions, "second");
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    view.showHistoryImage("first", first.runId, first.imageName, bytes);
+    require(!retired && !view.findChild<QDialog*>("loomAiHistoryImagePreview"),
+            "a conversation change should retire a pending image result");
 }
 
 void catalogActions(WorkbenchView& view)
@@ -1629,6 +1726,7 @@ int main(int argc, char* argv[])
     view.show();
     composerFlow(view);
     directImageComposerFlow();
+    historyImagePreviewFlow();
     overlappingSends(view);
     QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     transcriptAndApproval(view);
