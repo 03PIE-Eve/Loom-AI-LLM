@@ -30,7 +30,10 @@ class QUrl;
 class QScrollArea;
 class QVBoxLayout;
 
-namespace loom_ai { struct ContextSummaryTurn; }
+namespace loom_ai {
+struct ContextSummaryTurn;
+struct ConversationStatistics;
+}
 
 namespace loom::ai::ui {
 
@@ -129,6 +132,8 @@ public:
                              const QString& prompt, const QString& report, const QString& model, bool copied);
     void closeDelegatedReview();
     void closeDeliverables();
+    void setConversationStatistics(const QString& conversation, const loom_ai::ConversationStatistics& statistics);
+    void closeConversationStatistics();
     void setStreamingDraft(const QString& draft);
     void setRunState(bool running, bool stopping = false);
     void setModelSettings(const ModelSettings& settings);
@@ -249,6 +254,7 @@ private:
     };
 
     void buildPage();
+    void buildConversationStatistics();
     void retireContextSummary();
     void validateContextSummarySource();
     void sessionMenu(const QPoint& point);
@@ -326,6 +332,8 @@ private:
     QPushButton* delegatedReviewsButton_ = nullptr;
     QPushButton* deliverablesButton_ = nullptr;
     QPointer<QDialog> deliverablesDialog_;
+    QPushButton* statisticsButton_ = nullptr;
+    QDialog* statisticsDialog_ = nullptr;
     QMenu* delegatedReviewsMenu_ = nullptr;
     struct DelegatedReviewSelection {
         QString conversation, run, childId;

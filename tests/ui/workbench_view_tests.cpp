@@ -1,4 +1,5 @@
 #include "workbench_view.hpp"
+#include "../../src/history/history_store.hpp"
 #include <loom_ai/workspace_browser.hpp>
 
 #include <QApplication>
@@ -411,7 +412,7 @@ void transcriptAndApproval(WorkbenchView& view)
     tool->click();
     require(tool->isChecked() && tool->arrowType() == Qt::DownArrow, "tool progress can be disclosed");
     item<QPushButton>(view, "loomAiReference")->click();
-    auto* preview = view.findChild<QDialog*>();
+    auto* preview = item<QDialog>(view, "loomAiReferencePreview");
     require(preview && preview->windowTitle() == QStringLiteral("Source")
         && preview->findChild<QPlainTextEdit*>()->isReadOnly(),
         "reference opens a read-only excerpt");
@@ -1417,6 +1418,81 @@ void conversationDeliverablesFlow()
     require(button->isHidden(), "replacing history should make the previous directory unavailable");
 }
 
+void conversationStatisticsFlow()
+{
+    WorkbenchView view;
+    view.show();
+    const QVector<SessionSummary> sessions{{"first", "First"}, {"second", "Second"}};
+    view.setSessions(sessions, "first");
+    auto* button = item<QPushButton>(view, "loomAiConversationStatistics");
+    auto available = [&] { return button->isVisible() && button->isEnabled(); };
+    auto openStatistics = [&] {
+        require(available(), "statistics should be available for the loaded conversation");
+        button->click();
+        return QPointer<QDialog>{item<QDialog>(view, "loomAiConversationStatisticsDialog")};
+    };
+    auto metric = [](const QDialog& dialog, const char* name) { return item<QLabel>(dialog, name)->text(); };
+    auto requireTokens = [&](const QDialog& dialog, const QString& input, const QString& output, const QString& total) {
+        require(metric(dialog, "loomAiStatisticsInputTokens") == input &&
+                metric(dialog, "loomAiStatisticsOutputTokens") == output &&
+                metric(dialog, "loomAiStatisticsTotalTokens") == total, "token counts differ from the selected conversation");
+    };
+
+    loom_ai::ConversationStatistics zeroTokens;
+    zeroTokens.tasks = 4;
+    zeroTokens.runs = 6;
+    zeroTokens.completedRuns = 3;
+    zeroTokens.usage.completedCalls = 5;
+    zeroTokens.usage.reportedCalls = 2;
+    view.setConversationStatistics("first", zeroTokens);
+    auto dialog = openStatistics();
+    require(metric(*dialog, "loomAiStatisticsTasks") == "4" && metric(*dialog, "loomAiStatisticsRuns") == "6" &&
+            metric(*dialog, "loomAiStatisticsCompletedRuns") == "3", "task and run counts should be shown separately");
+    require(metric(*dialog, "loomAiStatisticsCalls") == "5" && metric(*dialog, "loomAiStatisticsReportedCalls") == "2",
+            "completed model calls and usage reports should be shown separately");
+    requireTokens(*dialog, "0", "0", "0");
+
+    view.setSessions(sessions, "second");
+    require((!dialog || !dialog->isVisible()) && !available(), "switching sessions should retire previous statistics");
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    view.setConversationStatistics("first", zeroTokens);
+    require(!available(), "a late result for the previous session should not become available");
+
+    loom_ai::ConversationStatistics unreported;
+    unreported.tasks = 1;
+    unreported.runs = 2;
+    unreported.completedRuns = 2;
+    unreported.usage.completedCalls = 2;
+    view.setConversationStatistics("second", unreported);
+    view.setConversationStatistics("first", zeroTokens);
+    dialog = openStatistics();
+    require(metric(*dialog, "loomAiStatisticsTasks") == "1" && metric(*dialog, "loomAiStatisticsCalls") == "2" &&
+            metric(*dialog, "loomAiStatisticsReportedCalls") == "0", "stale statistics should not replace the active totals");
+    const auto missing = QStringLiteral("未报告");
+    requireTokens(*dialog, missing, missing, missing);
+
+    view.setHistoryLoading(true);
+    view.setConversationStatistics({}, {});
+    require(!available() && dialog && dialog->isVisible(), "same-session loading should keep the current dialog open");
+    const auto pending = QStringLiteral("—");
+    requireTokens(*dialog, pending, pending, pending);
+    require(metric(*dialog, "loomAiStatisticsTasks") == pending && metric(*dialog, "loomAiStatisticsCalls") == pending,
+            "the open dialog should stop displaying previous totals during a refresh");
+    view.setHistoryLoading(false);
+    require(!available(), "statistics should remain unavailable until matching history arrives");
+    auto refreshed = unreported;
+    refreshed.usage.reportedCalls = 1;
+    refreshed.usage.inputTokens = 9;
+    refreshed.usage.outputTokens = 4;
+    refreshed.usage.totalTokens = 13;
+    view.setConversationStatistics("second", refreshed);
+    view.setConversationStatistics("second", refreshed);
+    require(available() && dialog && dialog->isVisible(), "reloading the active session should refresh its existing dialog");
+    requireTokens(*dialog, "9", "4", "13");
+    require(view.findChildren<QDialog*>("loomAiConversationStatisticsDialog").size() == 1,
+            "reloading statistics should leave a single dialog with the new totals");
+}
+
 void recurringWorkflowCalendarFlow()
 {
     WorkbenchView view;
@@ -1570,6 +1646,7 @@ int main(int argc, char* argv[])
     workspaceSearchArtifactResults();
     delegatedReviewScope();
     conversationDeliverablesFlow();
+    conversationStatisticsFlow();
     scheduledWorkflowReviewFlow();
     recurringWorkflowCalendarFlow();
     std::cout << "workbench interactions passed\n";
