@@ -47,6 +47,11 @@ struct HistorySearchHit {
     HistorySearchKind kind = HistorySearchKind::Prompt;
 };
 
+struct HistoryIndexedSearchResult {
+    QVector<HistorySearchHit> hits;
+    bool ranked = false;
+};
+
 struct HistoryMaterial {
     QString name;
     QByteArray content;
@@ -256,7 +261,12 @@ public:
     QVector<HistoryConversation> searchConversations(const QString& title, bool archived = false,
                                                      std::optional<QString> workspace = {}) const;
     QVector<HistorySearchHit> searchMessages(const QString& literal, bool archived = false,
-                                              std::optional<QString> workspace = {}) const;
+                                              std::optional<QString> workspace = {},
+                                              const std::function<bool()>& cancelled = {}) const;
+    HistoryIndexedSearchResult searchIndexedMessages(const QString& literal, bool archived = false,
+                                                      std::optional<QString> workspace = {},
+                                                      const std::function<bool()>& cancelled = {});
+    void releaseSearchIndex();
     void renameConversation(const QString& id, const QString& title);
     void setPinned(const QString& id, bool pinned);
     void setArchived(const QString& id, bool archived);

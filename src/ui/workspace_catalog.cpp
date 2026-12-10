@@ -167,6 +167,15 @@ void WorkbenchView::closeHistorySearch()
     if (historySearchDialog_) historySearchDialog_->reject();
 }
 
+void WorkbenchView::setIndexedHistorySearch(bool enabled)
+{
+    indexedHistorySearch_ = enabled;
+    if (!historySearchDialog_) return;
+    auto* toggle = historySearchDialog_->findChild<QCheckBox*>("loomAiIndexedHistorySearch");
+    const QSignalBlocker blocker(toggle);
+    toggle->setChecked(enabled);
+}
+
 void WorkbenchView::openHistorySearch()
 {
     if (historySearchDialog_) { historySearchDialog_->raise(); return; }
@@ -182,6 +191,13 @@ void WorkbenchView::openHistorySearch()
     query->setPlaceholderText(tr("搜索%1中的提问和已完成回答").arg(workspaceSelector_->currentText()));
     query->setClearButtonEnabled(true);
     layout->addWidget(query);
+    auto* indexed = new QCheckBox(tr("使用本地全文索引"), dialog);
+    indexed->setObjectName("loomAiIndexedHistorySearch");
+    indexed->setChecked(indexedHistorySearch_);
+    const auto indexHelp = tr("按相关度排列提问和已完成的回答。索引保存在内存中，较短的查询使用字面匹配。");
+    indexed->setToolTip(indexHelp);
+    indexed->setAccessibleDescription(indexHelp);
+    layout->addWidget(indexed);
     auto* list = new QListWidget(dialog);
     list->setObjectName("loomAiHistoryHits");
     list->setWordWrap(true);
@@ -193,12 +209,19 @@ void WorkbenchView::openHistorySearch()
     auto* timer = new QTimer(dialog);
     timer->setSingleShot(true);
     timer->setInterval(180);
-    connect(query, &QLineEdit::textChanged, dialog, [this, timer, list, status](const QString& text) {
+    const auto queueSearch = [this, query, timer, list, status] {
+        emit historySearchRequested({}, {});
         searchRequest_ = QUuid::createUuid().toString(QUuid::WithoutBraces);
         list->clear();
         timer->stop();
         status->clear();
-        if (!text.simplified().isEmpty()) { status->setText(tr("正在搜索…")); timer->start(); }
+        if (!query->text().simplified().isEmpty()) { status->setText(tr("正在搜索…")); timer->start(); }
+    };
+    connect(query, &QLineEdit::textChanged, dialog, queueSearch);
+    connect(indexed, &QCheckBox::toggled, dialog, [this, queueSearch](bool enabled) {
+        indexedHistorySearch_ = enabled;
+        queueSearch();
+        emit indexedHistorySearchRequested(enabled);
     });
     connect(timer, &QTimer::timeout, dialog, [this, query] { emit historySearchRequested(searchRequest_, query->text()); });
     auto activate = [this, dialog](QListWidgetItem* item) {
@@ -220,7 +243,8 @@ void WorkbenchView::openHistorySearch()
     query->setFocus();
 }
 
-void WorkbenchView::setHistorySearchResults(const QString& request, const QVector<HistorySearchHit>& hits, const QString& error)
+void WorkbenchView::setHistorySearchResults(const QString& request, const QVector<HistorySearchHit>& hits, const QString& error,
+                                            HistorySearchOrder order)
 {
     if (!historySearchDialog_ || request.isEmpty() || searchRequest_ != request) return;
     auto* list = historySearchDialog_->findChild<QListWidget*>("loomAiHistoryHits");
@@ -233,7 +257,12 @@ void WorkbenchView::setHistorySearchResults(const QString& request, const QVecto
         item->setData(Qt::UserRole + 2, hit.answer);
     }
     auto* status = historySearchDialog_->findChild<QLabel*>("loomAiHistorySearchStatus");
-    status->setText(error.isEmpty() ? (hits.isEmpty() ? tr("没有匹配的消息") : tr("显示 %1 条结果").arg(hits.size())) : error);
+    if (!error.isEmpty()) status->setText(error);
+    else if (order == HistorySearchOrder::LiteralFallback)
+        status->setText(hits.isEmpty() ? tr("字面匹配未找到消息") : tr("字面匹配显示 %1 条结果").arg(hits.size()));
+    else if (hits.isEmpty()) status->setText(tr("没有匹配的消息"));
+    else if (order == HistorySearchOrder::Relevance) status->setText(tr("按相关度显示 %1 条结果").arg(hits.size()));
+    else status->setText(tr("显示 %1 条结果").arg(hits.size()));
     if (!hits.isEmpty()) list->setCurrentRow(0);
 }
 

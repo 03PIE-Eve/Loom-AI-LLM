@@ -54,6 +54,8 @@ private:
     void bindCatalog(View* page);
     void selectWorkspace(std::optional<QString> workspace);
     void searchHistory(const QString& request, const QString& text);
+    void cancelHistorySearch();
+    void setIndexedHistorySearch(bool enabled);
     void openSearchHit(const QString& conversation, const QString& run, bool answer);
     void openWorkspaceSearchArtifact(const QString& conversation, const QString& run);
     void openDelegatedReview(const QString& conversation, const QString& run, const QString& child);
@@ -108,8 +110,10 @@ private:
     bool historyReady_ = false;
     bool stopping_ = false;
     bool closingLane_ = false;
+    bool indexedHistorySearch_ = false;
     quint64 refresh_ = 0;
     quint64 searchGeneration_ = 0;
+    plugin_runtime::CancellationSource historySearchStop_;
     quint64 imagePreviewGeneration_ = 0;
     quint64 titlePolicyGeneration_ = 0;
     std::optional<SearchJump> jump_;

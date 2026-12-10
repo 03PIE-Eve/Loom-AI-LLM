@@ -19,6 +19,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <cstring>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -62,6 +63,7 @@ public:
     }
     void bind(int index, qint64 value) { check(db_, sqlite3_bind_int64(stmt_, index, value)); }
     void bindNull(int index) { check(db_, sqlite3_bind_null(stmt_, index)); }
+    void reset() { check(db_, sqlite3_reset(stmt_)); }
     bool next()
     {
         const int result = sqlite3_step(stmt_);
@@ -380,6 +382,163 @@ QString matchSnippet(QString text, const QString& needle)
     return excerpt;
 }
 
+// Both search modes use the same public message projection. Retries only expose
+// the original question once. Failed and unfinished answers remain outside it.
+constexpr auto searchProjection = R"sql(SELECT c.id,c.title,c.workspace,r.id,
+    CASE WHEN r.rowid=(SELECT min(first.rowid) FROM main.runs first WHERE first.task=r.task) THEN t.prompt END,
+    CASE WHEN r.status='completed' THEN r.text END,r.rowid
+    FROM main.runs r JOIN main.tasks t ON t.id=r.task JOIN main.conversations c ON c.id=r.conversation)sql";
+constexpr auto searchScope = R"sql( WHERE c.archived=?1 AND (?2 IS NULL OR ifnull(c.workspace, '')=?2))sql";
+
+class SearchCancellation final {
+public:
+    explicit SearchCancellation(const std::function<bool()>& cancelled) : cancelled_(cancelled) {}
+    bool requested() const noexcept
+    {
+        if (!stopped_ && cancelled_) {
+            // A user predicate must never unwind through a SQLite callback.
+            try { stopped_ = cancelled_(); }
+            catch (...) { stopped_ = true; }
+        }
+        return stopped_;
+    }
+    bool enabled() const { return bool(cancelled_); }
+private:
+    const std::function<bool()>& cancelled_;
+    mutable bool stopped_ = false;
+};
+
+class SearchProgress final {
+public:
+    SearchProgress(sqlite3* db, SearchCancellation& cancellation) : db_(cancellation.enabled() ? db : nullptr)
+    {
+        if (db_) sqlite3_progress_handler(db_, 1000, [](void* owner) {
+            return static_cast<const SearchCancellation*>(owner)->requested() ? 1 : 0;
+        }, &cancellation);
+    }
+    ~SearchProgress() { if (db_) sqlite3_progress_handler(db_, 0, nullptr, nullptr); }
+    SearchProgress(const SearchProgress&) = delete;
+    SearchProgress& operator=(const SearchProgress&) = delete;
+private:
+    sqlite3* db_;
+};
+
+constexpr int searchHitLimit = 100;
+
+void appendSearchHit(QVector<HistorySearchHit>& hits, const Statement& row, const QString& needle,
+                     HistorySearchKind kind)
+{
+    const auto snippet = matchSnippet(row.string(kind == HistorySearchKind::Prompt ? 4 : 5), needle);
+    if (!snippet.isEmpty())
+        hits.push_back({row.string(0), row.string(1), row.string(2), row.string(3), snippet, kind});
+}
+
+class MessageSearchIndex final {
+public:
+    explicit MessageSearchIndex(sqlite3* db) : db_(db)
+    {
+        execute(db_, "ATTACH DATABASE ':memory:' AS loom_search");
+        try {
+            // Bound index pages without changing the canonical or TEMP database.
+            execute(db_, "PRAGMA loom_search.page_size=4096; PRAGMA loom_search.max_page_count=32768");
+            execute(db_, R"sql(CREATE VIRTUAL TABLE loom_search.message_search USING fts5(
+                body,content='',contentless_delete=1,tokenize='trigram case_sensitive 1'))sql");
+        } catch (...) {
+            sqlite3_exec(db_, "DETACH DATABASE loom_search", nullptr, nullptr, nullptr);
+            throw;
+        }
+        sqlite3_update_hook(db_, recordUpdate, this);
+    }
+    ~MessageSearchIndex()
+    {
+        sqlite3_update_hook(db_, nullptr, nullptr);
+        sqlite3_exec(db_, "DETACH DATABASE loom_search", nullptr, nullptr, nullptr);
+    }
+
+    bool refresh(SearchCancellation& cancel)
+    {
+        if (cancel.requested()) return false;
+        if (!needsRebuild_ && dirtyRuns_.isEmpty()) return true;
+        // Keep dirty rows until commit. A rolled-back canonical edit is harmless
+        // because the index always rereads current rows after that edit ends.
+        Transaction transaction(db_);
+        SearchProgress progress(db_, cancel);
+        Statement write(db_, "INSERT OR REPLACE INTO loom_search.message_search(rowid,body) VALUES(?,?)");
+        Statement remove(db_, "DELETE FROM loom_search.message_search WHERE rowid=?");
+        const auto erase = [&](qint64 document) {
+            remove.bind(1, document);
+            remove.next();
+            remove.reset();
+        };
+        const auto replace = [&](qint64 run, const Statement* row) {
+            // One document per public message. Even IDs are questions and odd
+            // IDs are answers. Unusual legacy rowids use the literal fallback.
+            require(run > 0 && run <= (std::numeric_limits<qint64>::max() - 1) / 2,
+                    "Run cannot be represented by a search document ID");
+            for (int role = 0; role != 2; ++role) {
+                const auto content = row ? row->string(4 + role).simplified().toCaseFolded() : QString{};
+                const auto document = run * 2 + role;
+                if (content.isEmpty()) {
+                    if (!needsRebuild_) erase(document);
+                } else {
+                    write.bind(1, document);
+                    write.bind(2, content);
+                    write.next();
+                    write.reset();
+                }
+            }
+        };
+        if (needsRebuild_) {
+            execute(db_, "INSERT INTO loom_search.message_search(message_search) VALUES('delete-all')");
+            Statement rows(db_, searchProjection);
+            while (!cancel.requested() && rows.next()) replace(rows.number(6), &rows);
+        } else {
+            const auto rowSql = QByteArray(searchProjection) + " WHERE r.rowid=?";
+            Statement row(db_, rowSql.constData());
+            for (const auto id : dirtyRuns_) {
+                if (cancel.requested()) return false;
+                row.bind(1, id);
+                replace(id, row.next() ? &row : nullptr);
+                row.reset();
+            }
+        }
+        if (cancel.requested()) return false;
+        transaction.commit();
+        needsRebuild_ = false;
+        dirtyRuns_.clear();
+        return true;
+    }
+
+private:
+    static void recordUpdate(void* owner, int operation, const char* schema, const char* table, sqlite3_int64 rowid) noexcept
+    {
+        auto& index = *static_cast<MessageSearchIndex*>(owner);
+        if (index.needsRebuild_ || std::strcmp(schema, "main") != 0) return;
+        if (std::strcmp(table, "tasks") == 0 && operation != SQLITE_INSERT) {
+            index.invalidate();
+        } else if (std::strcmp(table, "runs") == 0) {
+            // Deleting the first attempt can make a later run own the question.
+            constexpr int pendingRunLimit = 4096;
+            if (operation == SQLITE_DELETE || index.dirtyRuns_.size() >= pendingRunLimit) {
+                index.invalidate();
+            } else {
+                try { index.dirtyRuns_.insert(rowid); }
+                catch (...) { index.invalidate(); }
+            }
+        }
+    }
+
+    void invalidate() noexcept
+    {
+        needsRebuild_ = true;
+        dirtyRuns_.clear();
+    }
+
+    sqlite3* db_;
+    QSet<qint64> dirtyRuns_;
+    bool needsRebuild_ = true;
+};
+
 qint64 scalar(sqlite3* db, const char* query)
 {
     Statement statement(db, query);
@@ -495,7 +654,13 @@ bool cancelRun(sqlite3* db, const QString& runId)
 struct HistoryStore::Database {
     sqlite3* handle = nullptr;
     QByteArray canonicalFile;
-    ~Database() { if (handle) sqlite3_close_v2(handle); }
+    std::unique_ptr<MessageSearchIndex> searchIndex;
+    bool searchIndexFailed = false;
+    ~Database()
+    {
+        searchIndex.reset();
+        if (handle) sqlite3_close_v2(handle);
+    }
 };
 
 HistoryStore::HistoryStore(const QString& directory) : database_(std::make_unique<Database>())
@@ -1454,30 +1619,87 @@ QVector<HistoryConversation> HistoryStore::searchConversations(const QString& ti
 }
 
 QVector<HistorySearchHit> HistoryStore::searchMessages(const QString& literal, bool archived,
-                                                      std::optional<QString> workspace) const
+                                                      std::optional<QString> workspace,
+                                                      const std::function<bool()>& cancelled) const
 {
-    QVector<HistorySearchHit> result;
     const auto needle = literal.simplified();
-    if (needle.isEmpty()) return result;
-    constexpr int limit = 100;
-    Statement query(database_->handle, R"sql(SELECT c.id,c.title,c.workspace,r.id,
-        CASE WHEN r.rowid=(SELECT min(first.rowid) FROM runs first WHERE first.task=r.task) THEN t.prompt END,
-        CASE WHEN r.status='completed' THEN r.text END
-        FROM runs r JOIN tasks t ON t.id=r.task JOIN conversations c ON c.id=r.conversation
-        WHERE c.archived=?1 AND (?2 IS NULL OR ifnull(c.workspace, '')=?2)
-        ORDER BY r.rowid DESC)sql");
-    query.bind(1, qint64(archived));
-    bindWorkspaceFilter(query, 2, workspace);
-    while (result.size() < limit && query.next()) {
-        auto append = [&](int column, HistorySearchKind kind) {
-            const auto snippet = matchSnippet(query.string(column), needle);
-            if (!snippet.isEmpty()) result.push_back({query.string(0), query.string(1), query.string(2),
-                                                      query.string(3), snippet, kind});
-        };
-        append(4, HistorySearchKind::Prompt);
-        if (result.size() < limit) append(5, HistorySearchKind::Answer);
+    SearchCancellation cancel(cancelled);
+    if (needle.isEmpty() || cancel.requested()) return {};
+    auto* db = database_->handle;
+    SearchProgress progress(db, cancel);
+    try {
+        const auto sql = QByteArray(searchProjection) + searchScope + " ORDER BY r.rowid DESC";
+        Statement query(db, sql.constData());
+        query.bind(1, qint64(archived));
+        bindWorkspaceFilter(query, 2, workspace);
+        QVector<HistorySearchHit> hits;
+        while (hits.size() < searchHitLimit && !cancel.requested() && query.next()) {
+            appendSearchHit(hits, query, needle, HistorySearchKind::Prompt);
+            if (hits.size() < searchHitLimit) appendSearchHit(hits, query, needle, HistorySearchKind::Answer);
+        }
+        if (cancel.requested()) return {};
+        return hits;
+    } catch (const std::runtime_error&) {
+        if (cancel.requested()) return {};
+        throw;
     }
-    return result;
+}
+
+HistoryIndexedSearchResult HistoryStore::searchIndexedMessages(const QString& literal, bool archived,
+                                                                std::optional<QString> workspace,
+                                                                const std::function<bool()>& cancelled)
+{
+    const auto needle = literal.simplified();
+    SearchCancellation cancel(cancelled);
+    if (needle.isEmpty() || cancel.requested()) return {};
+    auto phrase = needle.toCaseFolded();
+    if (database_->searchIndexFailed || needle.left(6).toUcs4().size() < 3 ||
+        phrase.contains(QChar::Null) || !phrase.isValidUtf16())
+        return {searchMessages(literal, archived, std::move(workspace), cancelled), false};
+    // Quote the entire expression as one literal FTS5 phrase, then bind it.
+    phrase.replace('"', QStringLiteral("\"\""));
+    phrase.prepend('"');
+    phrase.append('"');
+
+    auto* db = database_->handle;
+    try {
+        if (!database_->searchIndex) database_->searchIndex = std::make_unique<MessageSearchIndex>(db);
+        if (!database_->searchIndex->refresh(cancel)) return {};
+        SearchProgress progress(db, cancel);
+        // Sort only IDs and relevance. Read canonical text after filtering,
+        // so the sorter never holds or spills question/answer content.
+        const auto candidateSql = QByteArrayLiteral(R"sql(SELECT r.rowid,hit.rowid % 2
+            FROM loom_search.message_search(?3) hit JOIN main.runs r ON r.rowid=hit.rowid / 2
+            JOIN main.conversations c ON c.id=r.conversation)sql") + searchScope +
+            " ORDER BY hit.rank,r.rowid DESC,hit.rowid";
+        Statement candidate(db, candidateSql.constData());
+        candidate.bind(1, qint64(archived));
+        bindWorkspaceFilter(candidate, 2, workspace);
+        candidate.bind(3, phrase);
+        const auto hitSql = QByteArray(searchProjection) + " WHERE r.rowid=?";
+        Statement row(db, hitSql.constData());
+        QVector<HistorySearchHit> hits;
+        while (hits.size() < searchHitLimit && !cancel.requested() && candidate.next()) {
+            row.bind(1, candidate.number(0));
+            if (row.next()) appendSearchHit(hits, row, needle,
+                candidate.number(1) == 0 ? HistorySearchKind::Prompt : HistorySearchKind::Answer);
+            row.reset();
+        }
+        if (cancel.requested()) return {};
+        return {std::move(hits), true};
+    } catch (const std::runtime_error&) {
+        if (cancel.requested()) return {};
+        // Index errors cannot affect canonical history or make search unusable.
+        database_->searchIndex.reset();
+        database_->searchIndexFailed = true;
+        return {searchMessages(literal, archived, std::move(workspace), cancelled), false};
+    }
+}
+
+void HistoryStore::releaseSearchIndex()
+{
+    database_->searchIndex.reset();
+    database_->searchIndexFailed = false;
 }
 
 void HistoryStore::renameConversation(const QString& id, const QString& title)

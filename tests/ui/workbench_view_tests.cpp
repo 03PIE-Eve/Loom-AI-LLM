@@ -694,6 +694,14 @@ void historySearchScope(WorkbenchView& view)
     auto* dialog = item<QDialog>(view, "loomAiHistorySearchDialog");
     auto* query = item<QLineEdit>(*dialog, "loomAiHistoryQuery");
     auto* list = item<QListWidget>(*dialog, "loomAiHistoryHits");
+    auto* index = item<QCheckBox>(*dialog, "loomAiIndexedHistorySearch");
+    require(!index->isChecked(), "history search uses literal matching by default");
+    int cancellations = 0;
+    bool indexed = false;
+    QObject::connect(&view, &WorkbenchView::historySearchRequested, dialog, [&](const QString& id, const QString&) {
+        if (id.isEmpty()) ++cancellations;
+    });
+    QObject::connect(&view, &WorkbenchView::indexedHistorySearchRequested, dialog, [&](bool enabled) { indexed = enabled; });
     const QVector<HistorySearchHit> hits{{"c", "r", "visible title", "result", false}};
     auto request = [&](const QString& term) {
         QString token;
@@ -715,12 +723,22 @@ void historySearchScope(WorkbenchView& view)
     require(list->count() == 0, "obsolete content query repopulated the list");
     view.setHistorySearchResults(second, hits);
     require(list->count() == 1, "updated content query lost");
+    const auto beforeClear = cancellations;
+    query->clear();
+    require(cancellations == beforeClear + 1 && list->count() == 0, "clearing text must cancel without waiting for a new query");
+    const auto third = request("three");
+    view.setHistorySearchResults(third, hits);
+    const auto beforeToggle = cancellations;
+    index->click();
+    view.setHistorySearchResults(third, hits);
+    require(indexed && cancellations == beforeToggle + 1 && list->count() == 0, "changing matching mode must retire earlier hits");
     view.setWorkspaces(groups, {}, false);
     require(!dialog->isVisible(), "scope change retained old hits");
     view.setHistorySearchResults(second, hits);
     QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
     item<QPushButton>(view, "loomAiHistorySearch")->click();
     auto* reopened = item<QDialog>(view, "loomAiHistorySearchDialog");
+    require(item<QCheckBox>(*reopened, "loomAiIndexedHistorySearch")->isChecked(), "reopening should retain selected search mode");
     view.setHistorySearchResults(second, hits);
     require(item<QListWidget>(*reopened, "loomAiHistoryHits")->count() == 0, "old result delivered to a new window");
     reopened->reject();

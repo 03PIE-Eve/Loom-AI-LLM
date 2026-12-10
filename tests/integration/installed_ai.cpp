@@ -1,6 +1,7 @@
 #include "installed_chat.hpp"
 #include "installed_auto_compaction.hpp"
 #include "installed_auto_title.hpp"
+#include "installed_indexed_history.hpp"
 #include "installed_skills.hpp"
 #include "installed_reminders.hpp"
 #include "installed_files.hpp"
@@ -1375,13 +1376,15 @@ int main(int argc, char** argv)
             const QStringList compactionPhases{"auto-compaction-seed", "auto-compaction-reopen", "auto-compaction-reuse",
                                                "auto-compaction-cancel", "auto-compaction-incremental"};
             const QStringList titlePhases{"auto-title-seed", "auto-title-live", "auto-title-reopen"};
+            const QStringList indexedHistoryPhases{"indexed-history-init", "indexed-history-search",
+                                                   "indexed-history-reopen", "indexed-history-disabled"};
             const QStringList reminderPhases{"reminder-init", "reminder-init-other", "reminder-create", "reminder-check-other",
                                             "reminder-deliver", "reminder-reopen", "calendar-old", "calendar-create",
                                             "calendar-reopen", "calendar-deliver", "calendar-final", "reminder-init-management",
                                             "reminder-management", "reminder-management-reopen", "reminder-management-legacy"};
             const QStringList artifactPhases{"live-agent-workspace-artifact", "reopen-agent-workspace-artifact",
                                              "legacy-agent-workspace-artifact", "restore-agent-workspace-artifact"};
-            verify(live.isEmpty() || compactionPhases.contains(live) || titlePhases.contains(live) ||
+            verify(live.isEmpty() || compactionPhases.contains(live) || titlePhases.contains(live) || indexedHistoryPhases.contains(live) ||
                 artifactPhases.contains(live) || workflowPhases.contains(live) || scheduledPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
@@ -1437,6 +1440,12 @@ int main(int argc, char** argv)
             if (titlePhases.contains(live)) {
                 const auto shared = qEnvironmentVariable("LOOM_AI_AUTO_TITLE_TRIAL");
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated automatic title trial");
+                child(arguments, live, shared);
+                return 0;
+            }
+            if (indexedHistoryPhases.contains(live)) {
+                const auto shared = qEnvironmentVariable("LOOM_AI_INDEXED_HISTORY_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated indexed history trial");
                 child(arguments, live, shared);
                 return 0;
             }
@@ -1754,6 +1763,18 @@ int main(int argc, char** argv)
             host.showChat();
             waitForDirectOnly(host);
             exerciseInstalledAutoTitle(host, root, phase);
+            host.close();
+        }
+        else if (phase.startsWith("indexed-history-")) {
+            const QDir trial(root);
+            InstalledHost host(input.runtime, trial.filePath("workspace"));
+            if (phase == "indexed-history-init") {
+                install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+            }
+            host.showChat();
+            waitForDirectOnly(host);
+            exerciseInstalledIndexedHistory(host, phase);
             host.close();
         }
         else if (phase == QStringLiteral("live-summary")) exerciseLiveSummary(input, root);
