@@ -23,7 +23,7 @@ void submit(InstalledHost& host, const QString& text, bool enhanced)
     mode->setCurrentIndex(enhanced ? 1 : 0);
     control<QPlainTextEdit>(host, "loomAiPrompt")->setPlainText(text);
     auto* send = control<QPushButton>(host, "loomAiSend");
-    verify(send->isEnabled(), "submit should be available for the selected input");
+    until([&] { return send->isEnabled(); }, "submit should be available for the selected input");
     send->click();
 }
 

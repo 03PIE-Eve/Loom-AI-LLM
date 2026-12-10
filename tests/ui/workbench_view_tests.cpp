@@ -1234,6 +1234,44 @@ void scheduledWorkflowReviewFlow()
 }
 
 
+void delegatedReviewScope()
+{
+    WorkbenchView view;
+    view.show();
+    view.setSessions({{"parent", "Original conversation"}}, "parent");
+    Message review{Message::Kind::Assistant, "First review"};
+    review.runId = "run";
+    review.delegatedReviewChildId = "child";
+    view.setTranscript({review});
+    int requests = 0;
+    QObject::connect(&view, &WorkbenchView::delegatedReviewRequested, &view,
+                    [&](const QString& conversation, const QString& run, const QString& childId) {
+        require(conversation == "parent" && run == "run" && childId == "child", "delegated review tuple changed");
+        ++requests;
+        view.showDelegatedReview(conversation, run, childId, "Review this text", review.text, "fixture", false);
+    });
+    item<QPushButton>(view, "loomAiOpenDelegatedReview")->click();
+    QPointer<QDialog> dialog = item<QDialog>(view, "loomAiDelegatedReview");
+    item<QPushButton>(*dialog, "loomAiExportDelegatedReview")->click();
+    QPointer<QDialog> preview = item<QDialog>(*dialog, "loomAiReportPreview");
+
+    view.setHistoryLoading(true);
+    require(dialog->isVisible() && preview->isVisible(), "refresh dismissed the selected delegated report");
+    require(!item<QPushButton>(view, "loomAiOpenDelegatedReview")->isEnabled(), "loading left stale entries actionable");
+    Message later{Message::Kind::Assistant, "A later reply"};
+    view.setTranscript({review, later});
+    view.setHistoryLoading(false);
+    require(dialog->isVisible() && preview->isVisible() && requests == 1,
+            "an unchanged review disappeared after its transcript refreshed");
+
+    view.setWorkspaces({{"elsewhere", "Another workspace"}}, "elsewhere", false);
+    require((!dialog || !dialog->isVisible()) && (!preview || !preview->isVisible()),
+            "switching workspace left the child or its export open");
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    view.showDelegatedReview("parent", "run", "child", "Late prompt", "Late report", "fixture", false);
+    require(!dialog && !view.findChild<QDialog*>("loomAiDelegatedReview"), "late review recreated a dismissed child");
+}
+
 void recurringWorkflowCalendarFlow()
 {
     WorkbenchView view;
@@ -1385,6 +1423,7 @@ int main(int argc, char* argv[])
     contributedBrowserSearchResults();
     coldSearchPreviewHandoff();
     workspaceSearchArtifactResults();
+    delegatedReviewScope();
     scheduledWorkflowReviewFlow();
     recurringWorkflowCalendarFlow();
     std::cout << "workbench interactions passed\n";

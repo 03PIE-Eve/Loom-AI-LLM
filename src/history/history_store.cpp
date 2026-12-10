@@ -2,6 +2,8 @@
 #include "../image_input_limits.hpp"
 #include "workspace_review_metadata.hpp"
 
+#include <loom_ai/delegated_review.hpp>
+
 #include <QCryptographicHash>
 #include <QDataStream>
 #include <QDir>
@@ -1793,6 +1795,110 @@ bool HistoryStore::finish(const QString& runId, const QString& attemptId, Histor
     }
     transaction.commit();
     return true;
+}
+
+namespace {
+
+const QByteArray completedDelegatedReviewRuns = R"sql(SELECT r.id,t.prompt,r.text,t.model,t.provider,t.endpoint,
+        anchor.conversation,anchor.rowid
+    FROM runs r JOIN tasks t ON t.id=r.task AND t.conversation=r.conversation
+    JOIN conversations c ON c.id=r.conversation
+    LEFT JOIN runs anchor ON anchor.id=c.source_run AND anchor.status='completed'
+        AND anchor.conversation<>r.conversation AND anchor.rowid<r.rowid
+    WHERE r.status='completed' AND t.mode='agent' AND t.preset='delegated-review')sql";
+
+struct DelegatedReviewRun {
+    QString id, prompt, report, model, provider, endpoint, sourceConversation;
+    qint64 sourceThrough;
+};
+
+DelegatedReviewRun delegatedReviewRun(const Statement& row)
+{
+    return {row.string(0), row.string(1), row.string(2), row.string(3),
+            row.string(4), row.string(5), row.string(6), row.number(7)};
+}
+
+struct DelegatedReviewEvents {
+    QString childId, sourceRun;
+};
+
+std::optional<DelegatedReviewEvents> delegatedReviewEvents(sqlite3* db, const DelegatedReviewRun& run)
+{
+    Statement event(db, R"sql(SELECT kind,update_id,update_id IS NULL,text FROM events WHERE run=?
+        AND (kind IN ('branch_origin','delegation_started','delegation_completed','completed')
+             OR update_id IN ('delegation.started','delegation.completed')) ORDER BY seq)sql");
+    event.bind(1, run.id);
+    DelegatedReviewEvents result;
+    bool childCompleted = false;
+    bool runCompleted = false;
+    while (event.next()) {
+        if (runCompleted) return {};
+        const auto kind = event.string(0);
+        const auto updateId = event.string(1);
+        const bool storeOwned = event.number(2) != 0;
+        const auto text = event.string(3);
+        if (kind == "branch_origin" && storeOwned && result.sourceRun.isEmpty() &&
+            result.childId.isEmpty() && !text.isEmpty()) {
+            result.sourceRun = text;
+        } else if (kind == "delegation_started" && updateId == "delegation.started" &&
+                   result.childId.isEmpty() && hexDigest(text.toLatin1())) {
+            result.childId = text;
+        } else if (kind == "delegation_completed" && updateId == "delegation.completed" &&
+                   !result.childId.isEmpty() && text == result.childId && !childCompleted) {
+            childCompleted = true;
+        } else if (kind == "completed" && storeOwned && childCompleted && text == run.report &&
+                   !text.trimmed().isEmpty()) {
+            runCompleted = true;
+        } else {
+            return {};
+        }
+    }
+    if (!runCompleted) return {};
+    return result;
+}
+
+bool hasDelegatedReviewOrigin(sqlite3* db, const DelegatedReviewRun& selected, const DelegatedReviewEvents& selectedEvents)
+{
+    if (selectedEvents.sourceRun.isEmpty()) return selectedEvents.childId == ports::delegatedReviewChildId(selected.id);
+    auto run = selected;
+    auto events = selectedEvents;
+    const QByteArray sourceQuery = completedDelegatedReviewRuns + " AND r.id=? AND r.conversation=? AND r.rowid<=?";
+    while (!events.sourceRun.isEmpty()) {
+        if (run.sourceConversation.isEmpty()) return false;
+        // Each hop stays within the immediate parent and at or before its completed branch point.
+        // The join requires that point to precede this run, so the lineage strictly descends.
+        Statement source(db, sourceQuery.constData());
+        source.bind(1, events.sourceRun);
+        source.bind(2, run.sourceConversation);
+        source.bind(3, run.sourceThrough);
+        if (!source.next()) return false;
+        run = delegatedReviewRun(source);
+        if (run.prompt != selected.prompt || run.report != selected.report || run.model != selected.model ||
+            run.provider != selected.provider || run.endpoint != selected.endpoint) return false;
+        const auto sourceEvents = delegatedReviewEvents(db, run);
+        if (!sourceEvents || sourceEvents->childId != selectedEvents.childId) return false;
+        events = *sourceEvents;
+    }
+    return events.childId == ports::delegatedReviewChildId(run.id);
+}
+
+} // namespace
+
+QVector<HistoryDelegatedReview> HistoryStore::delegatedReviews(const QString& conversationId) const
+{
+    auto* db = database_->handle;
+    const QByteArray query = completedDelegatedReviewRuns + " AND r.conversation=? ORDER BY r.rowid";
+    Statement runs(db, query.constData());
+    runs.bind(1, conversationId);
+    QVector<HistoryDelegatedReview> result;
+    while (runs.next()) {
+        const auto run = delegatedReviewRun(runs);
+        const auto events = delegatedReviewEvents(db, run);
+        if (events && hasDelegatedReviewOrigin(db, run, *events)) {
+            result.append({run.id, events->childId, run.prompt, run.report, run.model, !events->sourceRun.isEmpty()});
+        }
+    }
+    return result;
 }
 
 std::optional<HistoryWorkspaceSearchRecord> HistoryStore::workspaceSearchRecord(

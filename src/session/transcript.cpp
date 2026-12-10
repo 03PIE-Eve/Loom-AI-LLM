@@ -48,10 +48,13 @@ QString presetLabel(const QString& value)
 }
 }
 
-QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const QVector<HistoryEvent>& events)
+QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const QVector<HistoryEvent>& events,
+                                      const QVector<HistoryDelegatedReview>& reviews)
 {
     QHash<QString, QVector<const HistoryEvent*>> byRun;
     for (const auto& event : events) byRun[event.runId].append(&event);
+    QHash<QString, QString> childByRun;
+    for (const auto& review : reviews) childByRun.insert(review.runId, review.childId);
     QVector<ui::Message> result;
     for (const auto& turn : turns) {
         ui::Message prompt{ui::Message::Kind::User, turn.prompt};
@@ -96,6 +99,7 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
         }
         if (completed) {
             answer.workspaceReview = workspaceReview;
+            answer.delegatedReviewChildId = childByRun.value(turn.runId);
             result.append(std::move(answer));
         } else if (turn.status != "running" && turn.status != "cancelling") {
             const auto status = turn.status == "cancelled" ? QObject::tr("已停止") :

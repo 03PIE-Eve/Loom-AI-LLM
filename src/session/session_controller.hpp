@@ -55,6 +55,7 @@ private:
     void searchHistory(const QString& request, const QString& text);
     void openSearchHit(const QString& conversation, const QString& run, bool answer);
     void openWorkspaceSearchArtifact(const QString& conversation, const QString& run);
+    void openDelegatedReview(const QString& conversation, const QString& run, const QString& child);
     void retry(const QString& taskId);
     void render();
     void showError(const QString& message);
@@ -106,6 +107,7 @@ private:
     QVector<HistorySearchHit> searchHits_;
     QVector<HistoryConversation> conversations_;
     QVector<HistoryTurn> turns_;
+    QVector<HistoryDelegatedReview> delegatedReviews_;
     QVector<loom::ai::ui::Message> transcript_;
     QHash<QString, std::shared_ptr<Run>> runs_;
     QHash<QString, std::shared_ptr<Run>> admitting_;

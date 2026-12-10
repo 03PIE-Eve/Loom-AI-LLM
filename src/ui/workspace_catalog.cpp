@@ -50,7 +50,10 @@ void WorkbenchView::buildWorkspaceSelector(QVBoxLayout& layout, QWidget* sidebar
 
 void WorkbenchView::setCatalogFilter(const QString& title, bool archived)
 {
-    if (archivedSessions_->isChecked() != archived) closeHistorySearch();
+    if (archivedSessions_->isChecked() != archived) {
+        closeHistorySearch();
+        closeDelegatedReview();
+    }
     const QSignalBlocker a(archivedSessions_), b(sessionSearch_);
     archivedSessions_->setChecked(archived);
     sessionSearch_->setText(title);
@@ -58,7 +61,10 @@ void WorkbenchView::setCatalogFilter(const QString& title, bool archived)
 
 void WorkbenchView::setWorkspaces(const QVector<WorkspaceSummary>& groups, const QString& id, bool all)
 {
-    if (selectedWorkspace_ != id || allWorkspaces_ != all) closeHistorySearch();
+    if (selectedWorkspace_ != id || allWorkspaces_ != all) {
+        closeHistorySearch();
+        closeDelegatedReview();
+    }
     allWorkspaces_ = all;
     selectedWorkspace_ = id;
     workspaces_ = groups;
