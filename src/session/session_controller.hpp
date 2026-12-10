@@ -22,7 +22,8 @@
 namespace loom_ai {
 class SessionController final : public QObject {
 public:
-    explicit SessionController(QString directory, std::shared_ptr<ModelDispatch> model = {}, QString historyChoice = {});
+    explicit SessionController(QString directory, std::shared_ptr<ModelDispatch> model = {},
+                               QString historyChoice = {}, QString historyProfile = {});
     std::unique_ptr<QWidget> createPage();
     void bindTo(plugin_runtime::CancellationToken token);
     void attachAgent(plugin_runtime::ServiceRef<ports::AgentPort> agent, plugin_runtime::CancellationToken token);
@@ -83,7 +84,7 @@ private:
     void finish(const std::shared_ptr<Run>& run);
     void settle(const std::shared_ptr<Run>& run, HistoryOutcome outcome, QString text, ModelUsage usage,
                 std::shared_ptr<ports::WorkspaceReviewReport> report);
-    QString directory_, historyChoice_;
+    QString directory_, historyChoice_, historyProfile_;
     QString selected_;
     QString lastError_;
     Settings settings_;

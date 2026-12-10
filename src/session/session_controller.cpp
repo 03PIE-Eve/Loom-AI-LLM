@@ -1,6 +1,7 @@
 #include "session_controller.hpp"
 #include "context_compaction.hpp"
 #include "history_location.hpp"
+#include "local_data_uninstall.hpp"
 #include "../skill_scope.hpp"
 #include "transcript.hpp"
 #include "send_scope.hpp"
@@ -150,8 +151,9 @@ struct SessionController::Run {
     bool settling = false;
 };
 
-SessionController::SessionController(QString directory, std::shared_ptr<ModelDispatch> model, QString historyChoice)
-    : historyChoice_(std::move(historyChoice)),
+SessionController::SessionController(QString directory, std::shared_ptr<ModelDispatch> model,
+                                     QString historyChoice, QString historyProfile)
+    : historyChoice_(std::move(historyChoice)), historyProfile_(std::move(historyProfile)),
       reminders_(lane_), schedules_(*this),
       files_([this] { render(); }, [this](HistoryWorkspace expected, ports::WorkspaceRoot root) {
           if (stopping_ || !open_) return;
@@ -305,6 +307,8 @@ void SessionController::openDirectory(const QString& directory, bool remember)
         auto conversations = db->searchConversations({}, false, workspace);
         Settings settings;
         settings.provider = prefs.value("provider", "vllm").toString();
+        if (!historyProfile_.isEmpty() && !registerLlmHistoryDirectory(historyProfile_, directory))
+            throw std::runtime_error("无法记录 AI 历史目录。请检查 Loom 本地配置目录是否可写。");
         settings.model = prefs.value("model", "qwen35-4b").toString();
         settings.endpoint = prefs.value("endpoint", defaultVllmEndpoint().toString()).toString();
         settings.hasApiKey = hasModelCredential(QUrl(settings.endpoint));
