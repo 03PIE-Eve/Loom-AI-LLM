@@ -1122,7 +1122,8 @@ void child(const QStringList& original, const QString& phase, const QString& dir
     const auto timeout = phase == "live-agent-workspace-query" ? 415000 :
         (phase == "live-agent-workspace-search" || phase == "live-agent-workspace-read" ||
          phase == "live-agent-workspace-artifact") ? 235000 : phase.startsWith("goal-") ? 155000 :
-        phase == "image-attach" ? 175000 : phase == "run-workspace-review" ? 145000 : (liveModel ? 105000 : 30000);
+        phase == "reminder-management" ? 220000 : phase == "image-attach" ? 175000 :
+        phase == "run-workspace-review" ? 145000 : (liveModel ? 105000 : 30000);
     if (!process.waitForFinished(timeout)) {
         process.kill();
         process.waitForFinished();
@@ -1174,7 +1175,8 @@ int main(int argc, char** argv)
             const QStringList goalPhases{"goal-legacy", "goal-complete", "goal-crash", "goal-inspect", "goal-resume"};
             const QStringList reminderPhases{"reminder-init", "reminder-init-other", "reminder-create", "reminder-check-other",
                                             "reminder-deliver", "reminder-reopen", "calendar-old", "calendar-create",
-                                            "calendar-reopen", "calendar-deliver", "calendar-final"};
+                                            "calendar-reopen", "calendar-deliver", "calendar-final", "reminder-init-management",
+                                            "reminder-management", "reminder-management-reopen", "reminder-management-legacy"};
             const QStringList artifactPhases{"live-agent-workspace-artifact", "reopen-agent-workspace-artifact",
                                              "legacy-agent-workspace-artifact", "restore-agent-workspace-artifact"};
             verify(live.isEmpty() || artifactPhases.contains(live) || workflowPhases.contains(live) || scheduledPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
@@ -1347,6 +1349,7 @@ int main(int argc, char** argv)
             InstalledHost host(input.runtime, site.filePath("workspace"));
             if (phase.startsWith("reminder-init")) {
                 install(host, input.llmPackage, llm);
+                if (phase == "reminder-init-management") install(host, input.agentPackage, agent);
                 install(host, input.harnessPackage, harness);
                 host.configureHistory(prepareHistory(site, "vllm"));
                 host.configureEntry("loom.ai.harness", {{"reminderDir", trial.filePath("schedule")}});
@@ -1360,6 +1363,8 @@ int main(int argc, char** argv)
                     verify(hash != prior.packageHash && QVersionNumber::fromString(host.installed(harness).version) >
                         QVersionNumber::fromString(prior.version), "calendar Harness did not replace the previous installed version");
                 }
+            } else if (phase.startsWith("reminder-management")) {
+                exerciseInstalledReminderManagement(host, root, input.evidence, phase);
             } else {
                 exerciseInstalledReminders(host, root, input.evidence, phase);
             }

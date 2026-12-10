@@ -3,6 +3,7 @@
 #include "skill_route.hpp"
 #include "workspace_search_admission.hpp"
 #include <loom_ai/conversation_goal.hpp>
+#include <loom_ai/reminder_proposal.hpp>
 #include <loom_ai/material_source.hpp>
 #include <loom_ai/workflow_material.hpp>
 #include <loom_ai/action_receipts.hpp>
@@ -16,7 +17,7 @@ namespace loom_ai {
 
 class ModelDispatch final : public QObject, public ports::ModelPort, public ports::MaterialSourcePort, public ports::PlanningPort,
                             public ports::DelegatedReviewPort, public ports::SkillModelPort, public ports::SkillRoutingPort,
-                            public ports::GoalModelPort, public ports::WorkspaceSearchAuthorizationPort,
+                            public ports::GoalModelPort, public ports::ReminderProposalModelPort, public ports::WorkspaceSearchAuthorizationPort,
                             public ports::WorkspaceQueryAuthorizationPort, public ports::WorkspaceReadAuthorizationPort {
 public:
     using Runner = std::function<ModelResult(const ModelRequest&, const Cancelled&, const TextDelta&)>;
@@ -37,6 +38,9 @@ public:
     bool admitGoal(ports::GoalRoundId id, ModelConfig config, QString objective, QStringList previousReports,
                    plugin_runtime::CancellationToken stop);
     bool matchesGoalReply(const ports::GoalRoundId&, const ports::GoalRoundReply&) const;
+    bool admitReminderProposal(const QString& id, ModelConfig, QString input, QJsonArray reminders,
+                               plugin_runtime::CancellationToken);
+    std::optional<ports::ReminderProposal> reminderProposal(const QString& id) const;
     bool admitWorkspaceSearch(QString runId, ModelRequest baseline, ports::WorkspaceSearchScope scope,
                               plugin_runtime::CancellationToken stop, std::function<bool()> scopeCurrent,
                               std::function<bool()> patternsCurrent = {}, std::function<bool()> readCurrent = {});
@@ -80,6 +84,7 @@ public:
                       ports::Delta, std::shared_ptr<ports::ModelReply>) override;
     ports::Task evaluate(ports::GoalRoundId, plugin_runtime::CancellationToken,
                          std::shared_ptr<ports::GoalRoundReply>) override;
+    ports::Task evaluate(QString id, plugin_runtime::CancellationToken, std::shared_ptr<ports::ReminderProposal>) override;
     ports::Task shutdown();
 
 private:

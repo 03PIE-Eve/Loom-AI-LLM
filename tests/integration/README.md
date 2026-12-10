@@ -50,6 +50,8 @@ ctest --preset msvc-release --no-tests=error
 
 配置 `-DLOOM_AI_TEST_REMINDERS=ON` 后，以安装好的 LLM 和 Harness 运行 `ctest --preset msvc-release -R installed_reminders --no-tests=error`。用例让宿主初始化 SQLite，在关闭的主历史库中放入空会话。用户创建提醒并退出后，复制实际数据库到另一个工作区，保留同一个会话标识和数据库内记录的随机种子。两个工作区共用测试用的 Harness 提醒目录，到期后先启动副本，验证原提醒仍待投递。原工作区重开时核对收件箱与桌面铃铛，再复查取消、冷启动及加入草稿。测试端点始终拒绝模型请求，并核对请求总数为零。
 
+配置 `-DLOOM_AI_TEST_REMINDER_MANAGEMENT=ON` 后运行 `ctest --preset msvc-release -R '^ai\.installed_reminder_management$' --no-tests=error`。用例核对模型只收到原会话的临时别名、标题和时间，验收查询、新建、拒绝修改、更新、取消、手动编辑及冷启动。默认使用确定性的测试端点。设置 `LOOM_AI_TEST_REMINDER_MANAGEMENT_LIVE=1` 后将已核对的合成请求转发给本机 vLLM。可用 `LOOM_AI_TEST_REMINDER_PRIOR_AGENT` 和 `LOOM_AI_TEST_REMINDER_PRIOR_HARNESS` 指定旧包，分别验收手动提醒回退。
+
 配置 `-DLOOM_AI_TEST_CALENDAR=ON` 和 `-DLOOM_AI_TEST_PRIOR_HARNESS=<Harness 0.3.0 包>` 后，可用 `ctest --preset msvc-release -R installed_calendar --no-tests=error` 单独验收日历。用例先在安装旧 Harness 的工作区检查固定间隔编辑器，审核安装新 Harness，再通过同一会话创建每日、每周和五字段 Cron 规则。测试进程根据当前 UTC 时间推算下一次整分，在非本机 IANA 时区校对实际列表的当地日期、时间与规则。工作台退出后自然经过 Cron 时刻，再次启动时核对收件箱、桌面通知与下次执行时间，随后取消日程并冷启动复查。测试使用独立历史目录和调度目录，整个流程的模型调用数须为零。之前的安装验收可保留原包并关闭此选项。
 
 ## 回合文件变更审阅

@@ -28,6 +28,8 @@ public:
     explicit ReminderScheduleEditor(QWidget* parent, Mode mode = Mode::Reminder);
     void setCalendarAvailable(bool available);
     void setFixedAvailable(bool available);
+    void setSchedule(qint64 firstAtUtcMs, qint64 intervalMs,
+                     const std::optional<loom_ai::ports::ReminderCalendarRule>& calendar);
     bool isFixed() const;
     bool canSubmitMode() const { return isFixed() ? fixedAvailable_ : calendarAvailable_; }
     loom_ai::ports::ReminderCalendarRule rule() const;

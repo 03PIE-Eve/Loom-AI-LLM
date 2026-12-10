@@ -7,6 +7,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QSignalBlocker>
 #include <QSpinBox>
 #include <QStandardItemModel>
 #include <QTimeZone>
@@ -113,6 +114,26 @@ void ReminderScheduleEditor::setFixedAvailable(bool available)
     fixedAvailable_ = available;
     auto* model = static_cast<QStandardItemModel*>(kind_->model());
     model->item(0)->setEnabled(available);
+}
+
+void ReminderScheduleEditor::setSchedule(qint64 firstAtUtcMs, qint64 intervalMs,
+                                         const std::optional<loom_ai::ports::ReminderCalendarRule>& calendar)
+{
+    using loom_ai::ports::ReminderCalendarKind;
+    const QSignalBlocker batch(this);
+    if (firstAtUtcMs > 0) first_->setDateTime(QDateTime::fromMSecsSinceEpoch(firstAtUtcMs, Qt::LocalTime));
+    interval_->setValue(int(qBound<qint64>(0, intervalMs / 60000, std::numeric_limits<int>::max())));
+    if (!calendar) {
+        kind_->setCurrentIndex(kind_->findData("fixed"));
+        return;
+    }
+    zone_->setCurrentText(calendar->timeZone);
+    clock_->setTime(QTime(calendar->hour, calendar->minute));
+    cron_->setText(calendar->expression);
+    for (int day = 0; day < 7; ++day) weekdays_[day]->setChecked(calendar->weekdays & (1u << day));
+    const auto mode = calendar->kind == ReminderCalendarKind::Cron ? "cron" :
+                      calendar->kind == ReminderCalendarKind::Weekly ? "weekly" : "daily";
+    kind_->setCurrentIndex(kind_->findData(mode));
 }
 
 void ReminderScheduleEditor::showRow(QWidget* field, bool visible)
