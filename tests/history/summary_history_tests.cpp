@@ -147,6 +147,9 @@ void atomicCompaction()
         auto forged = update;
         forged.replacement.digest = contextSummaryDigest(id, turns.mid(1, 1));
         verifyRejectedSubmission(db, input, forged);
+        auto wrongInput = update;
+        wrongInput.currentInputDigest = contextCompactionInputDigest(localText(id, "next", "Unmeasured prompt."));
+        verifyRejectedSubmission(db, input, wrongInput);
 
         bool pendingAdmissionObserved = false;
         verifyRejectedSubmission(db, input, update, [&] {
@@ -300,6 +303,82 @@ void authorizedAttachedHistoryCompaction()
               history.at(1).materials.size() == 1 && history.at(1).materials.first().content == privateBytes,
           "authorized summary admission should preserve the original attachment snapshots");
 }
+
+void authorizedCurrentAttachmentCompaction(bool attachImage)
+{
+    QTemporaryDir root;
+    check(root.isValid(), "temporary history root");
+    HistoryStore db(root.path());
+    const auto id = db.createConversation("Current attachment fixture");
+    auto oldInput = localText(id, "old", "What was in the old picture?");
+    oldInput.image = fixtureImage();
+    const auto first = complete(db, oldInput, "The site map.");
+    const auto last = complete(db, localText(id, "last", "Which area?"), "The west block.");
+    auto input = localText(id, "next", "Compare today's findings.");
+    if (attachImage) {
+        input.image = fixtureImage();
+        input.image->name = "current.png";
+    } else {
+        input.materials.append({QStringLiteral("current.txt"), QByteArrayLiteral("New observations."), true,
+                                input.endpoint});
+    }
+
+    const auto history = db.turns(id);
+    const auto fullDigest = contextSummaryDigest(id, {first, last});
+    check(!contextTextTurns(history, input, true) && !contextTextTurns(history, input, false, true),
+          "current attachment and attached history approvals must be independent");
+    const auto projection = contextTextTurns(history, input, true, true);
+    check(projection && contextSummaryDigest(id, *projection) == fullDigest,
+          "approved current attachments keep the summary source limited to earlier questions and answers");
+
+    const HistorySummary replacement{id, first.runId, "The site map.", input.endpoint, input.model,
+                                     contextSummaryDigest(id, {first})};
+    HistorySummaryUpdate update{replacement, {}, fullDigest, true};
+    verifyRejectedSubmission(db, input, update);
+    update.currentInputDigest = contextCompactionInputDigest(input);
+
+    auto changed = input;
+    if (attachImage) {
+        auto& bytes = changed.image->content;
+        bytes[24] = char(bytes.at(24) ^ 1); // Preserve PNG framing while changing the measured bytes.
+    } else {
+        changed.materials.first().content = "Different observations.";
+    }
+    check(contextTextTurns(history, changed, true, true).has_value(), "changed attachment must retain its shape");
+    verifyRejectedSubmission(db, changed, update);
+
+    auto unauthorized = input;
+    if (attachImage) {
+        unauthorized.image->mimeType = "image/jpeg";
+    } else {
+        unauthorized.materials.first().allowModelSend = false;
+    }
+    auto unauthorizedUpdate = update;
+    unauthorizedUpdate.currentInputDigest = contextCompactionInputDigest(unauthorized);
+    check(!contextTextTurns(history, unauthorized, true, true), "a digest must not bypass attachment validation");
+    verifyRejectedSubmission(db, unauthorized, unauthorizedUpdate);
+
+    auto reviewing = input;
+    reviewing.reviewFiles = true;
+    auto reviewUpdate = update;
+    reviewUpdate.currentInputDigest = contextCompactionInputDigest(reviewing);
+    verifyRejectedSubmission(db, reviewing, reviewUpdate);
+    verifyRejectedSubmission(db, input, update, [] { return true; });
+
+    const auto admitted = db.submit(input, update);
+    const auto persisted = db.turns(id).last();
+    check(!admitted.replayed && persisted.runId == admitted.runId && db.activeSummary(id) == replacement,
+          "summary and measured attachment must commit together");
+    if (attachImage) {
+        const auto image = db.imageForPreview(id, admitted.runId, false, std::nullopt);
+        check(image && image->name == input.image->name && image->content == input.image->content,
+              "image admission must preserve the exact measured snapshot");
+    } else {
+        check(persisted.materials.size() == 1 && persisted.materials.first().content == input.materials.first().content &&
+              persisted.materials.first().allowModelSend && persisted.materials.first().approvedEndpoint == input.endpoint,
+              "text admission must preserve the exact measured snapshot and approval");
+    }
+}
 }
 
 int main(int argc, char** argv) {
@@ -309,6 +388,8 @@ int main(int argc, char** argv) {
         atomicCompaction();
         compactionRejectsMixedContext();
         authorizedAttachedHistoryCompaction();
+        authorizedCurrentAttachmentCompaction(false);
+        authorizedCurrentAttachmentCompaction(true);
     } catch (const std::exception& e) { std::cerr << e.what() << '\n'; return 1; }
     return 0;
 }

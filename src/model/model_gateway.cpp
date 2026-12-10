@@ -83,56 +83,61 @@ bool isLocalModelEndpoint(const QUrl& url)
     return true;
 }
 
-ModelResult runModel(const ModelRequest& input, const Cancelled& stopped, const TextDelta& delta)
+std::optional<QJsonArray> detail::serializeChatMessages(const ModelRequest& request, QString& error)
 {
-    const ModelRequest request = input;
-    if (stopped && stopped()) return {ModelStatus::Cancelled, {}, {}, {}};
-    if (request.messages.isEmpty()) return failure(QStringLiteral("The conversation is empty."));
+    const auto reject = [&error](const QString& reason) -> std::optional<QJsonArray> {
+        error = reason;
+        return std::nullopt;
+    };
+    if (request.messages.isEmpty()) return reject(QStringLiteral("The conversation is empty."));
     if (request.config.provider != ModelProvider::Replay && request.config.provider != ModelProvider::Vllm)
-        return failure(QStringLiteral("Unsupported model provider."));
+        return reject(QStringLiteral("Unsupported model provider."));
     if (request.config.provider == ModelProvider::Vllm) {
         if (!isLocalModelEndpoint(request.config.endpoint) || request.config.endpoint != request.approvedEndpoint)
-            return failure(QStringLiteral("The local vLLM endpoint has not been approved."));
-        if (request.config.model.trimmed().isEmpty()) return failure(QStringLiteral("A model name is required."));
+            return reject(QStringLiteral("The local vLLM endpoint has not been approved."));
+        if (request.config.model.trimmed().isEmpty()) return reject(QStringLiteral("A model name is required."));
     }
     if (request.image) {
         const auto& image = *request.image;
         if (request.config.provider != ModelProvider::Vllm || !request.config.imageInputEnabled)
-            return failure(QStringLiteral("当前模型未启用图片输入。"));
+            return reject(QStringLiteral("当前模型未启用图片输入。"));
         if (image.approvedModel != request.config.model || image.approvedEndpoint != request.config.endpoint)
-            return failure(QStringLiteral("模型或端点已变更，请重新确认图片。"));
+            return reject(QStringLiteral("模型或端点已变更，请重新确认图片。"));
         const bool hasToolHistory = std::any_of(request.messages.cbegin(), request.messages.cend(), [](const auto& message) {
             return message.role == "tool" || !message.toolCalls.isEmpty() || !message.toolCallId.isEmpty();
         });
         if (request.output != ModelOutput::Text || request.messages.last().role != "user" || hasToolHistory ||
             !request.materials.isEmpty() || !request.materialIds.isEmpty() || !request.tools.isEmpty())
-            return failure(QStringLiteral("图片仅可随本轮直接问答发送。"));
-        if (!supportedImage(image)) return failure(QStringLiteral("请选择不超过 4 MiB 的 PNG 或 JPEG 图片。"));
+            return reject(QStringLiteral("图片仅可随本轮直接问答发送。"));
+        if (!supportedImage(image)) return reject(QStringLiteral("请选择不超过 4 MiB 的 PNG 或 JPEG 图片。"));
     }
+    if (request.output == ModelOutput::ContextSummary && (!request.materials.isEmpty() || !request.materialIds.isEmpty()))
+        return reject(QStringLiteral("上下文摘要仅处理会话文本。"));
+
     QJsonArray messages;
     for (const auto& msg : request.messages) {
         if (msg.role != "system" && msg.role != "user" && msg.role != "assistant" && msg.role != "tool")
-            return failure(QStringLiteral("Invalid message role."));
-        auto item = detail::chatMessage(msg);
+            return reject(QStringLiteral("Invalid message role."));
+        QJsonObject item{{"role", msg.role}, {"content", msg.content}};
         if (msg.role == "tool") {
-            if (msg.toolCallId.isEmpty()) return failure(QStringLiteral("Missing tool call identifier."));
+            if (msg.toolCallId.isEmpty()) return reject(QStringLiteral("Missing tool call identifier."));
             item.insert("tool_call_id", msg.toolCallId);
         }
         if (!msg.toolCalls.isEmpty()) {
-            if (msg.role != "assistant") return failure(QStringLiteral("Unexpected tool calls on message."));
+            if (msg.role != "assistant") return reject(QStringLiteral("Unexpected tool calls on message."));
             item.insert("tool_calls", msg.toolCalls);
         }
         messages.append(item);
     }
     QString attachment;
     for (const auto& material : request.materials) {
-        if (!material.allowModelSend) return failure(QStringLiteral("Material is not approved for model input."));
+        if (!material.allowModelSend) return reject(QStringLiteral("Material is not approved for model input."));
         attachment += QStringLiteral("\n\n[%1]\n%2").arg(material.name, material.content);
     }
     if (!attachment.isEmpty()) {
         auto last = messages.last().toObject();
         if (last.value("role") != "user")
-            return failure(QStringLiteral("Attach materials to a user message."));
+            return reject(QStringLiteral("Attach materials to a user message."));
         last.insert("content", last.value("content").toString() + attachment);
         messages.replace(messages.size() - 1, last);
     }
@@ -140,13 +145,12 @@ ModelResult runModel(const ModelRequest& input, const Cancelled& stopped, const 
         // A tool continuation must preserve the original user prompt including its accepted references.
         int user = messages.size() - 1;
         while (user >= 0 && request.messages.at(user).role != "user") --user;
-        if (user < 0) return failure(QStringLiteral("Material references require a user message."));
+        if (user < 0) return reject(QStringLiteral("Material references require a user message."));
         auto original = messages.at(user).toObject();
         original.insert("content", original.value("content").toString() +
                         QStringLiteral("\n\nMaterialId: ") + request.materialIds.join(", "));
         messages.replace(user, original);
     }
-    if (request.config.provider == ModelProvider::Replay) return replay(request, stopped, delta);
     if (request.image) {
         const auto& image = *request.image;
         const auto dataUrl = QStringLiteral("data:%1;base64,%2").arg(image.mimeType, QString::fromLatin1(image.bytes.toBase64()));
@@ -157,7 +161,18 @@ ModelResult runModel(const ModelRequest& input, const Cancelled& stopped, const 
         });
         messages.replace(messages.size() - 1, user);
     }
-    QJsonObject payload{{"messages", messages}, {"model", request.config.model}, {"stream", true},
+    return messages;
+}
+
+ModelResult runModel(const ModelRequest& input, const Cancelled& stopped, const TextDelta& delta)
+{
+    const ModelRequest request = input;
+    if (stopped && stopped()) return {ModelStatus::Cancelled, {}, {}, {}};
+    QString error;
+    const auto messages = detail::serializeChatMessages(request, error);
+    if (!messages) return failure(error);
+    if (request.config.provider == ModelProvider::Replay) return replay(request, stopped, delta);
+    QJsonObject payload{{"messages", *messages}, {"model", request.config.model}, {"stream", true},
                         {"stream_options", QJsonObject{{"include_usage", true}}}};
     if (!request.tools.isEmpty()) payload.insert("tools", request.tools);
     if (request.output == ModelOutput::Plan) {

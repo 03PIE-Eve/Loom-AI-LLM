@@ -558,7 +558,7 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
     connect(model_, &QPushButton::clicked, this, &WorkbenchView::openModelSettings);
     connect(mode_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this] {
         auto& draft = drafts_[activeId_];
-        if (!draft.imagePath.isEmpty() && draft.upload) {
+        if (draft.upload && (!draft.imagePath.isEmpty() || modelSettings_.autoCompactContext)) {
             draft.upload = false;
             ++draft.revision;
         }
@@ -706,15 +706,16 @@ void WorkbenchView::setModelSettings(const ModelSettings& settings)
     const bool routeChanged = modelSettings_.provider != settings.provider
         || modelSettings_.endpoint != settings.endpoint || modelSettings_.model != settings.model;
     const bool imageCapabilityChanged = modelSettings_.imageInputEnabled != settings.imageInputEnabled;
+    const bool compactionChanged = modelSettings_.autoCompactContext != settings.autoCompactContext;
     modelSettings_ = settings;
     if (routeChanged) {
         retireContextSummary();
         retireScheduledWorkflowReview();
     }
-    if (routeChanged || imageCapabilityChanged) {
+    if (routeChanged || imageCapabilityChanged || compactionChanged) {
         upload_->setDown(false);
         for (auto& draft : drafts_) {
-            if (draft.upload && (routeChanged || !draft.imagePath.isEmpty())) {
+            if (draft.upload && (routeChanged || compactionChanged || !draft.imagePath.isEmpty())) {
                 draft.upload = false;
                 ++draft.revision;
             }
@@ -983,8 +984,13 @@ void WorkbenchView::updateControls()
         upload_->setChecked(remoteUpload && draft.upload);
     }
     upload_->setVisible(remoteUpload);
-    upload_->setText(withImage ? tr("允许仅在本轮将图片发送至 %1（%2）").arg(modelSettings_.model, modelSettings_.endpoint)
-                               : tr("允许本轮将所选资料发送至本机模型 %1").arg(modelSettings_.endpoint));
+    const auto pending = submissions_.constFind(activeId_);
+    const bool budgetPending = pending != submissions_.cend() && pending->lockAttachmentApproval;
+    upload_->setEnabled(!budgetPending);
+    auto uploadScope = withImage ? tr("允许仅在本轮将图片发送至 %1（%2）").arg(modelSettings_.model, modelSettings_.endpoint)
+                                 : tr("允许本轮将所选资料发送至本机模型 %1").arg(modelSettings_.endpoint);
+    if (!enhanced && modelSettings_.autoCompactContext) uploadScope += tr("，含同一服务的 /tokenize 计量");
+    upload_->setText(uploadScope);
     const auto emptyText = historyRequired_ ? (historyLoading_ ? tr("正在打开任务历史…") : tr("打开任务历史后开始会话"))
                                            : tr("在下方输入第一条消息");
     if (emptyMessage_->text() != emptyText) emptyMessage_->setText(emptyText);
@@ -1006,7 +1012,7 @@ void WorkbenchView::updateControls()
     const bool presetReady = !enhanced || !preset_->count() || preset_->currentData(Qt::UserRole + 1).toBool();
     send_->setVisible(!running_);
     send_->setEnabled(presetReady && searchReady && (!routing || !routingSkills_.isEmpty()) && !running_ && !historyLoading_ && !historyRequired_ && approval_.id.isEmpty()
-        && !draft.text.trimmed().isEmpty() && (!withImage || imageAvailable) && (!remoteUpload || draft.upload));
+        && !budgetPending && !draft.text.trimmed().isEmpty() && (!withImage || imageAvailable) && (!remoteUpload || draft.upload));
     stop_->setVisible(running_);
     stop_->setEnabled(running_ && !stopping_);
     stop_->setText(stopping_ ? tr("正在停止…") : tr("停止"));
@@ -1226,7 +1232,8 @@ void WorkbenchView::submit()
                                     onlyMessages ? HistoryExcerpt{} : draft.excerpt, onlyMessages ? WorkspaceFileDraft{} : draft.file,
                                     reviewTurn_->isChecked() ? reviewRoot_ : WorkspaceReviewScope{},
                                     enhanced && preset_->currentData() == "skill-routing" ? routingSkills_ : QVector<loom_ai::ports::AgentPreset>{},
-                                    std::move(search)});
+                                    std::move(search), !enhanced && modelSettings_.autoCompactContext && draft.hasMaterial()});
+    updateControls();
     if (!draft.imagePath.isEmpty()) {
         emit imageSendRequested(draft.text.trimmed(), draft.imagePath, draft.upload, token, draft.imageSha256);
         return;
@@ -1285,7 +1292,9 @@ void WorkbenchView::renderMessages()
 void WorkbenchView::rejectSend(const QString& originSession, const QString& submissionId)
 {
     const auto it = submissions_.find(originSession);
-    if (it != submissions_.end() && it->id == submissionId) submissions_.erase(it);
+    if (it == submissions_.end() || it->id != submissionId) return;
+    submissions_.erase(it);
+    if (originSession == activeId_) updateControls();
 }
 
 TranscriptEntry WorkbenchView::addMessage(const Message& message, int index)

@@ -265,6 +265,11 @@ void directImageComposerFlow()
     consent->click();
     view.setModelSettings(settings);
     require(consent->isChecked() && send->isEnabled(), "rerendering the same route preserves consent");
+    settings.autoCompactContext = true;
+    view.setModelSettings(settings);
+    require(consent->text().contains("/tokenize") && !consent->isChecked() && !send->isEnabled(),
+            "enabling attachment tokenization describes its scope and requires renewed consent");
+    consent->click();
     view.setSessions(sessions, "text");
     require(attachment->isHidden() && consent->isHidden(), "image and approval respect draft ownership");
     view.setSessions(sessions, "image");
@@ -302,8 +307,11 @@ void directImageComposerFlow()
     require(imageCalls == 1 && textCalls == 0 && approved && sentPath == path && sentPrompt == "describe the image" &&
             !submission.isEmpty() && sentDigest == expectedDigest,
             "image sends through the separate direct-image entry with scoped consent");
+    require(!consent->isEnabled() && !send->isEnabled(),
+            "attachment approval stays fixed and duplicate sends are disabled pending submission");
     view.rejectSend("image", submission);
-    require(!attachment->isHidden() && !prompt->toPlainText().isEmpty(), "rejected image send retains the draft");
+    require(!attachment->isHidden() && !prompt->toPlainText().isEmpty() && consent->isEnabled(),
+            "rejected image send retains the draft and restores its editable approval");
     send->click();
     view.acceptSend("image", submission);
     require(imageCalls == 2 && attachment->isHidden() && consent->isHidden() && prompt->toPlainText().isEmpty(),

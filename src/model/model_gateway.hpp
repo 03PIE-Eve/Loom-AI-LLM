@@ -77,6 +77,6 @@ QString saveModelCredential(const QUrl& endpoint, const QString& apiKey);
 QString clearModelCredential(const QUrl& endpoint);
 bool hasModelCredential(const QUrl& endpoint);
 ModelResult runModel(const ModelRequest& request, const Cancelled& cancelled, const TextDelta& onDelta);
-/** Queries the tokenizer of the approved local vLLM route for a text-only prompt. */
+/** Measures the complete prompt on the approved local vLLM tokenizer, including an authorized current attachment. */
 std::optional<ModelTokenBudget> measureLocalContext(const ModelRequest& request, const Cancelled& cancelled);
 }
