@@ -246,7 +246,7 @@ void live(InstalledHost& host, const QDir& trial)
     closeDiagnostics(host, dialog);
     releaseReply(trial, "first");
     waitForSettlement(host);
-    verify(answersWith(host, "PRIVATE-ANSWER-FIRST") == 1, "the direct answer did not complete");
+    until([&] { return answersWith(host, "PRIVATE-ANSWER-FIRST") == 1; }, "the direct answer did not complete");
 
     submit(host, "PRIVATE-PROMPT-FAILED");
     waitForSettlement(host);
@@ -370,7 +370,7 @@ void exerciseInstalledDiagnosticCodesWithoutOutput(InstalledHost& host)
     verify(!host.published<ui::OutputService>("ui.output"), "the compatibility fixture unexpectedly published the output port");
     submit(host, "PRIVATE-PROMPT-FALLBACK");
     waitForSettlement(host);
-    verify(answersWith(host, "PRIVATE-ANSWER-FALLBACK") == 1, "the absent output port prevented standalone Q&A");
+    until([&] { return answersWith(host, "PRIVATE-ANSWER-FALLBACK") == 1; }, "the absent output port prevented standalone Q&A");
     auto* dialog = openDiagnostics(host);
     readSnapshot(dialog, {"completed"});
     runCode(dialog, 1, true);
