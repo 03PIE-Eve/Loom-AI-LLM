@@ -243,11 +243,14 @@ void SessionController::catalog(const CatalogCommand& command)
         cancelReviewFor(command.id);
         revokeWorkspaceSearch({}, command.id);
     }
-    lane_.post([this, command, origin = selected_, scope = filter_.workspace, archived = filter_.archived](HistoryLane::Storage& db) {
+    const auto scopeChanged = command.action == CatalogAction::MoveSession ? goalAgent_.holdSearchScopeChange({}, command.id) :
+        command.action == CatalogAction::RemoveWorkspace ? goalAgent_.holdSearchScopeChange(command.id) : std::function<void(bool)>{};
+    lane_.post([this, command, scopeChanged, origin = selected_, scope = filter_.workspace, archived = filter_.archived](HistoryLane::Storage& db) {
         const auto original = command.action == CatalogAction::MoveSession ? db->conversation(command.id) : std::nullopt;
         auto created = applyCatalog(*db, command);
         const bool moved = original && original->workspaceId != command.value;
-        return [this, created, command, origin, scope, archived, moved] {
+        return [this, created, command, origin, scope, archived, moved, scopeChanged] {
+            if (scopeChanged) scopeChanged(moved || command.action == CatalogAction::RemoveWorkspace);
             if (stopping_) return;
             if (moved) goalAgent_.cancelMove(command.id, command.value);
             if (command.action == CatalogAction::RemoveWorkspace) goalAgent_.cancelWorkspaceRemoval(command.id);
@@ -278,7 +281,10 @@ void SessionController::catalog(const CatalogCommand& command)
             }
             load(selected_);
         };
-    }, [this](const QString& error) { showError(error); });
+    }, [this, scopeChanged](const QString& error) {
+        if (scopeChanged) scopeChanged(false);
+        showError(error);
+    });
 }
 
 void SessionController::cancelHistorySearch()

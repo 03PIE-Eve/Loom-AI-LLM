@@ -148,4 +148,11 @@ QString WorkbenchView::selectedFileDirectory(const files::WorkspaceSearchScope& 
     return contributedBrowserLifetime_.isCancellationRequested() || !contributedBrowser_->widget().isVisible()
         ? QString{} : contributedDirectory_;
 }
+
+files::WorkspaceSearchScope WorkbenchView::goalWorkspaceSearchScope() const
+{
+    auto scope = workspaceSearchRoot_;
+    scope.relativeDirectory = selectedFileDirectory(scope);
+    return scope;
+}
 } // namespace loom::ai::ui

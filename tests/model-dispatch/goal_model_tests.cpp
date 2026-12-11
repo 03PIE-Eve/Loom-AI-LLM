@@ -1,5 +1,7 @@
 #include "model_dispatch.hpp"
 #include <QCoreApplication>
+#include <QCryptographicHash>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QJsonDocument>
 #include <QThread>
@@ -104,10 +106,16 @@ QStringList offeredTools(const ModelRequest& request)
     for (const auto& value : request.tools) {
         const auto definition = value.toObject().value("function").toObject();
         const auto parameters = definition.value("parameters").toObject();
+        const auto name = definition.value("name").toString();
         check(parameters.value("type") == "object" && parameters.value("properties").isObject() &&
-              parameters.value("properties").toObject().isEmpty() && parameters.value("additionalProperties") == false,
-              "Goal tool schema allowed arguments");
-        names.append(definition.value("name").toString());
+              parameters.value("additionalProperties") == false, "Goal tool accepted undeclared arguments");
+        if (name == workspaceSearchToolName) {
+            check(parameters.value("properties") == QJsonObject{{"query", QJsonObject{{"type", "string"}}}} &&
+                  parameters.value("required") == QJsonArray{"query"}, "Goal search schema exposed fields outside the query");
+        } else {
+            check(parameters.value("properties").toObject().isEmpty(), "Goal control tool schema allowed arguments");
+        }
+        names.append(name);
     }
     return names;
 }
@@ -287,6 +295,157 @@ void testRejectedGoalControl()
           !model.matchesGoalControlReply(scope, {final, {}}), "Retired run published a late valid tool proposal");
     check(completed(model.shutdown()), "Goal control shutdown did not drain");
 }
+
+void testGoalWorkspaceSearch()
+{
+    const ModelConfig config{ModelProvider::Vllm, "qwen35-4b", defaultVllmEndpoint()};
+    const GoalControlScope scope{"history", "conversation", "workspace", "attempt", {"search-run", "goal", 1, 1}};
+    const WorkspaceSearchScope directory{scope.workspaceId, {QDir::rootPath() + "goal-root", "root-identity"}, "allowed"};
+    const GoalWorkspaceSearchRequest request{scope, "harness-binding", workspaceSearchScopeDigest(directory)};
+    const GoalControlSnapshot snapshot{"Search for the listed phrase within the approved reports.", 3};
+    const auto rawQuery = tool("Provider.Search/010", workspaceSearchToolName, R"( { "qu\u0065ry" : "  needle: \"quoted\"  " } )");
+    const auto rawPause = tool("Provider.Pause/022", proposeGoalPauseToolName);
+    const WorkspaceMatches matches{{{"allowed/hit.txt", 2, "Found  NEEDLE: \"QUOTED\"  here", QByteArray(64, 'b')}}, 0, false};
+    const auto body = workspaceSearchToolBody(matches);
+    const auto hash = QCryptographicHash::hash(body, QCryptographicHash::Sha256).toHex();
+    const QString searchText = "Preparing the approved search.";
+    std::atomic_int calls{0};
+    std::atomic_bool current{true};
+    ModelDispatch model([&](const ModelRequest& wire, const Cancelled&, const TextDelta&) -> ModelResult {
+        const int stage = ++calls;
+        check(wire.output == ModelOutput::GoalControl && wire.config.model == config.model && wire.approvedEndpoint == config.endpoint &&
+              wire.materialIds.isEmpty() && wire.materials.isEmpty() && !wire.image && wire.messages.size() == stage * 2,
+              "Goal workspace search changed its approved input, destination or context");
+        check(QJsonDocument::fromJson(wire.messages.at(1).content.toUtf8()).object() ==
+              QJsonObject{{"objective", snapshot.objective}, {"round", scope.round.number}, {"previous_reports", QJsonArray{}}},
+              "Goal workspace selection or execution identity leaked into model messages");
+        const auto offers = offeredTools(wire);
+        if (stage == 1) {
+            check(offers == QStringList{getCurrentGoalToolName, workspaceSearchToolName, proposeGoalPauseToolName}, "Initial goal search offers differed");
+            return {ModelStatus::Completed, {}, searchText, {rawQuery}, TokenCounts{12, 4, 16}};
+        }
+        check(verifyToolTurn(wire, 2, rawQuery, searchText) == QJsonDocument::fromJson(body).object() &&
+              wire.messages.at(3).content.toUtf8() == body, "Goal follow-up changed the exact original call or canonical search payload");
+        if (stage == 2) {
+            check(offers == QStringList{proposeGoalPauseToolName}, "A second search or read was offered");
+            return {ModelStatus::Completed, {}, {}, {rawPause}, TokenCounts{15, 5, 20}};
+        }
+        check(stage == 3 && offers.isEmpty() && verifyToolTurn(wire, 4, rawPause, {}) == QJsonObject{{"status", "proposed"}},
+              "Pause did not close goal workspace tool offers");
+        return {ModelStatus::Completed, {}, R"({"report":"Saved search results.","disposition":"continue"})", {}, TokenCounts{18, 6, 24}};
+    }, nullptr);
+    auto staleRequest = request;
+    staleRequest.scopeSha256 = QByteArray(64, 'c');
+    const auto allowed = [&] { return current.load(); };
+    check(!model.admitGoalWorkspaceSearch(staleRequest, config, snapshot, directory, {}, {}, allowed) &&
+          model.admitGoalWorkspaceSearch(request, config, snapshot, directory, {}, {}, allowed), "Wrong directory digest admitted or valid goal search refused");
+    const auto reply = std::make_shared<GoalWorkspaceSearchStepReply>();
+    check(!completed(model.generateGoalControl({scope, 1, {}}, {}, std::make_shared<GoalControlStepReply>())) &&
+          completed(model.generateGoalWorkspaceSearch({scope, 1, {}}, {}, reply)), "Old goal route bypassed workspace search admission");
+    const auto action = std::get<GoalWorkspaceSearchCall>(*reply);
+    const GoalWorkspaceSearchInvocation invoke{action, "step-1-action-1"};
+    const auto expected = goalWorkspaceSearchAction(request, invoke);
+    check(expected && action.query == "  needle: \"quoted\"  " && !model.prepare(*expected).hasValue(),
+          "Provider query was normalized or a tool proceeded before broker reservation");
+    auto altered = invoke;
+    altered.call.query = action.query.trimmed();
+    check(!model.reserveGoalWorkspaceSearch(altered, snapshot, {}).hasValue(), "Changed query reserved a search");
+    check(model.reserveGoalWorkspaceSearch(invoke, snapshot, {}).hasValue() &&
+          !model.reserveGoalWorkspaceSearch(invoke, snapshot, {}).hasValue(), "Search reservation missing or replayable");
+    auto foreignAction = *expected;
+    foreignAction.actionId += "-foreign";
+    check(!model.prepare(foreignAction).hasValue(), "A forged Wuwe action consumed the grant");
+
+    const auto prepared = model.prepare(*expected);
+    check(prepared.hasValue(), "Exact search did not get a ticket");
+    const auto ticket = prepared.value();
+    check(!model.checkout(*expected, ticket.id).hasValue() && model.approveWorkspaceSearch(scope.round.runId, invoke.actionId, true) &&
+          model.checkout(*expected, ticket.id).hasValue(), "Search checkout was unapproved or unavailable after approval");
+    const WorkspaceSearchReceipt rawReceipt{*expected, request.scopeSha256, hash};
+    auto wrong = rawReceipt;
+    wrong.resultSha256 = QByteArray(64, 'e');
+    GoalWorkspaceSearchReceipt receipt;
+    check(!model.complete(wrong, ticket.id, matches).hasValue() &&
+          !model.settleGoalWorkspaceSearch(invoke, snapshot, {QString::fromUtf8(body), {}}, {}, receipt), "Unmatched Harness receipt was staged or delivered");
+    const auto verifyRejected = [&](const WorkspaceMatches& malformed) {
+        const auto malformedBody = workspaceSearchToolBody(malformed);
+        const WorkspaceSearchReceipt selfConsistent{*expected, request.scopeSha256,
+            QCryptographicHash::hash(malformedBody, QCryptographicHash::Sha256).toHex()};
+        check(!model.complete(selfConsistent, ticket.id, malformed).hasValue() &&
+              !model.settleGoalWorkspaceSearch(invoke, snapshot, {QString::fromUtf8(malformedBody), {}}, {}, receipt) &&
+              receipt.invocation.actionId.isEmpty(), "Malformed projection was staged or delivered despite its valid digest");
+    };
+    auto malformed = matches;
+    malformed.matches.first().excerpt = "needle: \"quoted\"";
+    verifyRejected(malformed);
+    malformed = matches;
+    malformed.matches.first().excerpt.append(QChar(ushort(0xd800)));
+    verifyRejected(malformed);
+    malformed = matches;
+    malformed.matches.first().relativeFile.append(QChar(ushort(0xd800)));
+    verifyRejected(malformed);
+    malformed = matches;
+    malformed.matches.first().excerpt += QString(240, 'x');
+    verifyRejected(malformed);
+    malformed = matches;
+    malformed.skippedFiles = 5001;
+    verifyRejected(malformed);
+    check(model.complete(rawReceipt, ticket.id, matches).hasValue(), "Exact bounded search results were not staged");
+    check(!completed(model.generateGoalWorkspaceSearch({scope, 2, GoalWorkspaceSearchReceipt{invoke, rawReceipt}}, {}, reply)) &&
+          !model.goalWorkspaceSearchResult(request), "Harness callback alone unlocked the continuation or result card");
+    check(!model.settleGoalWorkspaceSearch(invoke, snapshot, {QString::fromUtf8(body) + ' ', {}}, {}, receipt) &&
+          !model.settleGoalWorkspaceSearch(invoke, snapshot, {QString::fromUtf8(body), {"unexpected"}}, {}, receipt) &&
+          receipt.invocation.actionId.isEmpty(), "A changed result body or unexpected reference published a search");
+    pr::CancellationSource stopped;
+    stopped.requestCancel();
+    check(!model.settleGoalWorkspaceSearch(invoke, snapshot, {QString::fromUtf8(body), {}}, stopped.token(), receipt) &&
+          receipt.invocation.actionId.isEmpty(), "Cancelled settlement published a search receipt");
+    check(model.settleGoalWorkspaceSearch(invoke, snapshot, {QString::fromUtf8(body), {}}, {}, receipt) &&
+          validGoalWorkspaceSearchReceipt(request, invoke, receipt), "A successful Harness delivery could not settle");
+
+    auto forged = receipt;
+    forged.receipt.resultSha256 = QByteArray(64, 'e');
+    check(!completed(model.generateGoalWorkspaceSearch({scope, 2, forged}, {}, reply)) &&
+          completed(model.generateGoalWorkspaceSearch({scope, 2, receipt}, {}, reply)), "A forged digest replaced an accepted search receipt");
+    const auto proposed = std::get<GoalControlCall>(*reply);
+    GoalControlReceipt pause;
+    check(model.resolveGoalControl(proposed, snapshot, {}, pause) && completed(model.generateGoalWorkspaceSearch({scope, 3, pause}, {}, reply)),
+          "Search followed by pause did not produce a final report");
+    GoalWorkspaceSearchRoundResult result{{std::get<GoalRoundReply>(*reply), proposed}, receipt};
+    const auto stored = model.goalWorkspaceSearchResult(request);
+    check(stored && stored->receipt.receipt.resultSha256 == hash && workspaceSearchToolBody(stored->matches) == body &&
+          model.matchesGoalWorkspaceSearchReply(request, result) && !model.matchesGoalControlReply(scope, result.goal) &&
+          !model.matchesGoalWorkspaceSearchReply(request, {result.goal, {}}) &&
+          !model.matchesGoalWorkspaceSearchReply(request, {result.goal, forged}) && calls == 3 &&
+          model.usage(scope.round.runId).totalTokens == 60, "Final goal result lost the approved search, pause or usage");
+    current = false;
+    check(!model.goalWorkspaceSearchResult(request) && !model.matchesGoalWorkspaceSearchReply(request, result),
+          "Revoked authorization retained a committable search result");
+}
+
+void testMalformedGoalSearchQuery()
+{
+    const ModelConfig config{ModelProvider::Vllm, "qwen35-4b", defaultVllmEndpoint()};
+    GoalWorkspaceSearchRequest request{{"history", "conversation", "workspace", "attempt", {"invalid", "goal", 1, 1}}, "gen", {}};
+    const WorkspaceSearchScope directory{request.scope.workspaceId, {QDir::rootPath() + "goal-root", "root"}, {}};
+    request.scopeSha256 = workspaceSearchScopeDigest(directory);
+    QString arguments;
+    ModelDispatch model([&](const ModelRequest&, const Cancelled&, const TextDelta&) -> ModelResult {
+        return {ModelStatus::Completed, {}, {}, {tool("provider", workspaceSearchToolName, arguments)}};
+    }, nullptr);
+    for (const auto& raw : {QStringLiteral(R"({"query":"first","query":"second"})"),
+                           QStringLiteral(R"({"query":"first","qu\u0065ry":"second"})"),
+                           QStringLiteral(R"({"query":"literal","path":"outside"})"),
+                           QStringLiteral(R"({"query":"line\nseparator"})")}) {
+        arguments = raw;
+        request.scope.round.runId += 'x';
+        const auto reply = std::make_shared<GoalWorkspaceSearchStepReply>(GoalRoundReply{"untouched", GoalDisposition::Blocked});
+        check(model.admitGoalWorkspaceSearch(request, config, {"Goal", 2}, directory, {}, {}, [] { return true; }) &&
+              !completed(model.generateGoalWorkspaceSearch({request.scope, 1, {}}, {}, reply)) &&
+              std::get<GoalRoundReply>(*reply).report == "untouched", "Malformed or duplicate query fields published a search call");
+        model.release(request.scope.round.runId);
+    }
+}
 }
 
 int main(int argc, char** argv)
@@ -298,6 +457,8 @@ int main(int argc, char** argv)
         if (!live) {
             testGoalControl();
             testRejectedGoalControl();
+            testGoalWorkspaceSearch();
+            testMalformedGoalSearchQuery();
         }
         return 0;
     }

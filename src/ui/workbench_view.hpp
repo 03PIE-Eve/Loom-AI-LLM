@@ -152,6 +152,7 @@ struct Message {
     QString workspaceReview;
     QString workspaceSearch;
     bool hasWorkspaceSearchArtifact = false;
+    bool workspaceSearchRequiresLookup = false;
     QString imageName;
     QString delegatedReviewChildId;
     DeliverableKind deliverable = DeliverableKind::None;
@@ -285,6 +286,7 @@ public:
     void detachWorkspaceBrowser();
     void setReviewScope(WorkspaceReviewScope scope);
     void setWorkspaceSearchScope(loom_ai::ports::WorkspaceSearchScope scope);
+    loom_ai::ports::WorkspaceSearchScope goalWorkspaceSearchScope() const;
     void showWorkspaceSearchArtifact(const QString& conversation, const QString& metadata,
                                      const std::optional<loom_ai::ports::WorkspaceSearchArtifact>& artifact);
     void dismissWorkspaceSearchArtifact();
@@ -327,7 +329,8 @@ Q_SIGNALS:
     void openHistoryRequested();
     void goalRequested(const QString& conversation, const QString& goalId, quint64 revision, GoalAction action,
                        const QString& objective, int roundLimit, const ModelSettings& settings, bool modelControl,
-                       const QString& workspaceId);
+                       const QString& workspaceId, const std::optional<loom_ai::ports::WorkspaceSearchScope>& search,
+                       const QString& searchGeneration);
     void sendRequested(const QString& text, const QString& materialPath,
                        bool allowMaterialUpload, bool agentMode, const QString& submissionId, const QString& presetId);
     void imageSendRequested(const QString& prompt, const QString& path, bool approved, const QString& submissionId,

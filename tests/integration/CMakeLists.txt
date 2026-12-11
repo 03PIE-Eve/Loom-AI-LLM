@@ -5,7 +5,7 @@ option(LOOM_AI_TEST_AGENT_CONTEXT "Verify installed Agent context measurement an
 option(LOOM_AI_TEST_TEAM_RETIREMENT "Verify installed team cancellation and provider retirement with released Agent 0.17" OFF)
 find_package(WorkbenchHost CONFIG REQUIRED)
 find_package(PluginRuntime CONFIG REQUIRED COMPONENTS Ui)
-find_package(LoomAiContracts 1.31 CONFIG REQUIRED)
+find_package(LoomAiContracts 1.32 CONFIG REQUIRED)
 find_package(Qt5 5.15.2 EXACT CONFIG REQUIRED COMPONENTS Widgets)
 include(CTest)
 
@@ -39,6 +39,8 @@ option(LOOM_AI_TEST_HISTORY_IMAGE_REUSE "Verify approved reuse of an installed L
 option(LOOM_AI_TEST_GOAL_ROUNDS "Verify installed Wuwe work rounds and cold recovery with local vLLM" OFF)
 option(LOOM_AI_TEST_GOAL_CONTROL "Verify scoped goal tools and cold resume against a synthetic model" OFF)
 option(LOOM_AI_TEST_GOAL_CONTROL_LIVE "Verify scoped goal tools and cold resume against local vLLM" OFF)
+option(LOOM_AI_TEST_GOAL_WORKSPACE_SEARCH "Verify installed goal search approval, revocation and cold resume with a synthetic model" OFF)
+option(LOOM_AI_TEST_GOAL_WORKSPACE_SEARCH_LIVE "Verify installed goal search and original provider calls with local vLLM" OFF)
 option(LOOM_AI_TEST_AGENT_WORKSPACE_SEARCH "Verify installed Wuwe workspace search and scoped local vLLM tool traffic" OFF)
 option(LOOM_AI_TEST_AGENT_WORKSPACE_QUERY "Verify installed Wuwe path and regex tools and their scoped local vLLM traffic" OFF)
 option(LOOM_AI_TEST_AGENT_WORKSPACE_READ "Verify installed same-Run search and separately approved file reads" OFF)
@@ -123,7 +125,8 @@ if(BUILD_TESTING)
        LOOM_AI_TEST_DIRECTORY_REFERENCE OR LOOM_AI_TEST_AGENT_CONTEXT OR LOOM_AI_TEST_READ_ARTIFACT_REUSE OR
         LOOM_AI_TEST_REPORT_PDF OR LOOM_AI_TEST_DIAGNOSTIC_CODES OR LOOM_AI_TEST_PLAN_REVIEW OR LOOM_AI_TEST_USER_QUESTION OR
         LOOM_AI_TEST_WORKFLOW_TEMPLATE OR LOOM_AI_TEST_TEAM_TEXT OR LOOM_AI_TEST_TEAM_RETIREMENT OR LOOM_AI_TEST_TEAM_PROGRESS OR
-        LOOM_AI_TEST_TEAM_RESULTS_PRIOR_LLM OR LOOM_AI_TEST_GOAL_CONTROL OR LOOM_AI_TEST_GOAL_CONTROL_LIVE)
+        LOOM_AI_TEST_TEAM_RESULTS_PRIOR_LLM OR LOOM_AI_TEST_GOAL_CONTROL OR LOOM_AI_TEST_GOAL_CONTROL_LIVE OR
+        LOOM_AI_TEST_GOAL_WORKSPACE_SEARCH OR LOOM_AI_TEST_GOAL_WORKSPACE_SEARCH_LIVE)
         find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     endif()
     if((LOOM_AI_TEST_GOAL_CONTROL OR LOOM_AI_TEST_GOAL_CONTROL_LIVE) AND NOT EXISTS "${LOOM_AI_TEST_AGENT}")
@@ -140,6 +143,27 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/goal_control_wire.py" live $<TARGET_FILE:loom_ai_installed_test>
             "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "${LOOM_AI_TEST_AGENT}" "" "" "${CMAKE_BINARY_DIR}/artifacts")
         set_tests_properties(ai.installed_goal_control_vllm PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 300)
+    endif()
+    if(LOOM_AI_TEST_GOAL_WORKSPACE_SEARCH OR LOOM_AI_TEST_GOAL_WORKSPACE_SEARCH_LIVE)
+        foreach(role IN ITEMS LLM AGENT HARNESS FILES)
+            if(NOT EXISTS "${LOOM_AI_TEST_${role}}")
+                message(FATAL_ERROR "Installed goal workspace search requires LOOM_AI_TEST_${role}")
+            endif()
+        endforeach()
+    endif()
+    if(LOOM_AI_TEST_GOAL_WORKSPACE_SEARCH)
+        add_test(NAME ai.installed_goal_workspace_search COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/goal_workspace_search_wire.py" synthetic "${LOOM_AI_TEST_FILES}"
+            $<TARGET_FILE:loom_ai_installed_test> "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "${LOOM_AI_TEST_AGENT}"
+            "${LOOM_AI_TEST_HARNESS}" "" "${CMAKE_BINARY_DIR}/artifacts")
+        set_tests_properties(ai.installed_goal_workspace_search PROPERTIES LABELS synthetic TIMEOUT 180)
+    endif()
+    if(LOOM_AI_TEST_GOAL_WORKSPACE_SEARCH_LIVE)
+        add_test(NAME ai.installed_goal_workspace_search_vllm COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/goal_workspace_search_wire.py" live "${LOOM_AI_TEST_FILES}"
+            $<TARGET_FILE:loom_ai_installed_test> "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "${LOOM_AI_TEST_AGENT}"
+            "${LOOM_AI_TEST_HARNESS}" "" "${CMAKE_BINARY_DIR}/artifacts")
+        set_tests_properties(ai.installed_goal_workspace_search_vllm PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 360)
     endif()
     if(LOOM_AI_TEST_AUTO_COMPACTION)
         add_test(NAME ai.installed_auto_compaction COMMAND "${Python3_EXECUTABLE}" -B

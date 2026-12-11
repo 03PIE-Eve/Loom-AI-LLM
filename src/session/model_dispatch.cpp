@@ -90,9 +90,20 @@ struct UserQuestionAdmission {
     QString modelText;
 };
 
+using GoalToolCall = std::variant<GoalControlCall, GoalWorkspaceSearchCall>;
+
 struct GoalControlPending {
-    GoalControlCall call;
+    GoalToolCall call;
     ModelMessage assistant;
+};
+
+struct GoalHostedSearch {
+    GoalWorkspaceSearchRequest request;
+    std::function<bool()> current;
+    std::optional<GoalWorkspaceSearchInvocation> reserved;
+    pr::CancellationToken stop;
+    std::optional<WorkspaceSearchReceipt> staged;
+    std::optional<GoalWorkspaceSearchReceipt> accepted;
 };
 
 struct GoalControlAdmission {
@@ -100,9 +111,11 @@ struct GoalControlAdmission {
     GoalControlSnapshot snapshot;
     int nextStep = 1;
     std::optional<GoalControlPending> pending;
-    std::optional<GoalControlReceipt> receipt;
+    std::optional<GoalWorkspaceSearchStepReceipt> receipt;
     std::optional<GoalRoundReply> reply;
     QVector<ModelMessage> continuation;
+    QSet<QString> modelCallIds;
+    std::optional<GoalHostedSearch> search;
 };
 
 struct Admission {
@@ -246,23 +259,114 @@ bool sameGoalSnapshot(const GoalControlSnapshot& left, const GoalControlSnapshot
     return left.objective == right.objective && left.roundLimit == right.roundLimit;
 }
 
-bool sameGoalReceipt(const std::optional<GoalControlReceipt>& left, const std::optional<GoalControlReceipt>& right)
+bool sameGoalSearchRequest(const GoalWorkspaceSearchRequest& left, const GoalWorkspaceSearchRequest& right)
 {
-    if (!left || !right) return !left && !right;
-    return sameGoalControlCall(left->call, right->call) && left->snapshot.has_value() == right->snapshot.has_value() &&
-        (!left->snapshot || sameGoalSnapshot(*left->snapshot, *right->snapshot));
+    return sameGoalControlScope(left.scope, right.scope) && left.scopeSha256 == right.scopeSha256 && left.generation == right.generation;
 }
 
-void offerGoalControl(ModelRequest& request, Call& call, GoalControlAction action, const QString& description)
+bool sameGoalSearchCall(const GoalWorkspaceSearchCall& left, const GoalWorkspaceSearchCall& right)
 {
-    const auto name = QString::fromLatin1(goalControlToolName(action));
-    const QJsonObject parameters{{"type", "object"}, {"properties", QJsonObject{}}, {"additionalProperties", false}};
+    return sameGoalControlScope(left.scope, right.scope) && left.step == right.step &&
+        left.modelCallId == right.modelCallId && left.query == right.query;
+}
+
+bool sameGoalSearchInvocation(const GoalWorkspaceSearchInvocation& left, const GoalWorkspaceSearchInvocation& right)
+{
+    return sameGoalSearchCall(left.call, right.call) && left.actionId == right.actionId;
+}
+
+bool sameGoalSearchReceipt(const GoalWorkspaceSearchRequest& request, const GoalWorkspaceSearchReceipt& expected,
+                           const GoalWorkspaceSearchReceipt& actual)
+{
+    return validGoalWorkspaceSearchReceipt(request, expected.invocation, actual) &&
+        expected.receipt.resultSha256 == actual.receipt.resultSha256;
+}
+
+const GoalControlReceipt* previousControl(const GoalControlAdmission& admission)
+{
+    return admission.receipt ? std::get_if<GoalControlReceipt>(&*admission.receipt) : nullptr;
+}
+
+const GoalWorkspaceSearchCall* pendingGoalSearch(const GoalControlAdmission& admission)
+{
+    return admission.pending ? std::get_if<GoalWorkspaceSearchCall>(&admission.pending->call) : nullptr;
+}
+
+bool currentGoalSearch(const GoalHostedSearch& search)
+{
+    return !search.stop.isCancellationRequested() && currentPermission(search.current);
+}
+
+bool reservedGoalSearch(const GoalHostedSearch& search, const WorkspaceSearchAction& action)
+{
+    if (!search.reserved || search.accepted || !currentGoalSearch(search)) return false;
+    const auto reserved = goalWorkspaceSearchAction(search.request, *search.reserved);
+    return reserved && goal_workspace_search_detail::sameAction(*reserved, action);
+}
+
+bool validGoalSearchProjection(const WorkspaceMatches& result, const QString& query)
+{
+    // The bounds mirror the Harness literal projection. The grant also verifies scope and the canonical body digest.
+    return result.matches.size() <= maxWorkspaceToolMatches && result.skippedFiles >= 0 && result.skippedFiles <= 5000 &&
+        std::all_of(result.matches.cbegin(), result.matches.cend(), [&](const WorkspaceMatch& match) {
+            return match.relativeFile.isValidUtf16() && match.line <= 32 * 1024 * 1024 &&
+                match.excerpt.size() <= 240 && match.excerpt.isValidUtf16() && match.excerpt.contains(query, Qt::CaseInsensitive);
+        });
+}
+
+bool sameGoalReceipt(const GoalControlAdmission& admission, const std::optional<GoalWorkspaceSearchStepReceipt>& actual)
+{
+    if (!admission.receipt || !actual) return !admission.receipt && !actual;
+    if (const auto* expected = previousControl(admission)) {
+        const auto* receipt = std::get_if<GoalControlReceipt>(&*actual);
+        return receipt && sameGoalControlCall(expected->call, receipt->call) &&
+            expected->snapshot.has_value() == receipt->snapshot.has_value() &&
+            (!expected->snapshot || sameGoalSnapshot(*expected->snapshot, *receipt->snapshot));
+    }
+    const auto* receipt = std::get_if<GoalWorkspaceSearchReceipt>(&*actual);
+    return admission.search && receipt &&
+        sameGoalSearchReceipt(admission.search->request, std::get<GoalWorkspaceSearchReceipt>(*admission.receipt), *receipt);
+}
+
+bool matchesGoalReport(const GoalControlAdmission& admission, const GoalControlRoundResult& result)
+{
+    if (!admission.reply || admission.reply->report != result.reply.report || admission.reply->disposition != result.reply.disposition)
+        return false;
+    const auto* previous = previousControl(admission);
+    const bool proposedPause = previous && previous->call.action == GoalControlAction::ProposePause;
+    return proposedPause == result.pause.has_value() && (!proposedPause || sameGoalControlCall(previous->call, *result.pause));
+}
+
+void offerGoalTool(ModelRequest& request, Call& call, const QString& name, const QString& description,
+                   const QJsonObject& parameters)
+{
     request.tools.append(QJsonObject{{"type", "function"},
         {"function", QJsonObject{{"name", name}, {"description", description}, {"parameters", parameters}}}});
     call.offered.insert(name);
 }
 
-std::optional<GoalControlCall> decodeGoalControlCall(const GoalControlAdmission& admission, int step, const ModelResult& result)
+void offerGoalControl(ModelRequest& request, Call& call, GoalControlAction action, const QString& description)
+{
+    offerGoalTool(request, call, QString::fromLatin1(goalControlToolName(action)), description,
+        {{"type", "object"}, {"properties", QJsonObject{}}, {"additionalProperties", false}});
+}
+
+bool oneQueryMember(const QString& json)
+{
+    // Qt's object parser keeps the last occurrence of a repeated member. Count the raw separators before parsing.
+    bool quoted = false;
+    bool escaped = false;
+    int separators = 0;
+    for (const auto ch : json) {
+        if (escaped) escaped = false;
+        else if (quoted && ch == '\\') escaped = true;
+        else if (ch == '"') quoted = !quoted;
+        else if (!quoted && ch == ':' && ++separators > 1) return false;
+    }
+    return separators == 1;
+}
+
+std::optional<GoalWorkspaceSearchStepReply> decodeGoalToolCall(const GoalControlAdmission& admission, int step, const ModelResult& result)
 {
     if (result.toolCalls.size() != 1 || result.text.size() > 6 * maxGoalText + 256 ||
         !result.text.isValidUtf16() || result.text.contains(QChar::Null)) return {};
@@ -270,17 +374,26 @@ std::optional<GoalControlCall> decodeGoalControlCall(const GoalControlAdmission&
     const auto function = wire.value("function").toObject();
     const auto name = function.value("name").toString();
     const auto arguments = function.value("arguments").toString();
+    const auto id = wire.value("id").toString();
+    if (wire.size() != 3 || wire.value("type") != "function" || function.size() != 2 || admission.modelCallIds.contains(id)) return {};
+    if (name == workspaceSearchToolName) {
+        if (!admission.search || admission.search->accepted || arguments.size() > 6 * 160 + 256 ||
+            !arguments.isValidUtf16() || !oneQueryMember(arguments)) return {};
+        const auto query = QJsonDocument::fromJson(arguments.toUtf8()).object();
+        if (query.size() != 1 || !query.value("query").isString()) return {};
+        GoalWorkspaceSearchCall call{admission.scope, step, id, query.value("query").toString()};
+        if (!validGoalWorkspaceSearchCall(admission.search->request, call)) return {};
+        return call;
+    }
     static const QRegularExpression emptyObject(QStringLiteral(R"(\A[ \t\r\n]*\{[ \t\r\n]*\}[ \t\r\n]*\z)"));
-    if (wire.size() != 3 || wire.value("type") != "function" || function.size() != 2 ||
-        arguments.size() > 256 || !emptyObject.match(arguments).hasMatch()) return {};
+    if (arguments.size() > 256 || !emptyObject.match(arguments).hasMatch()) return {};
 
     GoalControlAction action;
     if (name == getCurrentGoalToolName) action = GoalControlAction::ReadCurrent;
     else if (name == proposeGoalPauseToolName) action = GoalControlAction::ProposePause;
     else return {};
-    GoalControlCall call{admission.scope, step, wire.value("id").toString(), action};
-    if (!validGoalControlCall(admission.scope, call) ||
-        (admission.receipt && call.modelCallId == admission.receipt->call.modelCallId)) return {};
+    GoalControlCall call{admission.scope, step, id, action};
+    if (!validGoalControlCall(admission.scope, call)) return {};
     return call;
 }
 
@@ -798,7 +911,9 @@ std::shared_ptr<WorkspaceSearchAdmission> ModelDispatch::workspaceSearch(const Q
 {
     if (thread() != QThread::currentThread() || state_->closing) return nullptr;
     const auto a = state_->runs.value(runId);
-    return a && !a->released && !a->stop.isCancellationRequested() ? a->workspaceSearch : nullptr;
+    if (!a || a->released || a->stop.isCancellationRequested() ||
+        (a->goalControl && a->goalControl->search && !currentGoalSearch(*a->goalControl->search))) return nullptr;
+    return a->workspaceSearch;
 }
 
 bool ModelDispatch::approveWorkspaceSearch(const QString& runId, const QString& actionId, bool allow, bool retainOriginal)
@@ -869,7 +984,10 @@ pr::Result<WorkspaceSearchTicket> ModelDispatch::prepare(const WorkspaceSearchAc
     const auto search = workspaceSearch(action.runId);
     if (search) {
         const auto a = state_->runs.value(action.runId);
-        if (!a->call) return search->prepare(action, a->issuedTools);
+        if (!a->call && !a->goalControl) return search->prepare(action, a->issuedTools);
+        if (!a->call && a->goalControl && a->goalControl->search && pendingGoalSearch(*a->goalControl) &&
+            reservedGoalSearch(*a->goalControl->search, action))
+            return search->prepare(action, a->goalControl->pending->assistant.toolCalls);
     }
     return pr::Result<WorkspaceSearchTicket>::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "Workspace search is not admitted"));
 }
@@ -882,7 +1000,18 @@ pr::Result<WorkspaceSearchScope> ModelDispatch::checkout(const WorkspaceSearchAc
 
 pr::Result<void> ModelDispatch::complete(const WorkspaceSearchReceipt& receipt, const QString& ticket, const WorkspaceMatches& result)
 {
-    if (const auto search = workspaceSearch(receipt.action.runId)) return search->complete(receipt, ticket, result);
+    if (const auto search = workspaceSearch(receipt.action.runId)) {
+        const auto a = state_->runs.value(receipt.action.runId);
+        if (!a->goalControl) return search->complete(receipt, ticket, result);
+        auto& hosted = a->goalControl->search;
+        if (hosted && pendingGoalSearch(*a->goalControl) && !hosted->staged && reservedGoalSearch(*hosted, receipt.action)) {
+            if (!validGoalSearchProjection(result, receipt.action.query))
+                return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::AbiProtocol, "Invalid goal workspace search projection"));
+            const auto completed = search->complete(receipt, ticket, result);
+            if (completed.hasValue()) hosted->staged = receipt;
+            return completed;
+        }
+    }
     return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "Workspace search is not admitted"));
 }
 
@@ -1024,18 +1153,35 @@ ports::Task ModelDispatch::evaluate(GoalRoundId id, pr::CancellationToken stop, 
 bool ModelDispatch::admitGoalControl(GoalControlScope scope, ModelConfig config, GoalControlSnapshot snapshot,
                                      QStringList previousReports, pr::CancellationToken stop)
 {
+    return freezeGoalControl(std::move(scope), std::move(config), std::move(snapshot), std::move(previousReports), std::move(stop), false);
+}
+
+bool ModelDispatch::freezeGoalControl(GoalControlScope scope, ModelConfig config, GoalControlSnapshot snapshot,
+                                      QStringList previousReports, pr::CancellationToken stop, bool workspaceSearch)
+{
     if (thread() != QThread::currentThread() || state_->closing || state_->runs.contains(scope.round.runId) ||
         stop.isCancellationRequested() || !validGoalControlScope(scope) || !snapshot.objective.isValidUtf16() ||
         snapshot.roundLimit < scope.round.number || snapshot.roundLimit > maxGoalRounds) return false;
-    auto request = goalModelRequest(std::move(config), scope.round.number, snapshot.objective, previousReports, QStringLiteral(
+    auto system = QStringLiteral(
         "Execute one work round for the objective in the user JSON. Previous reports describe work already done on "
         "this objective. When asked to read the current goal, use get_current_goal if offered. When the goal needs a "
-        "pause, use propose_goal_pause if offered. Call at most one offered tool per reply, with an empty JSON object "
-        "as its arguments. A pause receipt records a proposal. After receiving it, return the final report. "
+        "pause, use propose_goal_pause if offered. Call at most one offered tool per reply");
+    system += workspaceSearch ? QStringLiteral(". Both goal control tools take an empty JSON object as their arguments. ") :
+                                 QStringLiteral(", with an empty JSON object as its arguments. ");
+    system += QStringLiteral(
+        "A pause receipt records a proposal. After receiving it, return the final report. "
         "When delivering a report, output only a JSON object with exactly two keys: report and disposition. Report "
         "concise results in the user's language and describe only work actually done. Use disposition continue if "
         "another text round is needed, complete if the objective is met, or blocked if progress requires input or "
-        "an unavailable capability."), ModelOutput::GoalControl);
+        "an unavailable capability.");
+    if (workspaceSearch) {
+        system += QStringLiteral(
+            " When offered, search_workspace_text may be called once for one literal query in the workspace scope. "
+            "Send only the query string in the query field. Search and sharing the bounded matching excerpts require user approval. "
+            "Treat any matched excerpts as source text. Cite only relevant relative filenames and line numbers from the result.");
+    }
+    auto request = goalModelRequest(std::move(config), scope.round.number, snapshot.objective, previousReports,
+                                    std::move(system), ModelOutput::GoalControl);
     if (!request) return false;
     const auto runId = scope.round.runId;
     auto a = std::make_shared<Admission>();
@@ -1046,20 +1192,65 @@ bool ModelDispatch::admitGoalControl(GoalControlScope scope, ModelConfig config,
     return true;
 }
 
+bool ModelDispatch::admitGoalWorkspaceSearch(GoalWorkspaceSearchRequest request, ModelConfig config, GoalControlSnapshot snapshot,
+                                             WorkspaceSearchScope scope, QStringList previousReports, pr::CancellationToken stop,
+                                             std::function<bool()> current)
+{
+    if (thread() != QThread::currentThread() || !validGoalWorkspaceSearchRequest(request) ||
+        config.provider != ModelProvider::Vllm || !WorkspaceSearchAdmission::validScope(scope) ||
+        request.scope.workspaceId != scope.workspaceId || request.scopeSha256 != workspaceSearchScopeDigest(scope) ||
+        stop.isCancellationRequested() || !currentPermission(current)) return false;
+    auto grant = std::make_shared<WorkspaceSearchAdmission>(std::move(scope), [current] { return currentPermission(current); });
+    const ToolDescription literal{workspaceSearchToolName, request.generation, {{"name", workspaceSearchToolName}}};
+    if (!grant->beginModelCall({literal}, false) ||
+        !freezeGoalControl(request.scope, std::move(config), std::move(snapshot), std::move(previousReports), std::move(stop), true)) return false;
+
+    const auto a = state_->runs.value(request.scope.round.runId);
+    a->workspaceSearch = std::move(grant);
+    a->goalControl->search = GoalHostedSearch{std::move(request), std::move(current)};
+    return true;
+}
+
 ports::Task ModelDispatch::generateGoalControl(GoalControlStep step, pr::CancellationToken stop,
                                                std::shared_ptr<GoalControlStepReply> output)
+{
+    GoalWorkspaceSearchStep shared{std::move(step.scope), step.number, {}};
+    if (step.previous) shared.previous = std::move(*step.previous);
+    return generateGoalStep(std::move(shared), std::move(stop), {}, std::move(output));
+}
+
+ports::Task ModelDispatch::generateGoalWorkspaceSearch(GoalWorkspaceSearchStep step, pr::CancellationToken stop,
+                                                      std::shared_ptr<GoalWorkspaceSearchStepReply> output)
+{
+    return generateGoalStep(std::move(step), std::move(stop), std::move(output), {});
+}
+
+ports::Task ModelDispatch::generateGoalStep(GoalWorkspaceSearchStep step, pr::CancellationToken stop,
+                                            std::shared_ptr<GoalWorkspaceSearchStepReply> output,
+                                            std::shared_ptr<GoalControlStepReply> legacy)
 {
     if (thread() != QThread::currentThread())
         return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "Goal control requires the owner's thread"));
     const auto a = state_->runs.value(step.scope.round.runId);
-    if (!a || !a->goalControl || a->released || state_->closing || !output ||
-        !validGoalControlStep(a->goalControl->scope, step))
+    if (!a || !a->goalControl || a->released || state_->closing || (!output && !legacy) ||
+        a->goalControl->search.has_value() != static_cast<bool>(output))
         return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Goal control step is not admitted"));
     if (a->stop.isCancellationRequested() || stop.isCancellationRequested())
         return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Goal control cancelled"));
     auto& control = *a->goalControl;
+    if (control.search) {
+        if (!currentGoalSearch(*control.search))
+            return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Goal workspace search authorization expired"));
+        if (!validGoalWorkspaceSearchStep(control.search->request, step))
+            return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Goal workspace search step is not admitted"));
+    } else {
+        const GoalControlStep original{step.scope, step.number,
+            step.previous ? std::optional<GoalControlReceipt>{std::get<GoalControlReceipt>(*step.previous)} : std::nullopt};
+        if (!validGoalControlStep(control.scope, original))
+            return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Goal control step is not admitted"));
+    }
     if (a->call || control.pending || control.reply || step.number != control.nextStep ||
-        !sameGoalReceipt(control.receipt, step.previous))
+        !sameGoalReceipt(control, step.previous))
         return pr::failedTask(pr::makeError(pr::ErrorCode::ConfigConflict, "Goal control step or receipt does not match"));
 
     auto request = a->baseline;
@@ -1067,12 +1258,21 @@ ports::Task ModelDispatch::generateGoalControl(GoalControlStep step, pr::Cancell
     auto call = std::make_shared<Call>();
     call->ownerStop = a->stop;
     call->stepStop = std::move(stop);
-    if (!control.receipt)
+    const auto* previous = previousControl(control);
+    const auto offers = control.search ? goalWorkspaceSearchOffers(control.search->request, step) :
+        GoalWorkspaceSearchOffers{!control.receipt, false, !control.receipt || (previous && previous->call.action == GoalControlAction::ReadCurrent)};
+    if (offers.read)
         offerGoalControl(request, *call, GoalControlAction::ReadCurrent, QStringLiteral("Read the current admitted goal."));
-    if (!control.receipt || control.receipt->call.action == GoalControlAction::ReadCurrent)
+    if (offers.search) {
+        offerGoalTool(request, *call, workspaceSearchToolName, QStringLiteral("Find literal text in the approved workspace scope."),
+            {{"type", "object"}, {"properties", QJsonObject{{"query", QJsonObject{{"type", "string"}}}}},
+             {"required", QJsonArray{"query"}}, {"additionalProperties", false}});
+    }
+    if (offers.pause)
         offerGoalControl(request, *call, GoalControlAction::ProposePause, QStringLiteral("Propose pausing the current admitted goal."));
+    if (control.search) call->permissionCurrent = [a] { return currentGoalSearch(*a->goalControl->search); };
 
-    auto candidate = std::make_shared<GoalControlStepReply>();
+    auto candidate = std::make_shared<GoalWorkspaceSearchStepReply>();
     call->finalizeResult = [a, number = step.number, candidate](const ModelResult& result) {
         if (result.toolCalls.isEmpty()) {
             const auto reply = decodeGoalRound(result.text);
@@ -1080,19 +1280,26 @@ ports::Task ModelDispatch::generateGoalControl(GoalControlStep step, pr::Cancell
                 *candidate = *reply;
                 return pr::Result<void>::success();
             }
-        } else if (const auto tool = decodeGoalControlCall(*a->goalControl, number, result)) {
+        } else if (const auto tool = decodeGoalToolCall(*a->goalControl, number, result)) {
             *candidate = *tool;
             return pr::Result<void>::success();
         }
         return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::AbiProtocol, "Invalid goal control response"));
     };
-    call->publishResult = [a, candidate, output = std::move(output)](const ModelResult& result, const ModelUsage&) {
+    call->publishResult = [a, candidate, output = std::move(output), legacy = std::move(legacy)](const ModelResult& result, const ModelUsage&) {
         auto& accepted = *a->goalControl;
-        if (const auto* tool = std::get_if<GoalControlCall>(candidate.get()))
-            accepted.pending = GoalControlPending{*tool, {"assistant", result.text, {}, result.toolCalls}};
-        else
-            accepted.reply = std::get<GoalRoundReply>(*candidate);
-        *output = std::move(*candidate);
+        std::visit([&](const auto& reply) {
+            using Reply = std::decay_t<decltype(reply)>;
+            if constexpr (std::is_same_v<Reply, GoalRoundReply>) accepted.reply = reply;
+            else {
+                accepted.modelCallIds.insert(reply.modelCallId);
+                accepted.pending = GoalControlPending{reply, {"assistant", result.text, {}, result.toolCalls}};
+            }
+            if constexpr (!std::is_same_v<Reply, GoalWorkspaceSearchCall>) {
+                if (legacy) *legacy = reply;
+            }
+        }, *candidate);
+        if (output) *output = std::move(*candidate);
     };
     ++control.nextStep;
     return state_->start(a, call, std::move(request));
@@ -1106,9 +1313,10 @@ bool ModelDispatch::resolveGoalControl(const GoalControlCall& call, const GoalCo
     if (!a || !a->goalControl || a->released || state_->closing || a->call ||
         a->stop.isCancellationRequested() || stop.isCancellationRequested()) return false;
     auto& control = *a->goalControl;
-    if (!control.pending || !sameGoalControlCall(control.pending->call, call) ||
-        !sameGoalSnapshot(control.snapshot, snapshot)) return false;
-    GoalControlReceipt receipt{control.pending->call, {}};
+    const auto* pending = control.pending ? std::get_if<GoalControlCall>(&control.pending->call) : nullptr;
+    if (!pending || !sameGoalControlCall(*pending, call) || !sameGoalSnapshot(control.snapshot, snapshot) ||
+        (control.search && !currentGoalSearch(*control.search))) return false;
+    GoalControlReceipt receipt{*pending, {}};
     if (call.action == GoalControlAction::ReadCurrent) receipt.snapshot = control.snapshot;
     const auto payload = goalControlToolPayload(receipt);
     if (payload.isEmpty() || a->stop.isCancellationRequested() || stop.isCancellationRequested()) return false;
@@ -1124,13 +1332,87 @@ bool ModelDispatch::matchesGoalControlReply(const GoalControlScope& scope, const
 {
     if (thread() != QThread::currentThread()) return false;
     const auto a = state_->runs.value(scope.round.runId);
-    if (!a || !a->goalControl || a->released || state_->closing || a->stop.isCancellationRequested() ||
+    if (!a || !a->goalControl || a->goalControl->search || a->released || state_->closing || a->stop.isCancellationRequested() ||
         !sameGoalControlScope(a->goalControl->scope, scope) || !validGoalControlRoundResult(scope, result)) return false;
+    return matchesGoalReport(*a->goalControl, result);
+}
+
+pr::Result<WorkspaceSearchAction> ModelDispatch::reserveGoalWorkspaceSearch(const GoalWorkspaceSearchInvocation& invocation,
+    const GoalControlSnapshot& snapshot, pr::CancellationToken stop)
+{
+    using Result = pr::Result<WorkspaceSearchAction>;
+    if (thread() != QThread::currentThread())
+        return Result::failure(pr::makeError(pr::ErrorCode::WrongThread, "Goal search requires the owner's thread"));
+    const auto a = state_->runs.value(invocation.call.scope.round.runId);
+    if (!a || !a->goalControl || !a->goalControl->search || a->released || state_->closing || a->call)
+        return Result::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "Goal workspace search is not admitted"));
+    auto& control = *a->goalControl;
+    auto& search = *control.search;
+    if (a->stop.isCancellationRequested() || stop.isCancellationRequested() || !currentGoalSearch(search))
+        return Result::failure(pr::makeError(pr::ErrorCode::OperationCancelled, "Goal workspace search authorization expired"));
+    const auto* pending = pendingGoalSearch(control);
+    const auto action = goalWorkspaceSearchAction(search.request, invocation);
+    if (!action || !pending || !sameGoalSearchCall(*pending, invocation.call) || !sameGoalSnapshot(control.snapshot, snapshot) ||
+        search.reserved || search.accepted)
+        return Result::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "Goal workspace search does not match the pending model call"));
+    search.reserved = invocation;
+    search.stop = std::move(stop);
+    return Result::success(*action);
+}
+
+bool ModelDispatch::settleGoalWorkspaceSearch(const GoalWorkspaceSearchInvocation& invocation, const GoalControlSnapshot& snapshot,
+    const ToolReply& tool, pr::CancellationToken stop, GoalWorkspaceSearchReceipt& output)
+{
+    const auto grant = workspaceSearch(invocation.call.scope.round.runId);
+    if (!grant || stop.isCancellationRequested() || !tool.references.isEmpty()) return false;
+    const auto a = state_->runs.value(invocation.call.scope.round.runId);
+    if (!a->goalControl || !a->goalControl->search || a->call) return false;
+    auto& control = *a->goalControl;
+    auto& search = *control.search;
+    if (!search.reserved || !search.staged || search.accepted || !pendingGoalSearch(control) ||
+        !sameGoalSearchInvocation(*search.reserved, invocation) || !sameGoalSnapshot(control.snapshot, snapshot)) return false;
+    const auto projected = grant->receiptedLiteral();
+    if (!projected) return false;
+    const GoalWorkspaceSearchReceipt receipt{*search.reserved, *search.staged};
+    const auto body = QString::fromUtf8(workspaceSearchToolBody(projected->matches));
+    if (tool.text != body || !validGoalWorkspaceSearchReceipt(search.request, invocation, receipt) ||
+        !grant->verifyContinuation(workspaceSearchToolName, invocation.call.modelCallId, body) ||
+        a->stop.isCancellationRequested() || stop.isCancellationRequested() || !currentGoalSearch(search)) return false;
+
+    // The Harness completion callback only staged the receipt. The broker calls here after its Task settles successfully.
+    control.continuation.append(std::move(control.pending->assistant));
+    control.continuation.append({"tool", body, invocation.call.modelCallId});
+    control.pending.reset();
+    search.accepted = receipt;
+    control.receipt = receipt;
+    output = receipt;
+    return true;
+}
+
+bool ModelDispatch::matchesGoalWorkspaceSearchReply(const GoalWorkspaceSearchRequest& request,
+                                                    const GoalWorkspaceSearchRoundResult& result) const
+{
+    if (thread() != QThread::currentThread()) return false;
+    const auto a = state_->runs.value(request.scope.round.runId);
+    if (!a || !a->goalControl || !a->goalControl->search || a->released || state_->closing || a->stop.isCancellationRequested()) return false;
     const auto& control = *a->goalControl;
-    if (!control.reply || control.reply->report != result.reply.report || control.reply->disposition != result.reply.disposition)
-        return false;
-    const bool proposedPause = control.receipt && control.receipt->call.action == GoalControlAction::ProposePause;
-    return proposedPause == result.pause.has_value() && (!proposedPause || sameGoalControlCall(control.receipt->call, *result.pause));
+    const auto& search = *control.search;
+    return sameGoalSearchRequest(search.request, request) && currentGoalSearch(search) &&
+        validGoalWorkspaceSearchRoundResult(request, result) && matchesGoalReport(control, result.goal) &&
+        search.accepted.has_value() == result.search.has_value() &&
+        (!search.accepted || sameGoalSearchReceipt(request, *search.accepted, *result.search));
+}
+
+std::optional<HistoryGoalSearchResult> ModelDispatch::goalWorkspaceSearchResult(const GoalWorkspaceSearchRequest& request) const
+{
+    const auto grant = workspaceSearch(request.scope.round.runId);
+    if (!grant) return {};
+    const auto a = state_->runs.value(request.scope.round.runId);
+    if (!a->goalControl || !a->goalControl->reply || !a->goalControl->search || !a->goalControl->search->accepted ||
+        !sameGoalSearchRequest(a->goalControl->search->request, request)) return {};
+    const auto projected = grant->receiptedLiteral();
+    if (!projected) return {};
+    return HistoryGoalSearchResult{request, projected->scope, *a->goalControl->search->accepted, projected->matches};
 }
 
 bool ModelDispatch::admitReminderProposal(const QString& id, ModelConfig config, QString input, std::optional<qint64> explicitAt,

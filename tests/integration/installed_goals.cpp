@@ -1,22 +1,29 @@
 #include "installed_goals.hpp"
 #include "installed_chat.hpp"
+#include "installed_files.hpp"
 
 #include <QApplication>
+#include <QCheckBox>
+#include <QComboBox>
 #include <QDialog>
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFrame>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QListWidget>
 #include <QTreeWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QSaveFile>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSpinBox>
 #include <loom_ai/conversation_goal.hpp>
+#include <loom_ai/workspace_search_tool.hpp>
 #include <algorithm>
 
 namespace {
@@ -225,4 +232,232 @@ void exerciseInstalledGoalControl(InstalledHost& host, const QString& trial, con
     quietInterval();
     latestReport(host);
     host.capture(output.filePath("goal-control-resumed.png"));
+}
+
+namespace {
+const auto searchWorkspace = QStringLiteral("Goal search verification");
+const auto searchMoveDestination = QStringLiteral("Goal search move destination");
+const auto searchQuery = QStringLiteral("LoomGoalSearchNeedle");
+const auto searchCode = QStringLiteral("63287541");
+
+bool hasSearchScope(QWidget& view, bool includesQuery)
+{
+    const auto endpoint = qEnvironmentVariable("LOOM_AI_VLLM_ENDPOINT");
+    const auto model = qEnvironmentVariable("LOOM_AI_VLLM_MODEL", "qwen35-4b");
+    const auto labels = view.findChildren<QLabel*>();
+    return !endpoint.isEmpty() && std::any_of(labels.cbegin(), labels.cend(), [&](const auto* label) {
+        return label->text().contains("north") && label->text().contains(endpoint) && label->text().contains(model) &&
+               (!includesQuery || label->text().contains(searchQuery));
+    });
+}
+
+QVector<QJsonObject> searchReceipts(const QDir& input)
+{
+    const QDir journal(input.filePath("journal"));
+    QVector<QJsonObject> receipts;
+    for (const auto& name : journal.entryList({"*.json"}, QDir::Files)) {
+        QFile file(journal.filePath(name));
+        if (!file.open(QIODevice::ReadOnly)) continue;
+        const auto row = QJsonDocument::fromJson(file.readAll()).object();
+        if (row.value("name") == QString::fromLatin1(loom_ai::ports::workspaceSearchToolName)) receipts.append(row);
+    }
+    return receipts;
+}
+
+void writeMarker(const QDir& input, const QString& name, const QString& value)
+{
+    QSaveFile marker(input.filePath(name));
+    const auto bytes = value.toUtf8();
+    verify(marker.open(QIODevice::WriteOnly) && marker.write(bytes) == bytes.size() && marker.commit(),
+           "could not record the exact approval shown in the installed UI");
+}
+
+void verifySearchResult(InstalledHost& host)
+{
+    latestReport(host);
+    until([&] { return host.chat()->findChild<QPushButton*>("loomAiOpenWorkspaceSearchResults") != nullptr; },
+          "a goal report did not expose its sealed search record");
+    auto* result = control<QPushButton>(host, "loomAiOpenWorkspaceSearchResults");
+    verify(result->isVisible() && result->isEnabled(), "goal search record could not be opened");
+    result->click();
+    until([&] { return host.chat()->findChild<QListWidget*>("loomAiWorkspaceSearchResultRows") != nullptr; },
+          "goal search did not reopen the verified match list");
+    auto* hits = control<QListWidget>(host, "loomAiWorkspaceSearchResultRows");
+    verify(hits->isVisible() && hits->count() == 1 && hits->item(0)->text() == QStringLiteral("north/entry.md · 第 3 行"),
+           "the goal result did not contain exactly the approved north hit");
+    hits->setCurrentRow(0);
+    control<QPushButton>(host, "loomAiOpenWorkspaceSearchMatch")->click();
+    until([&] { return control<QPlainTextEdit>(host, "loomAiFilePreview")->toPlainText().contains(searchCode); },
+          "the verified goal search hit could not open its original file");
+}
+}
+
+void seedInstalledGoalWorkspaceSearch(InstalledHost& host)
+{
+    createInstalledWorkspace(host, searchWorkspace);
+    seedInstalledGoal(host);
+}
+
+void exerciseInstalledGoalWorkspaceSearch(InstalledHost& host, const QString& trial, const QString& evidence, const QString& phase)
+{
+    const QDir input(trial);
+    const QDir output(evidence);
+    const auto objective = fixtureText(input, "objective.txt");
+    const bool inspect = phase == "goal-workspace-search-inspect";
+    const bool resume = phase == "goal-workspace-search-resume";
+    const bool deny = phase == "goal-workspace-search-deny";
+    const bool revoke = phase == "goal-workspace-search-revoke";
+    const bool move = phase == "goal-workspace-search-move";
+    const bool starts = !inspect && !resume;
+    const QString progress = resume ? "2/3" : "1/3";
+
+    if (move) createInstalledWorkspace(host, searchMoveDestination);
+    selectInstalledWorkspace(host, searchWorkspace);
+    auto* sessions = control<QTreeWidget>(host, "loomAiSessions");
+    until([&] { return sessions->topLevelItemCount() == 1; }, "goal search did not preserve the named workspace conversation");
+    sessions->setCurrentItem(sessions->topLevelItem(0));
+    openInstalledFilePanel(host);
+    if (starts) chooseInstalledWorkspaceRoot(host, input.filePath("records"));
+    auto* goal = control<QPushButton>(host, "loomAiGoal");
+    until([&] { return goal->isVisible() && goal->isEnabled(); }, "goal search entry is unavailable");
+
+    if (!starts) {
+        until([&] { return goal->text().contains("1/3") &&
+                          answersWith(host, fixtureText(input, "first-report.txt")) == 1; },
+              "cold open lost the original goal search report");
+        verifySearchResult(host);
+        if (inspect) {
+            quietInterval();
+            host.capture(output.filePath("goal-workspace-search-cold.png"));
+            return;
+        }
+    }
+
+    selectInstalledFile(host, "north");
+    auto* dialog = openGoal(host, false);
+    verifyScope(host, *dialog, true);
+    auto* search = control<QCheckBox>(host, "loomAiGoalWorkspaceSearch");
+    verify(search->isVisible() && search->isEnabled(), "goal confirmation did not offer workspace search");
+    search->setChecked(true);
+    verify(search->text().contains("north") || hasSearchScope(*dialog, false),
+           "goal confirmation did not show the selected north directory");
+    QPushButton* action = nullptr;
+    if (starts) {
+        control<QPlainTextEdit>(host, "loomAiGoalObjective")->setPlainText(objective);
+        control<QSpinBox>(host, "loomAiGoalBudget")->setValue(3);
+        action = control<QPushButton>(host, "loomAiGoalStart");
+    } else {
+        verify(control<QPlainTextEdit>(host, "loomAiGoalObjective")->toPlainText() == objective,
+               "resuming search lost the original goal objective");
+        action = control<QPushButton>(host, "loomAiGoalResume");
+    }
+    verify(action->isVisible() && action->isEnabled(), "goal workspace search could not be authorized");
+    action->click();
+
+    auto* approval = control<QFrame>(host, "loomAiApproval");
+    const auto checkWire = [&] {
+        verify(!QFile::exists(input.filePath("goal-search-wire-error")), "goal search wire audit rejected the model traffic");
+    };
+    QJsonObject pending;
+    until([&] {
+        checkWire();
+        if (!approval->isVisible()) return false;
+        const auto receipts = searchReceipts(input);
+        const auto row = std::find_if(receipts.cbegin(), receipts.cend(), [](const auto& receipt) {
+            return receipt.value("status") == "awaiting";
+        });
+        if (row == receipts.cend()) return false;
+        pending = *row;
+        return true;
+    }, "the goal did not display a Harness-backed search proposal", 90000);
+    verify(!pending.value("harnessApproved").toBool() && !pending.value("ownerCheckout").toBool() &&
+           !pending.contains("resultSha256") && hasSearchScope(*approval, true),
+           "a pending goal search crossed its approval boundary or lost its scope");
+
+    if (move) {
+        auto* current = sessions->currentItem();
+        verify(current != nullptr, "the approval lost its selected conversation");
+        const auto conversation = current->data(0, Qt::UserRole).toString();
+        const auto original = current->data(0, Qt::UserRole + 4).toString();
+        auto* workspaces = control<QComboBox>(host, "loomAiWorkspace");
+        const auto destination = workspaces->itemData(workspaces->findText(searchMoveDestination)).toString();
+        const auto run = pending.value("run").toString();
+        const auto call = pending.value("wireCallId").toString();
+        verify(!conversation.isEmpty() && !original.isEmpty() && !destination.isEmpty() && original != destination &&
+               !run.isEmpty() && !call.isEmpty(), "the move did not capture the pending approval and both workspace identities");
+        writeMarker(input, "move-owner.json", QString::fromUtf8(QJsonDocument(QJsonObject{
+            {"conversation", conversation}, {"run", run}, {"original", original}, {"destination", destination},
+        }).toJson(QJsonDocument::Compact)));
+        writeMarker(input, "allow-pressed", call);
+
+        // Queue both real UI commands before the event loop can deliver the durable approval.
+        control<QPushButton>(host, "loomAiAllow")->click();
+        verify(QMetaObject::invokeMethod(host.chat(), "moveSessionRequested", Qt::DirectConnection,
+                                        Q_ARG(QString, conversation), Q_ARG(QString, destination)),
+               "could not move the conversation in the same approval callback stack");
+        until([&] {
+            checkWire();
+            const auto receipts = searchReceipts(input);
+            return std::any_of(receipts.cbegin(), receipts.cend(), [&](const auto& receipt) {
+                return receipt.value("run") == run && receipt.value("status") != "awaiting";
+            });
+        }, "moving the conversation did not settle its pending Harness search");
+        selectInstalledWorkspace(host, searchMoveDestination);
+        until([&] { return sessions->topLevelItemCount() == 1 &&
+                           sessions->topLevelItem(0)->data(0, Qt::UserRole).toString() == conversation; },
+              "the same conversation did not appear in its destination workspace");
+        sessions->setCurrentItem(sessions->topLevelItem(0));
+        until([&] { return approval->isHidden() && goal->text().contains(progress) &&
+                           goal->toolTip().contains(QStringLiteral("工作区已变更")) &&
+                           control<QPushButton>(host, "loomAiStop")->isHidden(); },
+              "the moved goal did not show its revoked scope after cancellation");
+        quietInterval();
+        return;
+    }
+
+    if (deny || revoke) {
+        const auto pendingAction = pending.value("action").toString();
+        const auto pendingRun = pending.value("run").toString();
+        verify(!pendingAction.isEmpty() && !pendingRun.isEmpty(), "the pending search did not have a Run and action identity");
+        if (deny) {
+            control<QPushButton>(host, "loomAiDeny")->click();
+        } else {
+            host.setEnabled(QStringLiteral("org.loom.ai.tool.files"), false);
+            until([&] { return !host.published<loom_ai::ports::WorkspaceSearchToolPort>(loom_ai::ports::workspaceSearchToolKey); },
+                  "retiring Files did not retire its Harness search tool");
+            const auto approvalId = pendingRun + '/' + pendingAction;
+            verify(QMetaObject::invokeMethod(host.chat(), "approvalRequested", Q_ARG(QString, approvalId), Q_ARG(bool, true)),
+                   "could not exercise an approval from the revoked goal UI");
+        }
+        until([&] {
+            checkWire();
+            return approval->isHidden() && goal->text().contains(progress) &&
+                   goal->toolTip().contains(QStringLiteral("暂停")) && control<QPushButton>(host, "loomAiStop")->isHidden();
+        }, "the refused goal did not pause and clear its approval");
+        quietInterval();
+        return;
+    }
+
+    selectInstalledFile(host, "south");
+    verify(hasSearchScope(*approval, true), "browsing another directory changed the frozen goal search authorization");
+    const auto approvalId = pending.value("wireCallId").toString();
+    verify(!approvalId.isEmpty(), "the goal search approval omitted its original model call ID");
+    if (!resume) host.capture(output.filePath("goal-workspace-search-approval.png"));
+    writeMarker(input, resume ? "resume-allow-pressed" : "allow-pressed", approvalId);
+    control<QPushButton>(host, "loomAiAllow")->click();
+    const auto reportFile = resume ? "second-report.txt" : "first-report.txt";
+    until([&] {
+        checkWire();
+        const auto status = goal->toolTip();
+        return QFile::exists(input.filePath(reportFile)) && goal->text().contains(progress) &&
+               (status.contains(QStringLiteral("目标已完成")) || status.contains(QStringLiteral("模型提议暂停")) ||
+                status.contains(QStringLiteral("目标受阻")));
+    }, "the approved goal search did not settle and publish its report", 110000);
+    const auto text = fixtureText(input, reportFile);
+    const auto copies = resume && text == fixtureText(input, "first-report.txt") ? 2 : 1;
+    until([&] { return answersWith(host, text) == copies; }, "the installed UI lost a committed goal search report");
+    verify(approval->isHidden(), "approval remained open after the goal report settled");
+    quietInterval();
+    if (!resume) verifySearchResult(host);
+    host.capture(output.filePath(resume ? "goal-workspace-search-resumed.png" : "goal-workspace-search-result.png"));
 }

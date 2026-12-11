@@ -186,10 +186,19 @@ SessionController::SessionController(QString directory, std::shared_ptr<ModelDis
           fileReview_.invalidate(expected.id);
           revokeWorkspaceSearch(expected.id);
           revokeHistoryAttachmentReferences({}, expected.id);
-          lane_.post([this, expected, root](HistoryLane::Storage& db) {
+          const bool changed = expected.rootPath != root.path || expected.rootIdentity != root.identity;
+          const auto scopeChanged = changed ? goalAgent_.holdSearchScopeChange(expected.id) : std::function<void(bool)>{};
+          lane_.post([this, expected, root, scopeChanged](HistoryLane::Storage& db) {
               db->changeWorkspaceRoot(expected, root.path, root.identity);
-              return [this] { load(selected_); };
-          }, [this](const QString& reason) { showError(reason); load(selected_); });
+              return [this, scopeChanged] {
+                  if (scopeChanged) scopeChanged(true);
+                  load(selected_);
+              };
+          }, [this, scopeChanged](const QString& reason) {
+              if (scopeChanged) scopeChanged(false);
+              showError(reason);
+              load(selected_);
+          });
       }, [this](QString error) { showError(error); }),
       fileSearch_([this] {
           if (page_ && !fileSearch_.artifactAvailable()) page_->dismissWorkspaceSearchArtifact();
@@ -1010,7 +1019,7 @@ void SessionController::render()
         (admitting && admitting->preparingBudget && admitting->stop.token().isCancellationRequested()) ||
         (run && (run->stop.token().isCancellationRequested() ||
         (run->settling && run->review && run->review->stop.token().isCancellationRequested()))));
-    auto approval = run ? run->approval : ui::Approval{};
+    auto approval = run ? run->approval : goalAgent_.approval();
     if (approval.canRetainReadArtifact && !fileSearch_.readArtifactAvailable()) approval.canRetainReadArtifact = false;
     page_->setApproval(approval);
     planReviews_.render();
@@ -1902,6 +1911,7 @@ void SessionController::persistUpdate(const std::shared_ptr<Run>& run, ports::Pu
 
 void SessionController::decide(const QString& action, bool allow, bool retainOriginal)
 {
+    if (goalAgent_.decideSearch(action, allow)) return;
     const auto run = runs_.value(selected_);
     if (!run || !agent_ || agentLifetime_.isCancellationRequested() || run->approval.id != action ||
         run->approval.runId != run->admission.runId) return;
@@ -2194,6 +2204,8 @@ ports::Task SessionController::stop()
     cancelDirectoryCandidates();
     goalAgent_.detach();
     goalAgent_.detachControl();
+    goalAgent_.detachSearchRound();
+    goalAgent_.detachSearchTool();
     planReviews_.detach();
     userQuestions_.detach();
     workflows_.detach();
