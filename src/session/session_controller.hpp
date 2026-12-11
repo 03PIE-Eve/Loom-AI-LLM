@@ -19,7 +19,9 @@
 #include <QSet>
 #include <QStringList>
 #include <QTimer>
+#include <functional>
 #include <optional>
+#include <string>
 
 namespace loom_ai {
 class SessionController final : public QObject {
@@ -28,6 +30,7 @@ public:
                                QString historyChoice = {}, QString historyProfile = {});
     std::unique_ptr<QWidget> createPage();
     void bindTo(plugin_runtime::CancellationToken token);
+    void setDiagnosticOutput(std::function<void(std::string)> output);
     void attachAgent(plugin_runtime::ServiceRef<ports::AgentPort> agent, plugin_runtime::CancellationToken token);
     void detachAgent();
     ReminderController& reminders() { return reminders_; }
@@ -73,6 +76,7 @@ private:
     void revokeHistoryAttachmentReferences(const QString& conversation = {}, const QString& workspace = {});
     void invalidateHistoryAttachmentApproval();
     void openConversationDiagnostics(const QString& conversation, const QString& request);
+    void publishRunDiagnostic(const HistoryAdmission&, std::optional<HistoryOutcome> outcome = {});
     void requestDirectoryCandidates(quint64 request, const QString& workspace, const ports::WorkspaceRoot& root,
                                     const QString& relativeParent);
     void cancelDirectoryCandidates();
@@ -129,6 +133,7 @@ private:
     QString selectedPreset_;
     QString selectedTitle_, selectedWorkspaceId_;
     ConversationStatistics statistics_;
+    std::function<void(std::string)> diagnosticOutput_;
     bool open_ = false;
     bool opening_ = false;
     bool historyReady_ = false;

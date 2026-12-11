@@ -183,7 +183,7 @@ public:
     void setConversationStatistics(const QString& conversation, const loom_ai::ConversationStatistics& statistics);
     void closeConversationStatistics();
     void showConversationDiagnostics(const QString& conversation, const QString& request,
-                                     const QJsonDocument& diagnostic);
+                                     const QJsonDocument& diagnostic, const QVector<QString>& codes = {});
     void setStreamingDraft(const QString& draft);
     void setRunState(bool running, bool stopping = false);
     void setModelSettings(const ModelSettings& settings);

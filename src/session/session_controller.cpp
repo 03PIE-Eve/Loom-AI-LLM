@@ -206,6 +206,25 @@ void SessionController::bindTo(pr::CancellationToken token)
     timer_.start();
 }
 
+void SessionController::setDiagnosticOutput(std::function<void(std::string)> output)
+{
+    diagnosticOutput_ = std::move(output);
+}
+
+void SessionController::publishRunDiagnostic(const HistoryAdmission& admission, std::optional<HistoryOutcome> outcome)
+{
+    if (!diagnosticOutput_ || admission.diagnosticCode.isEmpty() || admission.replayed) return;
+    const char* state = "started";
+    if (outcome) {
+        switch (*outcome) {
+        case HistoryOutcome::Completed: state = "completed"; break;
+        case HistoryOutcome::Cancelled: state = "cancelled"; break;
+        case HistoryOutcome::Failed: state = "failed"; break;
+        }
+    }
+    diagnosticOutput_("AI run " + admission.diagnosticCode.toStdString() + " " + state);
+}
+
 std::unique_ptr<QWidget> SessionController::createPage()
 {
     cancelHistorySearch();
@@ -522,18 +541,20 @@ void SessionController::invalidateHistoryAttachmentApproval()
 void SessionController::openConversationDiagnostics(const QString& conversation, const QString& request)
 {
     if (!page_ || stopping_ || !historyReady_ || request.isEmpty() || conversation.isEmpty() || conversation != selected_) return;
-    const auto workspace = filter_.workspace;
+    const auto filterWorkspace = filter_.workspace;
+    const auto owner = selectedWorkspaceId_;
     const bool archived = filter_.archived;
-    const auto deliver = [this, page = page_, generation = refresh_, conversation, request, workspace, archived]
-                         (const QJsonDocument& diagnostic) {
+    const auto deliver = [this, page = page_, generation = refresh_, conversation, request, filterWorkspace, owner, archived]
+                         (const QJsonDocument& diagnostic, const QVector<QString>& codes) {
         if (!page || page != page_ || stopping_ || !historyReady_ || generation != refresh_ || conversation != selected_ ||
-            workspace != filter_.workspace || archived != filter_.archived) return;
-        page->showConversationDiagnostics(conversation, request, diagnostic);
+            filterWorkspace != filter_.workspace || owner != selectedWorkspaceId_ || archived != filter_.archived) return;
+        page->showConversationDiagnostics(conversation, request, diagnostic, codes);
     };
-    lane_.post([conversation, archived, workspace, deliver](HistoryLane::Storage& db) {
-        const auto diagnostic = db ? db->diagnostics(conversation, archived, workspace) : std::nullopt;
-        return [deliver, document = diagnostic ? diagnostic->toJson() : QJsonDocument{}] { deliver(document); };
-    }, [deliver](const QString&) { deliver({}); });
+    lane_.post([conversation, archived, owner, deliver](HistoryLane::Storage& db) {
+        const auto diagnostic = db ? db->diagnostics(conversation, archived, owner) : std::nullopt;
+        return [deliver, document = diagnostic ? diagnostic->toJson() : QJsonDocument{},
+                codes = diagnostic ? diagnostic->correlationCodes() : QVector<QString>{}] { deliver(document, codes); };
+    }, [deliver](const QString&) { deliver({}, {}); });
 }
 
 void SessionController::openDirectory(const QString& directory, bool remember)
@@ -1340,6 +1361,7 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
                 if (follow) load(run->admission.conversationId);
                 return;
             }
+            publishRunDiagnostic(run->admission);
             if (!stale && run->input.allowAutomaticTitle && run->titlePolicyGeneration == titlePolicyGeneration_ && !stopping_)
                 titleJobs_.insert(run->admission.conversationId, TitleJob{run->input.workspaceId, {}});
             runs_.insert(run->admission.conversationId, run);
@@ -1790,6 +1812,7 @@ void SessionController::settle(const std::shared_ptr<Run>& run, HistoryOutcome o
                         searchMetadata, searchArtifact, readArtifact))
             throw std::runtime_error("The public history rejected the run settlement.");
         return [this, run, report, outcome] {
+            publishRunDiagnostic(run->admission, outcome);
             fileReview_.remember(run->admission.runId, report);
             runs_.remove(run->admission.conversationId);
             load(selected_);

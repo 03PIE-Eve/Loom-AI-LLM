@@ -91,6 +91,7 @@ struct HistoryAdmission {
     QString taskId, runId, attemptId;
     bool replayed = false;
     QString conversationId;
+    QString diagnosticCode; // Issued only when a new Run is committed.
 };
 
 struct HistoryTurn {
@@ -125,6 +126,7 @@ struct ConversationStatistics {
 class ConversationDiagnostics final {
 public:
     QJsonDocument toJson() const;
+    QVector<QString> correlationCodes() const;
 
 private:
     friend class HistoryStore;
@@ -135,6 +137,7 @@ private:
         QString status, mode;
         bool inherited, retry, approvalRequested, approvalDenied, toolFailure;
         std::optional<ModelUsage> usage;
+        QString diagnosticCode;
     };
     QVector<Run> runs_;
     bool truncated_ = false;

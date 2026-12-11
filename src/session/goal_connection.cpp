@@ -172,6 +172,7 @@ void GoalConnection::advance(const std::shared_ptr<Flight>& flight, const Histor
         if (flight->stop.token().isCancellationRequested()) return HistoryLane::Delivered([this, flight] { release(flight); });
         const auto admitted = db->submitGoalRound(expected, flight->route.provider, flight->route.model, flight->route.endpoint, resume);
         return HistoryLane::Delivered([this, flight, admitted, objective = expected.objective] {
+            owner_.publishRunDiagnostic(admitted.admission);
             if (!canAdvance(flight)) {
                 finish(flight, admitted, HistoryOutcome::Cancelled, {}, {});
                 return;
@@ -210,7 +211,8 @@ void GoalConnection::finish(const std::shared_ptr<Flight>& flight, const History
         const bool committed = db->finishGoalRound(admitted.round, admitted.admission.attemptId, terminal,
             terminal == HistoryOutcome::Cancelled ? QString{} : message.left(8192), result.disposition, usage);
         const auto updated = db->goal(admitted.admission.conversationId);
-        return [this, flight, updated, committed, terminal, result] {
+        return [this, flight, updated, committed, terminal, result, admission = admitted.admission] {
+            if (committed) owner_.publishRunDiagnostic(admission, terminal);
             if (committed && terminal == HistoryOutcome::Completed && result.disposition == ports::GoalDisposition::Continue &&
                 updated && updated->id == flight->goalId && updated->revision == flight->revision &&
                 updated->status == HistoryGoalStatus::Ready && canAdvance(flight)) {
