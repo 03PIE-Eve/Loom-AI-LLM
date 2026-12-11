@@ -23,6 +23,7 @@
 class QCheckBox;
 class QComboBox;
 class QFrame;
+class QFileDialog;
 class QHBoxLayout;
 class QDialog;
 class QJsonDocument;
@@ -404,7 +405,11 @@ private:
     void updateWorkspaceReadArtifactActions();
     void updateWorkspaceReadArtifactSelection();
     void showReport(const Message& message, QWidget* owner = nullptr);
-    void showMarkdownReport(QString markdown, QWidget* owner);
+    void showMarkdownReport(QString markdown, QWidget* owner, const QString& run);
+    bool reportSourceCurrent(const QWidget* owner, const QString& run, const QString& markdown) const;
+    bool reportPreviewCurrent() const;
+    void closeReportPreview(QWidget* owner = nullptr);
+    void closeReportExportPicker();
     void openDeliverables();
     void updateDeliverables();
     void openDelegatedReviewCatalog(QPushButton* anchor);
@@ -495,6 +500,12 @@ private:
     QPushButton* delegatedReviewsButton_ = nullptr;
     QPushButton* deliverablesButton_ = nullptr;
     QPointer<QDialog> deliverablesDialog_;
+    struct ReportPreview {
+        QPointer<QDialog> dialog;
+        QPointer<QFileDialog> picker;
+        QString conversation, run, markdown;
+    };
+    std::optional<ReportPreview> reportPreview_;
     QPushButton* statisticsButton_ = nullptr;
     QDialog* statisticsDialog_ = nullptr;
     QPushButton* diagnosticsButton_ = nullptr;

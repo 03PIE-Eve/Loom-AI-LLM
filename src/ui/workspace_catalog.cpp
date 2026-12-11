@@ -180,6 +180,7 @@ void WorkbenchView::buildWorkspaceSelector(QVBoxLayout& layout, QWidget* sidebar
         closeHistorySearch();
         closeHistoryImage();
         if (selectedWorkspace_ != id || allWorkspaces_ != all) {
+            closeReportPreview();
             dismissWorkspaceReadArtifact();
             revokeHistoryAttachmentApproval(activeId_);
             updateControls();
@@ -503,6 +504,7 @@ void WorkbenchView::setCatalogFilter(const QString& title, bool archived)
     const bool archiveChanged = archivedSessions_->isChecked() != archived;
     if (title != sessionSearch_->text() || archiveChanged) sessionCatalogDirty_ = true;
     if (archiveChanged) {
+        closeReportPreview();
         closeHistorySearch();
         closeHistoryImage();
         dismissWorkspaceReadArtifact();
@@ -522,6 +524,7 @@ void WorkbenchView::setWorkspaces(const QVector<WorkspaceSummary>& groups, const
     const bool scopeChanged = selectedWorkspace_ != id || allWorkspaces_ != all;
     if (groups != workspaces_ || scopeChanged) sessionCatalogDirty_ = true;
     if (scopeChanged) {
+        closeReportPreview();
         closeHistorySearch();
         closeHistoryImage();
         dismissWorkspaceReadArtifact();
@@ -758,6 +761,7 @@ void WorkbenchView::updateDeliverables()
 
     const auto selected = list->currentItem() ? list->currentItem()->data(Qt::UserRole).toString() : QString{};
     QListWidgetItem* selection = nullptr;
+    const QSignalBlocker blockSelection(list);
     list->clear();
     for (const auto& message : messages_) {
         if (!isDeliverable(message)) continue;
@@ -767,9 +771,7 @@ void WorkbenchView::updateDeliverables()
         row->setData(Qt::UserRole, message.runId);
         if (message.runId == selected) selection = row;
     }
-    if (!selection && !selected.isEmpty()) {
-        if (auto* report = deliverablesDialog_->findChild<QDialog*>("loomAiReportPreview")) report->reject();
-    }
+    if (!selection && !selected.isEmpty()) closeReportPreview(deliverablesDialog_);
     list->setCurrentItem(selection ? selection : list->item(0));
 }
 
@@ -789,7 +791,7 @@ void WorkbenchView::openDeliverables()
     list->setAccessibleName(tr("会话交付物"));
     layout->addWidget(list, 1);
     auto* actions = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
-    auto* preview = actions->addButton(tr("预览或导出 Markdown…"), QDialogButtonBox::ActionRole);
+    auto* preview = actions->addButton(tr("预览或导出报告…"), QDialogButtonBox::ActionRole);
     preview->setObjectName(QStringLiteral("loomAiPreviewDeliverable"));
     auto* reveal = actions->addButton(tr("定位原轮次"), QDialogButtonBox::ActionRole);
     reveal->setObjectName(QStringLiteral("loomAiRevealDeliverable"));
@@ -809,6 +811,7 @@ void WorkbenchView::openDeliverables()
     };
     connect(preview, &QPushButton::clicked, dialog, openReport);
     connect(list, &QListWidget::itemActivated, dialog, openReport);
+    connect(list, &QListWidget::currentItemChanged, dialog, [this, dialog] { closeReportPreview(dialog); });
     connect(reveal, &QPushButton::clicked, dialog, [this, dialog, session, currentSelection] {
         const auto* message = currentSelection();
         if (!message) return;
