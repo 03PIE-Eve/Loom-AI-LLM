@@ -23,6 +23,7 @@
 #include "installed_read.hpp"
 
 #include <loom_ai/goal_control.hpp>
+#include <loom_ai/goal_workspace_search.hpp>
 #include <loom_ai/ports.hpp>
 #include <loom_ai/workspace_read_tool.hpp>
 #include <loom_ai/workspace_search_artifact.hpp>
@@ -1455,7 +1456,9 @@ int main(int argc, char** argv)
             const QStringList scheduledPhases{"scheduled-init", "scheduled-create", "scheduled-deliver", "scheduled-reopen",
                                               "recurring-create", "recurring-first", "recurring-second", "recurring-reopen"};
             const QStringList goalPhases{"goal-legacy", "goal-complete", "goal-crash", "goal-inspect", "goal-resume",
-                                         "goal-control-start", "goal-control-inspect", "goal-control-resume"};
+                                         "goal-control-start", "goal-control-inspect", "goal-control-resume",
+                                         "goal-workspace-search-approve", "goal-workspace-search-deny", "goal-workspace-search-revoke",
+                                         "goal-workspace-search-inspect", "goal-workspace-search-resume", "goal-workspace-search-move"};
             const QStringList compactionPhases{"auto-compaction-seed", "auto-compaction-reopen", "auto-compaction-reuse",
                                                "auto-compaction-cancel", "auto-compaction-incremental"};
             const QStringList titlePhases{"auto-title-seed", "auto-title-live", "auto-title-reopen"};
@@ -1948,6 +1951,27 @@ int main(int argc, char** argv)
                 exerciseInstalledFiles(host, files, root, input.evidence, phase == "reopen-files");
             host.close();
         } else if (phase == QStringLiteral("live-tool")) exerciseLiveTool(input, root);
+        else if (phase.startsWith("goal-workspace-search-")) {
+            const QDir trial(root);
+            InstalledHost host(input.runtime, trial.filePath("workspace"));
+            if (phase != "goal-workspace-search-inspect" && phase != "goal-workspace-search-resume") {
+                install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+                host.showChat();
+                waitForDirectOnly(host);
+                seedInstalledGoalWorkspaceSearch(host);
+                install(host, qEnvironmentVariable("LOOM_AI_TEST_FILES_PACKAGE"), QStringLiteral("org.loom.ai.tool.files"));
+                install(host, input.harnessPackage, harness);
+                host.configureEntry("loom.ai.harness", {{"journalDir", trial.filePath("journal")}});
+                install(host, input.agentPackage, agent);
+            } else host.showChat();
+            until([&] { return host.published<ports::GoalWorkspaceSearchModelPort>(ports::goalWorkspaceSearchModelKey) &&
+                                host.published<ports::GoalWorkspaceSearchRoundPort>(ports::goalWorkspaceSearchRoundKey) &&
+                                host.published<ports::WorkspaceSearchToolPort>(ports::workspaceSearchToolKey); },
+                  "the installed LLM, Agent, Harness and Files did not expose the goal search route");
+            exerciseInstalledGoalWorkspaceSearch(host, root, input.evidence, phase);
+            host.close();
+        }
         else if (phase.startsWith("goal-")) {
             const QDir trial(root);
             InstalledHost host(input.runtime, trial.filePath("workspace"));

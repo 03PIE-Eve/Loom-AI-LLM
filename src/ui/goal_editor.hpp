@@ -13,6 +13,7 @@ struct GoalPanelState {
     bool visible = false, canOpen = false;
     bool maySave = false, mayResume = false, mayPause = false, mayClear = false;
     bool modelControl = false;
+    QString workspaceSearchGeneration;
 };
 
 }

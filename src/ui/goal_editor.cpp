@@ -2,6 +2,7 @@
 #include "composer_menu.hpp"
 #include "workbench_view.hpp"
 #include <loom_ai/conversation_goal.hpp>
+#include <QCheckBox>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
@@ -53,6 +54,15 @@ void WorkbenchView::openGoal()
     destination->setText(info);
     layout->addWidget(destination);
 
+    const auto searchScope = goalWorkspaceSearchScope();
+    auto* search = new QCheckBox(dialog);
+    search->setObjectName("loomAiGoalWorkspaceSearch");
+    search->setVisible(!goalState_.workspaceSearchGeneration.isEmpty() && (goalState_.maySave || goalState_.mayResume) &&
+                       searchScope.workspaceId == goalState_.workspaceId && !searchScope.root.identity.isEmpty());
+    const auto directory = searchScope.relativeDirectory.isEmpty() ? tr("工作区根目录") : searchScope.relativeDirectory;
+    search->setText(tr("允许申请检索 %1").arg(directory));
+    layout->addWidget(search);
+
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
     auto* save = buttons->addButton(tr("保存并开始"), QDialogButtonBox::ActionRole);
     auto* resume = buttons->addButton(tr("恢复执行"), QDialogButtonBox::ActionRole);
@@ -75,10 +85,13 @@ void WorkbenchView::openGoal()
     connect(objective, &QPlainTextEdit::textChanged, dialog, validate);
     connect(rounds, qOverload<int>(&QSpinBox::valueChanged), dialog, validate);
     validate();
-    auto send = [this, dialog, objective, rounds, id = activeId_, state = goalState_, settings = modelSettings_](GoalAction action) {
+    auto send = [this, dialog, objective, rounds, search, searchScope, id = activeId_, state = goalState_, settings = modelSettings_](GoalAction action) {
         const auto text = objective->toPlainText().trimmed();
         const auto limit = rounds->value();
-        emit goalRequested(id, state.goalId, state.revision, action, text, limit, settings, state.modelControl, state.workspaceId);
+        const bool optedIn = search->isVisible() && search->isChecked() &&
+            (action == GoalAction::SaveAndRun || action == GoalAction::Resume);
+        emit goalRequested(id, state.goalId, state.revision, action, text, limit, settings, state.modelControl,
+                           state.workspaceId, optedIn ? std::optional{searchScope} : std::nullopt, state.workspaceSearchGeneration);
         dialog->accept();
     };
     connect(save, &QPushButton::clicked, dialog, [send] { send(GoalAction::SaveAndRun); });

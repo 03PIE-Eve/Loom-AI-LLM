@@ -208,8 +208,18 @@ bool WorkspaceSearchAdmission::verifyContinuation(const QString& tool, const QSt
 
 std::optional<WorkspaceSearchResult> WorkspaceSearchAdmission::result() const
 {
+    return literalResult(Stage::Replied);
+}
+
+std::optional<WorkspaceSearchResult> WorkspaceSearchAdmission::receiptedLiteral() const
+{
+    return literalResult(Stage::Receipted);
+}
+
+std::optional<WorkspaceSearchResult> WorkspaceSearchAdmission::literalResult(Stage required) const
+{
     const auto matches = std::get_if<WorkspaceMatches>(&matches_);
-    if (!current() || stage_ != Stage::Replied || !matches) return {};
+    if (!current() || stage_ != required || !matches) return {};
     return WorkspaceSearchResult{{action_.run, action_.local, action_.wire, action_.generation, action_.pattern}, scope_, *matches};
 }
 

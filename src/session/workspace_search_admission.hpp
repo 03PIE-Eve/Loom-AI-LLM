@@ -42,6 +42,7 @@ public:
     bool validResponse(const QJsonArray& calls) const;
     bool verifyContinuation(const QString& tool, const QString& wireId, const QString& body) const;
     std::optional<WorkspaceSearchResult> result() const;
+    std::optional<WorkspaceSearchResult> receiptedLiteral() const;
     std::optional<WorkspaceQuerySearchResult> queryResult() const;
     std::optional<ports::WorkspaceSearchArtifactKey> artifactKey() const;
     std::optional<RetainedWorkspaceRead> retainedRead() const;
@@ -100,6 +101,7 @@ private:
     void discard(const Action&, const QString& ticket);
     bool receiptMatches(const Action&, const QString& ticket, const QByteArray& scope) const;
     bool acceptBody(const QByteArray& body, const QByteArray& digest);
+    std::optional<WorkspaceSearchResult> literalResult(Stage required) const;
 
     ports::WorkspaceSearchScope scope_;
     std::function<bool()> current_, patternsCurrent_, readCurrent_;

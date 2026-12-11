@@ -1,7 +1,7 @@
 #pragma once
 #include "../context_scope.hpp"
 #include "../model_usage.hpp"
-#include <loom_ai/goal_control.hpp>
+#include <loom_ai/goal_workspace_search.hpp>
 #include <loom_ai/plan_review.hpp>
 #include <loom_ai/scheduled_workflow.hpp>
 #include <loom_ai/scheduled_workflow_calendar.hpp>
@@ -363,11 +363,24 @@ struct HistoryGoal {
     QString statusDetail;
 };
 
+struct HistoryGoalSearchSelection {
+    ports::WorkspaceSearchScope scope;
+    QString generation;
+};
+
 struct HistoryGoalAdmission {
     HistoryAdmission admission;
     ports::GoalRoundId round;
     QStringList previousReports;
     ports::GoalControlScope controlScope;
+    std::optional<ports::GoalWorkspaceSearchRequest> searchRequest;
+};
+
+struct HistoryGoalSearchResult {
+    ports::GoalWorkspaceSearchRequest request;
+    ports::WorkspaceSearchScope scope;
+    ports::GoalWorkspaceSearchReceipt receipt;
+    ports::WorkspaceMatches matches;
 };
 
 // Synchronous. Create, use and destroy on the controller's serial worker.
@@ -528,11 +541,17 @@ public:
     bool pauseGoal(const HistoryGoal& expected);
     bool clearGoal(const HistoryGoal& expected);
     HistoryGoalAdmission submitGoalRound(const HistoryGoal& expected, const QString& provider, const QString& model,
-                                         const QString& endpoint, bool resume = false);
+                                         const QString& endpoint, bool resume = false,
+                                         const std::optional<HistoryGoalSearchSelection>& search = {});
     std::optional<ports::GoalControlSnapshot> goalControlSnapshot(const ports::GoalControlScope&) const;
+    std::optional<ports::GoalControlSnapshot> goalWorkspaceSearchSnapshot(const ports::GoalWorkspaceSearchRequest&,
+                                                                       const ports::WorkspaceSearchScope&) const;
+    bool decideGoalWorkspaceSearch(const ports::GoalWorkspaceSearchRequest&, const ports::WorkspaceSearchScope&,
+                                   const ports::GoalWorkspaceSearchInvocation&, bool allow);
     bool finishGoalControlRound(const ports::GoalControlScope&, HistoryOutcome, const QString& text,
                                 ports::GoalDisposition, const ModelUsage& usage = {},
-                                const std::optional<ports::GoalControlCall>& pause = {});
+                                const std::optional<ports::GoalControlCall>& pause = {},
+                                const std::optional<HistoryGoalSearchResult>& search = {});
 
 private:
     void writeSummary(const HistorySummary& summary);

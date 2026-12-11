@@ -6,6 +6,7 @@
 #include <loom_ai/agent_context.hpp>
 #include <loom_ai/conversation_goal.hpp>
 #include <loom_ai/goal_control.hpp>
+#include <loom_ai/goal_workspace_search.hpp>
 #include <loom_ai/team_text.hpp>
 #include <loom_ai/reminder_proposal.hpp>
 #include <loom_ai/material_source.hpp>
@@ -54,6 +55,17 @@ public:
     bool resolveGoalControl(const ports::GoalControlCall&, const ports::GoalControlSnapshot&,
                             plugin_runtime::CancellationToken, ports::GoalControlReceipt&);
     bool matchesGoalControlReply(const ports::GoalControlScope&, const ports::GoalControlRoundResult&) const;
+    bool admitGoalWorkspaceSearch(ports::GoalWorkspaceSearchRequest, ModelConfig, ports::GoalControlSnapshot,
+                                  ports::WorkspaceSearchScope, QStringList previousReports, plugin_runtime::CancellationToken,
+                                  std::function<bool()> current);
+    ports::Task generateGoalWorkspaceSearch(ports::GoalWorkspaceSearchStep, plugin_runtime::CancellationToken,
+                                             std::shared_ptr<ports::GoalWorkspaceSearchStepReply>);
+    plugin_runtime::Result<ports::WorkspaceSearchAction> reserveGoalWorkspaceSearch(const ports::GoalWorkspaceSearchInvocation&,
+        const ports::GoalControlSnapshot&, plugin_runtime::CancellationToken);
+    bool settleGoalWorkspaceSearch(const ports::GoalWorkspaceSearchInvocation&, const ports::GoalControlSnapshot&,
+                                   const ports::ToolReply&, plugin_runtime::CancellationToken, ports::GoalWorkspaceSearchReceipt&);
+    bool matchesGoalWorkspaceSearchReply(const ports::GoalWorkspaceSearchRequest&, const ports::GoalWorkspaceSearchRoundResult&) const;
+    std::optional<HistoryGoalSearchResult> goalWorkspaceSearchResult(const ports::GoalWorkspaceSearchRequest&) const;
     bool admitUserQuestion(ports::UserQuestionScope, ModelRequest baseline, QJsonArray continuation,
                            plugin_runtime::CancellationToken);
     std::optional<HistoryUserQuestionWire> userQuestionWire(const QString& runId, const ports::UserQuestionBatch&) const;
@@ -132,6 +144,10 @@ public:
 
 private:
     friend class MaterialWorkflow;
+    bool freezeGoalControl(ports::GoalControlScope, ModelConfig, ports::GoalControlSnapshot, QStringList,
+                           plugin_runtime::CancellationToken, bool workspaceSearch);
+    ports::Task generateGoalStep(ports::GoalWorkspaceSearchStep, plugin_runtime::CancellationToken,
+                                 std::shared_ptr<ports::GoalWorkspaceSearchStepReply>, std::shared_ptr<ports::GoalControlStepReply>);
     ports::Task send(ports::ModelStep, ports::Delta, std::shared_ptr<ports::ModelReply>, std::shared_ptr<ports::PlanReply>);
     ports::Task runCurrentText(const QString& id, const QString& expectedPreset, QString instructions,
                                plugin_runtime::CancellationToken, ports::Delta, std::shared_ptr<ports::AgentReply>);

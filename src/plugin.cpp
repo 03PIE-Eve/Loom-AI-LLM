@@ -230,6 +230,19 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     const auto controlGoals = mountConnection<GoalControlRoundPort>(root, session, goalControlRoundKey, &SessionController::goalAgent,
         &loom_ai::GoalConnection::detachControl);
     if (!controlGoals.hasValue()) return controlGoals;
+    pr::Runtime goalSearchModel([session](pr::Context context) {
+        const std::shared_ptr<GoalWorkspaceSearchModelPort> gateway(session, &session->goalAgent());
+        const auto port = context.provide<GoalWorkspaceSearchModelPort>({goalWorkspaceSearchModelKey}, gateway);
+        return port.hasValue() ? pr::completedTask() : pr::failedTask(port.error());
+    }, {}, {pr::ServiceOutput::of<GoalWorkspaceSearchModelPort>({goalWorkspaceSearchModelKey})});
+    const auto goalSearchModelChild = root.inject(goalSearchModel);
+    if (!goalSearchModelChild.hasValue()) return pr::Result<void>::failure(goalSearchModelChild.error());
+    const auto goalSearch = mountConnection<GoalWorkspaceSearchRoundPort>(root, session, goalWorkspaceSearchRoundKey,
+        &SessionController::goalAgent, &loom_ai::GoalConnection::detachSearchRound);
+    if (!goalSearch.hasValue()) return goalSearch;
+    const auto goalSearchTool = mountConnection<WorkspaceSearchToolPort>(root, session, workspaceSearchToolKey,
+        &SessionController::goalAgent, &loom_ai::GoalConnection::detachSearchTool);
+    if (!goalSearchTool.hasValue()) return goalSearchTool;
     const auto schedules = mountConnection<ScheduledWorkflowPort>(root, session, scheduledWorkflowKey, &SessionController::scheduledWorkflows);
     if (!schedules.hasValue()) return schedules;
     const auto recurringSchedules = mountConnection<ScheduledWorkflowCalendarPort>(root, session, scheduledWorkflowCalendarKey,

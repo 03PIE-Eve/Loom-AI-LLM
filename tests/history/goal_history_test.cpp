@@ -1,6 +1,7 @@
 #include "history_store.hpp"
 #include "schema_fixture.hpp"
 #include "../../src/context_scope.hpp"
+#include <QCryptographicHash>
 #include <QDir>
 #include <QJsonObject>
 #include <QTemporaryDir>
@@ -323,6 +324,149 @@ void revokeAfterWorkspaceChanges()
           "A manually resumed unassigned conversation has no current goal scope");
 }
 
+HistoryGoalSearchResult admittedSearch(const HistoryGoalAdmission& admission, const HistoryGoalSearchSelection& selection)
+{
+    check(admission.searchRequest.has_value(), "Search authority was not returned with the admitted round");
+    const auto request = *admission.searchRequest;
+    const ports::GoalWorkspaceSearchInvocation invocation{{request.scope, 1, "provider-call", "literal needle"}, "step-1-action-1"};
+    const auto action = ports::goalWorkspaceSearchAction(request, invocation);
+    check(action.has_value(), "Could not construct the search action for the admitted round");
+    const ports::WorkspaceMatches matches{{{"selected/answer.txt", 2, "literal needle in approved excerpt", QByteArray(64, 'a')}}, 1, false};
+    const auto resultDigest = QCryptographicHash::hash(ports::workspaceSearchToolBody(matches), QCryptographicHash::Sha256).toHex();
+    return {request, selection.scope, {invocation, {*action, request.scopeSha256, resultDigest}}, matches};
+}
+
+void goalSearchDecisionAndSettlement()
+{
+    QTemporaryDir dir;
+    check(dir.isValid(), "Goal search test directory unavailable");
+    QString conversation, runId;
+    {
+        HistoryStore store(dir.path());
+        const auto workspace = store.createWorkspace("Goal search workspace");
+        const HistoryGoalSearchSelection selection{{workspace, {"C:/synthetic-root", "real-root-identity"}, "selected"}, "harness-generation-1"};
+        store.changeWorkspaceRoot(store.workspaces().front(), selection.scope.root.path, selection.scope.root.identity);
+        const auto initial = store.createGoal({}, "Search in this directory", 4, workspace);
+        conversation = initial.conversationId;
+        const auto admitted = store.submitGoalRound(initial, provider, model, endpoint, true, selection);
+        runId = admitted.round.runId;
+        const auto search = admittedSearch(admitted, selection);
+        const auto& request = search.request;
+        const auto& invocation = search.receipt.invocation;
+        const auto snapshot = store.goalWorkspaceSearchSnapshot(request, selection.scope);
+        check(snapshot && snapshot->objective == initial.objective && snapshot->roundLimit == initial.roundLimit,
+              "Search snapshot did not bind the admitted goal and directory");
+        auto forged = request;
+        forged.generation = "other-harness-generation";
+        check(!store.goalWorkspaceSearchSnapshot(forged, selection.scope) &&
+              !store.decideGoalWorkspaceSearch(forged, selection.scope, invocation, true), "A different Harness generation inherited search authority");
+        auto otherScope = selection.scope;
+        otherScope.relativeDirectory = "sibling";
+        check(!store.goalWorkspaceSearchSnapshot(request, otherScope) &&
+              !store.decideGoalWorkspaceSearch(request, otherScope, invocation, true), "A different directory inherited search authority");
+        rejected([&] { store.appendPublicEvent(runId, "false-approval", "goal_workspace_search_decision", "tampered"); },
+                 "Public events forged a goal search decision");
+        rejected([&] { store.appendPublicEvent(runId, "false-result", "goal_workspace_search_result", "tampered"); },
+                 "Public events forged a goal search result");
+
+        const auto finish = [&](const auto& result, const ModelUsage& usage = {}) {
+            return store.finishGoalControlRound(admitted.controlScope, HistoryOutcome::Completed, "Verified report",
+                                                GoalDisposition::Continue, usage, {}, result);
+        };
+        check(!finish(search), "A result bypassed the durable approval");
+        check(store.decideGoalWorkspaceSearch(request, selection.scope, invocation, true) &&
+              !store.decideGoalWorkspaceSearch(request, selection.scope, invocation, true) &&
+              !store.decideGoalWorkspaceSearch(request, selection.scope, invocation, false), "Approval was replayed or overwritten");
+        check(!finish(std::nullopt), "A goal with an approved search discarded its receipt");
+        auto mismatched = search;
+        mismatched.receipt.invocation.call.modelCallId = mismatched.receipt.receipt.action.wireCallId = "different-wire-call";
+        check(!finish(mismatched), "A different wire call used the approved receipt");
+        auto changedBody = search;
+        changedBody.matches.matches.front().excerpt += " forged";
+        check(!finish(changedBody), "Result body did not match the provider receipt digest");
+        auto outside = search;
+        outside.matches.matches.front().relativeFile = "sibling/answer.txt";
+        outside.receipt.receipt.resultSha256 = QCryptographicHash::hash(ports::workspaceSearchToolBody(outside.matches),
+                                                                       QCryptographicHash::Sha256).toHex();
+        check(!finish(outside), "A valid digest exposed hits outside the approved directory");
+        ModelUsage invalidUsage;
+        invalidUsage.reportedCalls = 1;
+        rejected([&] { finish(search, invalidUsage); }, "A search record escaped failed usage validation");
+        check(!store.workspaceSearchRecord(conversation, runId) && store.turns(conversation).back().status == "running",
+              "Rejected settlements changed history before a valid report");
+
+        const ports::GoalControlCall pause{admitted.controlScope, 2, "provider-pause", ports::GoalControlAction::ProposePause};
+        check(store.finishGoalControlRound(admitted.controlScope, HistoryOutcome::Completed, "Verified report",
+                                          GoalDisposition::Continue, {{8, 2, 10}, 3, 3}, pause, search),
+              "Verified search and pause did not commit with the report");
+        const auto record = store.workspaceSearchRecord(conversation, runId);
+        check(record && !record->artifact && record->metadata.contains("selected/answer.txt") &&
+              record->metadata.contains("provider-call") && !record->metadata.contains("synthetic-root") &&
+              !record->metadata.contains("approved excerpt") && store.goal(conversation)->statusDetail == "model_paused",
+              "Goal report did not retain exactly the original search index and pause");
+        const auto branch = store.branchFrom(runId);
+        check(!store.workspaceSearchRecord(branch, runId), "Branch read a source Run's search record");
+        for (const auto& event : store.eventsAfter(branch, 0))
+            check(!event.kind.startsWith("goal_workspace_search_"), "Branch inherited the original search authorization or result");
+
+        const auto resumed = store.submitGoalRound(*store.goal(conversation), provider, model, endpoint, true, selection);
+        const auto denied = admittedSearch(resumed, selection);
+        check(resumed.round.runId != runId && store.decideGoalWorkspaceSearch(denied.request, selection.scope, denied.receipt.invocation, false) &&
+              !store.decideGoalWorkspaceSearch(denied.request, selection.scope, denied.receipt.invocation, true) &&
+              !store.finishGoalControlRound(resumed.controlScope, HistoryOutcome::Completed, "Rejected report", GoalDisposition::Continue, {}, {}, denied) &&
+              store.finishGoalControlRound(resumed.controlScope, HistoryOutcome::Cancelled, {}, GoalDisposition::Continue),
+              "Denied search continued or reused the previous round's approval");
+    }
+    HistoryStore reopened(dir.path());
+    const auto record = reopened.workspaceSearchRecord(conversation, runId);
+    check(record && record->metadata.contains("provider-call") && reopened.turns(conversation).front().text == "Verified report" &&
+          reopened.turns(conversation).back().status == "cancelled", "Cold reopen lost the completed search or revived denied work");
+}
+
+void revokeAfterGoalSearchRootChanges()
+{
+    QTemporaryDir dir;
+    check(dir.isValid(), "Goal root test directory unavailable");
+    HistoryStore store(dir.path());
+    const auto workspace = store.createWorkspace("Root replacement workspace");
+    const HistoryGoalSearchSelection selection{{workspace, {"C:/root-a", "identity-a"}, "selected"}, "generation-a"};
+    store.changeWorkspaceRoot(store.workspaces().front(), selection.scope.root.path, selection.scope.root.identity);
+    const auto active = store.createGoal({}, "Authorized active search", 4, workspace);
+    const auto held = store.submitGoalRound(active, provider, model, endpoint, true, selection);
+    const auto heldSearch = admittedSearch(held, selection);
+    const auto ready = store.createGoal({}, "Authorized next search", 4, workspace);
+    const auto earlier = store.submitGoalRound(ready, provider, model, endpoint, true, selection);
+    check(complete(store, earlier, "Report without a tool", GoalDisposition::Continue), "Could not seed a ready scoped goal");
+    const auto plain = store.createGoal({}, "Unrelated text goal", 4, workspace);
+    const auto plainRound = run(store, plain, true);
+
+    const auto before = store.workspaces().front();
+    store.changeWorkspaceRoot(before, before.rootPath, before.rootIdentity);
+    auto staleUpdate = before;
+    staleUpdate.rootIdentity = "not-the-current-root";
+    rejected([&] { store.changeWorkspaceRoot(staleUpdate, "C:/root-b", "identity-b"); }, "Stale root change succeeded");
+    check(store.goalWorkspaceSearchSnapshot(heldSearch.request, selection.scope).has_value() &&
+          store.goal(ready.conversationId)->status == HistoryGoalStatus::Ready,
+          "Same-root or failed root update revoked the existing search scope");
+    rejected([&] { store.submitGoalRound(*store.goal(ready.conversationId), provider, model, endpoint); },
+             "Automatic continuation switched from search to an unconfirmed route");
+
+    check(store.decideGoalWorkspaceSearch(heldSearch.request, selection.scope, heldSearch.receipt.invocation, true),
+          "Could not seed an approved search before changing roots");
+    store.changeWorkspaceRoot(before, "C:/root-b", "identity-b");
+    store.changeWorkspaceRoot(store.workspaces().front(), before.rootPath, before.rootIdentity);
+    check(store.goal(active.conversationId)->statusDetail == "scope_changed" &&
+          store.goal(ready.conversationId)->statusDetail == "scope_changed" &&
+          store.turns(active.conversationId).back().status == "cancelled" &&
+          !store.goalWorkspaceSearchSnapshot(heldSearch.request, selection.scope) &&
+          !store.finishGoalControlRound(held.controlScope, HistoryOutcome::Completed, "Late result", GoalDisposition::Continue, {}, {}, heldSearch) &&
+          store.goalControlSnapshot(plainRound.controlScope).has_value(), "Replacing and restoring the root revived or over-revoked work");
+    const auto resumed = store.submitGoalRound(*store.goal(active.conversationId), provider, model, endpoint, true, selection);
+    check(resumed.round.runId != held.round.runId && resumed.searchRequest &&
+          store.goalWorkspaceSearchSnapshot(*resumed.searchRequest, selection.scope).has_value(),
+          "Explicit resume did not authorize search under the current root");
+}
+
 void recovery()
 {
     QTemporaryDir dir;
@@ -375,6 +519,8 @@ int main()
         revisionAndEndpointChanges();
         scopedPauseSettlement();
         revokeAfterWorkspaceChanges();
+        goalSearchDecisionAndSettlement();
+        revokeAfterGoalSearchRootChanges();
         recovery();
         return 0;
     } catch (const std::exception& error) {

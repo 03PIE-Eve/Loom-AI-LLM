@@ -111,7 +111,8 @@ bool sameTranscript(const QVector<Message>& previous, const QVector<Message>& ne
         const auto& b = next.at(i);
         if (a.kind != b.kind || a.text != b.text || a.detail != b.detail || a.runId != b.runId || a.retryTaskId != b.retryTaskId
             || a.workspaceReview != b.workspaceReview || a.workspaceSearch != b.workspaceSearch
-            || a.hasWorkspaceSearchArtifact != b.hasWorkspaceSearchArtifact || a.imageName != b.imageName
+            || a.hasWorkspaceSearchArtifact != b.hasWorkspaceSearchArtifact
+            || a.workspaceSearchRequiresLookup != b.workspaceSearchRequiresLookup || a.imageName != b.imageName
             || a.hasWorkspaceReadArtifact != b.hasWorkspaceReadArtifact
             || a.delegatedReviewChildId != b.delegatedReviewChildId || a.deliverable != b.deliverable
             || a.references.size() != b.references.size() || a.planSteps != b.planSteps || !(a.workflow == b.workflow)
@@ -1820,9 +1821,9 @@ TranscriptEntry WorkbenchView::addMessage(const Message& message, int index)
         auto* search = new QPushButton(tr("本轮工作区匹配"), body);
         search->setObjectName("loomAiOpenWorkspaceSearchResults");
         connect(search, &QPushButton::clicked, this, [this, metadata = message.workspaceSearch, conversation = activeId_,
-                   run = message.runId, hasArtifact = message.hasWorkspaceSearchArtifact] {
+                   run = message.runId, lookup = message.hasWorkspaceSearchArtifact || message.workspaceSearchRequiresLookup] {
             if (conversation != activeId_ || historyRequired_ || historyLoading_) return;
-            if (hasArtifact) emit workspaceSearchArtifactRequested(conversation, run);
+            if (lookup) emit workspaceSearchArtifactRequested(conversation, run);
             else showWorkspaceSearchArtifact(conversation, metadata, std::nullopt);
         });
         parts->addWidget(search);
