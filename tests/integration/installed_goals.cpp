@@ -6,6 +6,7 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
+#include <QFrame>
 #include <QKeyEvent>
 #include <QLabel>
 #include <QListWidget>
@@ -54,7 +55,7 @@ QDialog* openGoal(InstalledHost& host, bool viaCommand)
     return dialog;
 }
 
-void verifyScope(const InstalledHost& host, const QDialog& dialog)
+void verifyScope(const InstalledHost& host, const QDialog& dialog, bool modelPause = false)
 {
     const auto endpoint = qEnvironmentVariable("LOOM_AI_VLLM_ENDPOINT");
     const auto model = qEnvironmentVariable("LOOM_AI_VLLM_MODEL", "qwen35-4b");
@@ -63,6 +64,10 @@ void verifyScope(const InstalledHost& host, const QDialog& dialog)
         return label->text().contains(endpoint) && label->text().contains(model) && label->text().contains(QStringLiteral("报告"));
     });
     verify(!endpoint.isEmpty() && hasScope, "goal confirmation did not identify its model, endpoint and reports scope");
+    const auto hasModelPause = std::any_of(labels.cbegin(), labels.cend(), [](const auto* label) {
+        return label->text().contains(QStringLiteral("模型可以读取当前会话目标并提议暂停"));
+    });
+    verify(hasModelPause == modelPause, "goal confirmation did not reflect the model's expected pause authority");
     verify(control<QPushButton>(host, "loomAiGoal")->isVisible(), "goal entry disappeared during confirmation");
 }
 
@@ -150,4 +155,74 @@ void exerciseInstalledGoal(InstalledHost& host, const QString& trial, const QStr
     expectSettled(host, input, 3);
     latestReport(host);
     host.capture(output.filePath("goal-resumed.png"));
+}
+
+void exerciseInstalledGoalControl(InstalledHost& host, const QString& trial, const QString& evidence, const QString& phase)
+{
+    const QDir input(trial);
+    const QDir output(evidence);
+    const auto objective = fixtureText(input, "objective.txt");
+    auto* sessions = control<QTreeWidget>(host, "loomAiSessions");
+    until([&] { return sessions->topLevelItemCount() == 1; }, "goal control did not preserve a single conversation");
+    sessions->setCurrentItem(sessions->topLevelItem(0));
+    auto* goal = control<QPushButton>(host, "loomAiGoal");
+    until([&] { return goal->isVisible() && goal->isEnabled(); }, "goal control entry is unavailable");
+
+    const bool starts = phase == "goal-control-start";
+    if (starts) {
+        auto* dialog = openGoal(host, true);
+        verifyScope(host, *dialog, true);
+        control<QPlainTextEdit>(host, "loomAiGoalObjective")->setPlainText(objective);
+        control<QSpinBox>(host, "loomAiGoalBudget")->setValue(3);
+        auto* start = control<QPushButton>(host, "loomAiGoalStart");
+        verify(start->isVisible() && start->isEnabled(), "the selected goal authority could not be approved");
+        verify(dialog->grab().save(output.filePath("goal-control-authorize.png")), "could not capture goal control authorization");
+        start->click();
+        until([&] { return QFile::exists(input.filePath("goal-report-pending")); },
+              "the model did not ask for its final report after the pause receipt", 105000);
+        verify(goal->text().contains("1/3") && goal->toolTip().contains(QStringLiteral("正在执行目标")) &&
+               answersWith(host, fixtureText(input, "expected-first-report.txt")) == 0,
+               "a provisional model pause took effect before the report was received");
+        QFile confirmation(input.filePath("goal-running-confirmed"));
+        verify(confirmation.open(QIODevice::WriteOnly), "could not release the held goal report");
+        confirmation.close();
+    }
+
+    until([&] { return goal->text().contains("1/3") && goal->toolTip().contains(QStringLiteral("模型提议暂停")); },
+          "the goal did not pause after committing its first report", 110000);
+    const auto first = fixtureText(input, "first-report.txt");
+    until([&] { return answersWith(host, first) == 1; }, "the first goal report was not visible exactly once");
+    verify(control<QFrame>(host, "loomAiApproval")->isHidden(), "goal tools requested an out-of-scope workspace approval");
+    quietInterval();
+    latestReport(host);
+    if (starts) {
+        host.capture(output.filePath("goal-control-paused.png"));
+        return;
+    }
+
+    auto* dialog = openGoal(host, false);
+    verifyScope(host, *dialog, true);
+    auto* resume = control<QPushButton>(host, "loomAiGoalResume");
+    verify(resume->isVisible() && resume->isEnabled() &&
+           control<QPlainTextEdit>(host, "loomAiGoalObjective")->toPlainText() == objective,
+           "cold open did not restore the goal and the explicit resume action");
+    if (phase == "goal-control-inspect") {
+        verify(dialog->grab().save(output.filePath("goal-control-resume-confirm.png")), "could not capture the resume authorization");
+        quietInterval();
+        dialog->reject();
+        return;
+    }
+
+    resume->click();
+    until([&] { return goal->text().contains("2/3") && (goal->toolTip().contains(QStringLiteral("目标已完成")) ||
+                      goal->toolTip().contains(QStringLiteral("模型提议暂停"))); },
+          "the explicitly resumed goal did not settle with a report on its fresh round", 85000);
+    const auto second = fixtureText(input, "second-report.txt");
+    until([&] {
+        return first == second ? answersWith(host, first) == 2 : answersWith(host, first) == 1 && answersWith(host, second) == 1;
+    },
+          "the resumed goal did not display both reports in its original conversation");
+    quietInterval();
+    latestReport(host);
+    host.capture(output.filePath("goal-control-resumed.png"));
 }

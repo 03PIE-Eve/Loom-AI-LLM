@@ -227,14 +227,15 @@ bool hasModelCredential(const QUrl& endpoint)
                                              static_cast<int>(raw->CredentialBlobSize)));
 }
 
-ModelResult detail::streamVllm(const QUrl& endpoint, QByteArray body, const Cancelled& stopped, const TextDelta& delta)
+ModelResult detail::streamVllm(const QUrl& endpoint, QByteArray body, const Cancelled& stopped, const TextDelta& delta,
+                               bool strictToolCalls)
 {
     if (stopped && stopped()) return cancelledResult();
     if (!isLocalModelEndpoint(endpoint)) return errorMessage(QStringLiteral("The vLLM endpoint must use loopback."));
     Transfer transfer(RequestKind::Chat, std::move(body), stopped);
     const auto started = beginRequest(transfer, endpoint, endpoint, std::nullopt);
     if (started.status != ModelStatus::Completed) return started;
-    StreamDecoder stream(delta);
+    StreamDecoder stream(delta, strictToolCalls);
     while (!stream.finished()) {
         if (stopped && stopped()) return cancelledResult();
         QByteArray bytes;

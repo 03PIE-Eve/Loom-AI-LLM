@@ -45,6 +45,10 @@ void WorkbenchView::openGoal()
         if (!info.isEmpty()) info += QLatin1Char('\n');
         info += tr("%1\n%2\n发送目标和此版本由同一模型与端点生成的报告。启动后会在会话中继续执行，直到暂停、完成、受阻或用完轮数。")
                     .arg(goalState_.model, goalState_.endpoint);
+        if (goalState_.modelControl) {
+            info += QLatin1Char('\n');
+            info += tr("执行期间，模型可以读取当前会话目标并提议暂停。提议获准后，会先保存本轮报告，再暂停执行。");
+        }
     }
     destination->setText(info);
     layout->addWidget(destination);
@@ -74,7 +78,7 @@ void WorkbenchView::openGoal()
     auto send = [this, dialog, objective, rounds, id = activeId_, state = goalState_, settings = modelSettings_](GoalAction action) {
         const auto text = objective->toPlainText().trimmed();
         const auto limit = rounds->value();
-        emit goalRequested(id, state.goalId, state.revision, action, text, limit, settings);
+        emit goalRequested(id, state.goalId, state.revision, action, text, limit, settings, state.modelControl, state.workspaceId);
         dialog->accept();
     };
     connect(save, &QPushButton::clicked, dialog, [send] { send(GoalAction::SaveAndRun); });

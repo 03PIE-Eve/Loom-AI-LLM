@@ -22,6 +22,7 @@
 #include "installed_workspace_search.hpp"
 #include "installed_read.hpp"
 
+#include <loom_ai/goal_control.hpp>
 #include <loom_ai/ports.hpp>
 #include <loom_ai/workspace_read_tool.hpp>
 #include <loom_ai/workspace_search_artifact.hpp>
@@ -1453,7 +1454,8 @@ int main(int argc, char** argv)
             const QStringList workflowPhases{"live-workflow","workflow-deny","workflow-crash","workflow-unknown","workflow-retry"};
             const QStringList scheduledPhases{"scheduled-init", "scheduled-create", "scheduled-deliver", "scheduled-reopen",
                                               "recurring-create", "recurring-first", "recurring-second", "recurring-reopen"};
-            const QStringList goalPhases{"goal-legacy", "goal-complete", "goal-crash", "goal-inspect", "goal-resume"};
+            const QStringList goalPhases{"goal-legacy", "goal-complete", "goal-crash", "goal-inspect", "goal-resume",
+                                         "goal-control-start", "goal-control-inspect", "goal-control-resume"};
             const QStringList compactionPhases{"auto-compaction-seed", "auto-compaction-reopen", "auto-compaction-reuse",
                                                "auto-compaction-cancel", "auto-compaction-incremental"};
             const QStringList titlePhases{"auto-title-seed", "auto-title-live", "auto-title-reopen"};
@@ -1949,12 +1951,16 @@ int main(int argc, char** argv)
         else if (phase.startsWith("goal-")) {
             const QDir trial(root);
             InstalledHost host(input.runtime, trial.filePath("workspace"));
-            if (phase == "goal-complete" || phase == "goal-crash" || phase == "goal-legacy") {
+            const bool usesControl = phase.startsWith("goal-control-");
+            if (phase == "goal-complete" || phase == "goal-crash" || phase == "goal-legacy" || phase == "goal-control-start") {
                 install(host, input.llmPackage, llm);
                 host.configureHistory(prepareHistory(trial, "vllm"));
                 if (phase == "goal-legacy") install(host, qEnvironmentVariable("LOOM_AI_TEST_GOAL_PRIOR_AGENT"), agent);
                 host.showChat();
                 waitForDirectOnly(host);
+                verify(!host.published<ports::GoalRoundPort>(ports::goalRoundKey) &&
+                       !host.published<ports::GoalControlRoundPort>(ports::goalControlRoundKey),
+                       "standalone LLM or pre-goal Agent published a goal round executor");
                 seedInstalledGoal(host);
                 if (phase == "goal-legacy") {
                     host.close();
@@ -1962,8 +1968,18 @@ int main(int argc, char** argv)
                 }
                 install(host, input.agentPackage, agent);
             } else host.showChat();
-            waitForDirectOnly(host);
-            exerciseInstalledGoal(host, root, input.evidence, phase);
+            until([&] { return host.published<ports::GoalRoundPort>(ports::goalRoundKey); },
+                  "installed Agent did not publish the legacy goal round executor");
+            if (usesControl) {
+                until([&] { return host.published<ports::GoalControlModelPort>(ports::goalControlModelKey) &&
+                                    host.published<ports::GoalControlRoundPort>(ports::goalControlRoundKey); },
+                      "installed LLM and Agent did not connect the optional goal control ports");
+                exerciseInstalledGoalControl(host, root, input.evidence, phase);
+            } else {
+                verify(!host.published<ports::GoalControlRoundPort>(ports::goalControlRoundKey),
+                       "legacy work-round fixture requires an Agent without goal control");
+                exerciseInstalledGoal(host, root, input.evidence, phase);
+            }
             host.close();
         }
         else if (phase.startsWith("scheduled-")) exerciseScheduledWorkflow(input, root, phase);

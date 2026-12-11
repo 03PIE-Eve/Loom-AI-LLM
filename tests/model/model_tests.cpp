@@ -285,6 +285,35 @@ static bool sse()
     return true;
 }
 
+static bool goalControlSse()
+{
+    const QByteArray done = "data: [DONE]\n\n";
+    const auto event = [](const QByteArray& choice) { return "data: {\"choices\":[" + choice + "]}\n\n"; };
+    const auto finalText = event(R"({"delta":{"content":"report","tool_calls":null},"finish_reason":"stop"})");
+    detail::StreamDecoder report({}, true);
+    VERIFY(report.consume(finalText + done) && report.result().status == ModelStatus::Completed);
+    const auto toolStart = event(R"({"delta":{"tool_calls":[{"index":0,"id":"call-A/","type":"function","function":{"name":"propose_goal","arguments":" {\n"}}]}})");
+    const auto toolEnd = event(R"({"delta":{"tool_calls":[{"index":0,"id":"01","function":{"name":"_pause","arguments":" } "}}]},"finish_reason":"tool_calls"})");
+    detail::StreamDecoder tool({}, true);
+    VERIFY(tool.consume(toolStart + toolEnd + done) && tool.result().status == ModelStatus::Completed);
+    const auto rawCall = tool.result().toolCalls.first().toObject();
+    VERIFY(rawCall.value("id") == "call-A/01" && rawCall.value("function").toObject().value("arguments") == " {\n } ");
+
+    const auto malformed = event(R"({"delta":{"content":"report","tool_calls":{"index":0}},"finish_reason":"stop"})");
+    const auto missing = event(R"({"delta":{"content":"report"},"finish_reason":"tool_calls"})");
+    const auto badFragment = event(R"({"delta":{"tool_calls":[{"index":0,"id":64}]}})");
+    for (const auto& rejected : {malformed, missing, badFragment + toolStart + toolEnd, finalText + toolEnd}) {
+        detail::StreamDecoder strict({}, true);
+        strict.consume(rejected + done);
+        VERIFY(strict.result().status == ModelStatus::Failed && strict.result().toolCalls.isEmpty());
+    }
+    for (const auto& compatible : {malformed, missing}) {
+        detail::StreamDecoder legacy({});
+        VERIFY(legacy.consume(compatible + done) && legacy.result().status == ModelStatus::Completed);
+    }
+    return true;
+}
+
 static bool reminderTiming()
 {
     constexpr qint64 now = 1910000000000LL;
@@ -307,5 +336,5 @@ int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
     return direct() && permissions() && imagePermissions() && conversationTitles() && credentialScope() &&
-        independentCalls() && tools() && sse() && reminderTiming() ? 0 : 1;
+        independentCalls() && tools() && sse() && goalControlSse() && reminderTiming() ? 0 : 1;
 }

@@ -5,6 +5,7 @@
 #include "workspace_search_admission.hpp"
 #include <loom_ai/agent_context.hpp>
 #include <loom_ai/conversation_goal.hpp>
+#include <loom_ai/goal_control.hpp>
 #include <loom_ai/team_text.hpp>
 #include <loom_ai/reminder_proposal.hpp>
 #include <loom_ai/material_source.hpp>
@@ -46,6 +47,13 @@ public:
     bool admitGoal(ports::GoalRoundId id, ModelConfig config, QString objective, QStringList previousReports,
                    plugin_runtime::CancellationToken stop);
     bool matchesGoalReply(const ports::GoalRoundId&, const ports::GoalRoundReply&) const;
+    bool admitGoalControl(ports::GoalControlScope, ModelConfig, ports::GoalControlSnapshot, QStringList previousReports,
+                          plugin_runtime::CancellationToken);
+    ports::Task generateGoalControl(ports::GoalControlStep, plugin_runtime::CancellationToken,
+                                    std::shared_ptr<ports::GoalControlStepReply>);
+    bool resolveGoalControl(const ports::GoalControlCall&, const ports::GoalControlSnapshot&,
+                            plugin_runtime::CancellationToken, ports::GoalControlReceipt&);
+    bool matchesGoalControlReply(const ports::GoalControlScope&, const ports::GoalControlRoundResult&) const;
     bool admitUserQuestion(ports::UserQuestionScope, ModelRequest baseline, QJsonArray continuation,
                            plugin_runtime::CancellationToken);
     std::optional<HistoryUserQuestionWire> userQuestionWire(const QString& runId, const ports::UserQuestionBatch&) const;

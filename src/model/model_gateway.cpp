@@ -152,7 +152,7 @@ ModelResult replay(const ModelRequest& request, const Cancelled& stopped, const 
             return failure(QStringLiteral("离线重放需要已有的计划 JSON 示例。生成新计划请使用本机模型。"));
         return {ModelStatus::Completed, {}, last.content, {}};
     }
-    if (request.output == ModelOutput::GoalRound)
+    if (request.output == ModelOutput::GoalRound || request.output == ModelOutput::GoalControl)
         return failure(QStringLiteral("会话目标需要支持结构化输出的本机模型。"));
     if (request.output == ModelOutput::ReminderProposal)
         return failure(QStringLiteral("提醒管理需要支持结构化输出的本机模型。"));
@@ -455,19 +455,24 @@ ModelResult runModel(const ModelRequest& input, const Cancelled& stopped, const 
         payload.insert("chat_template_kwargs", QJsonObject{{"enable_thinking", false}});
         payload.insert("temperature", 0);
         payload.insert("max_tokens", 128);
-    } else if (request.output == ModelOutput::GoalRound) {
-        const QJsonObject disposition{{"type", "string"}, {"enum", QJsonArray{"continue", "complete", "blocked"}}};
-        const QJsonObject fields{{"report", QJsonObject{{"type", "string"}}}, {"disposition", disposition}};
-        const QJsonObject schema{{"type", "object"}, {"additionalProperties", false},
-            {"required", QJsonArray{"report", "disposition"}}, {"properties", fields}};
-        payload.insert("response_format", QJsonObject{{"type", "json_schema"},
-            {"json_schema", QJsonObject{{"name", "loom_goal_round"}, {"strict", true}, {"schema", schema}}}});
+    } else if (request.output == ModelOutput::GoalRound || request.output == ModelOutput::GoalControl) {
+        if (request.output == ModelOutput::GoalRound || request.tools.isEmpty()) {
+            const QJsonObject disposition{{"type", "string"}, {"enum", QJsonArray{"continue", "complete", "blocked"}}};
+            const QJsonObject fields{{"report", QJsonObject{{"type", "string"}}}, {"disposition", disposition}};
+            const QJsonObject schema{{"type", "object"}, {"additionalProperties", false},
+                {"required", QJsonArray{"report", "disposition"}}, {"properties", fields}};
+            payload.insert("response_format", QJsonObject{{"type", "json_schema"},
+                {"json_schema", QJsonObject{{"name", "loom_goal_round"}, {"strict", true}, {"schema", schema}}}});
+        }
+        if (request.output == ModelOutput::GoalControl)
+            payload.insert("chat_template_kwargs", QJsonObject{{"enable_thinking", false}});
         payload.insert("max_tokens", 2048);
     }
     const bool generatingTitle = request.output == ModelOutput::ConversationTitle;
     const bool structuredWorkflow = request.output == ModelOutput::WorkflowStage;
     auto result = detail::streamVllm(request.config.endpoint, QJsonDocument(payload).toJson(QJsonDocument::Compact),
-                                     stopped, generatingTitle || structuredWorkflow ? TextDelta{} : delta);
+                                     stopped, generatingTitle || structuredWorkflow ? TextDelta{} : delta,
+                                     request.output == ModelOutput::GoalControl);
     if (generatingTitle && !result.toolCalls.isEmpty()) return failure(QStringLiteral("模型未返回限定格式的标题。"));
     return result;
 }

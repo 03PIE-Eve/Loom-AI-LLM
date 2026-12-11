@@ -218,8 +218,18 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     if (!reviewFiles.hasValue()) return reviewFiles;
     const auto media = mountConnection<WorkspaceMediaPort>(root, session, workspaceMediaKey, &SessionController::fileMedia);
     if (!media.hasValue()) return media;
+    pr::Runtime goalControlModel([session](pr::Context context) {
+        const std::shared_ptr<GoalControlModelPort> gateway(session, &session->goalAgent());
+        const auto port = context.provide<GoalControlModelPort>({goalControlModelKey}, gateway);
+        return port.hasValue() ? pr::completedTask() : pr::failedTask(port.error());
+    }, {}, {pr::ServiceOutput::of<GoalControlModelPort>({goalControlModelKey})});
+    const auto goalControlModelChild = root.inject(goalControlModel);
+    if (!goalControlModelChild.hasValue()) return pr::Result<void>::failure(goalControlModelChild.error());
     const auto goals = mountConnection<GoalRoundPort>(root, session, goalRoundKey, &SessionController::goalAgent);
     if (!goals.hasValue()) return goals;
+    const auto controlGoals = mountConnection<GoalControlRoundPort>(root, session, goalControlRoundKey, &SessionController::goalAgent,
+        &loom_ai::GoalConnection::detachControl);
+    if (!controlGoals.hasValue()) return controlGoals;
     const auto schedules = mountConnection<ScheduledWorkflowPort>(root, session, scheduledWorkflowKey, &SessionController::scheduledWorkflows);
     if (!schedules.hasValue()) return schedules;
     const auto recurringSchedules = mountConnection<ScheduledWorkflowCalendarPort>(root, session, scheduledWorkflowCalendarKey,

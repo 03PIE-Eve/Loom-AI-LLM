@@ -19,7 +19,7 @@ struct WorkflowStagePrompt;
 }
 
 enum class ModelProvider { Replay, Vllm };
-enum class ModelOutput { Text, Plan, ContextSummary, GoalRound, ReminderProposal, ConversationTitle, WorkflowStage };
+enum class ModelOutput { Text, Plan, ContextSummary, GoalRound, GoalControl, ReminderProposal, ConversationTitle, WorkflowStage };
 
 struct ModelConfig {
     ModelProvider provider = ModelProvider::Replay;
