@@ -114,7 +114,8 @@ bool sameTranscript(const QVector<Message>& previous, const QVector<Message>& ne
             || a.hasWorkspaceSearchArtifact != b.hasWorkspaceSearchArtifact || a.imageName != b.imageName
             || a.hasWorkspaceReadArtifact != b.hasWorkspaceReadArtifact
             || a.delegatedReviewChildId != b.delegatedReviewChildId || a.deliverable != b.deliverable
-            || a.references.size() != b.references.size() || a.planSteps != b.planSteps || !(a.workflow == b.workflow)) return false;
+            || a.references.size() != b.references.size() || a.planSteps != b.planSteps || !(a.workflow == b.workflow)
+            || a.teamResults != b.teamResults) return false;
         for (int j = 0; j < a.references.size(); ++j) {
             if (a.references.at(j).label != b.references.at(j).label
                 || a.references.at(j).text != b.references.at(j).text
@@ -128,6 +129,39 @@ bool hasDelegatedReview(const Message& message)
 {
     return message.kind == Message::Kind::Assistant && !message.runId.isEmpty() &&
            !message.delegatedReviewChildId.isEmpty() && !message.text.trimmed().isEmpty();
+}
+
+bool hasTeamResults(const Message& message)
+{
+    return (message.kind == Message::Kind::Assistant || message.kind == Message::Kind::System) &&
+        !message.runId.isEmpty() && !message.teamResults.isEmpty();
+}
+
+QString teamRoleTitle(loom_ai::ports::TeamTextRole role)
+{
+    switch (role) {
+    case loom_ai::ports::TeamTextRole::Reviewer: return WorkbenchView::tr("文字审阅");
+    case loom_ai::ports::TeamTextRole::Summarizer: return WorkbenchView::tr("结构化摘要");
+    }
+    return {};
+}
+
+QString teamResultStatus(const QString& status)
+{
+    if (status == QStringLiteral("completed")) return WorkbenchView::tr("已完成");
+    if (status == QStringLiteral("failed")) return WorkbenchView::tr("失败");
+    if (status == QStringLiteral("cancelled")) return WorkbenchView::tr("已取消");
+    if (status == QStringLiteral("interrupted")) return WorkbenchView::tr("已中断");
+    return {};
+}
+
+QString teamResultError(const QString& error)
+{
+    if (error == QStringLiteral("refused")) return WorkbenchView::tr("模型拒绝了本次请求。");
+    if (error == QStringLiteral("unavailable")) return WorkbenchView::tr("模型服务不可用。");
+    if (error == QStringLiteral("invalid_reply")) return WorkbenchView::tr("模型回复未通过核验。");
+    if (error == QStringLiteral("model_failed")) return WorkbenchView::tr("模型调用失败。");
+    return {};
 }
 
 QImage decodeHistoryImage(const QByteArray& bytes)
@@ -695,9 +729,10 @@ void WorkbenchView::setTranscript(const QVector<Message>& messages, const QStrin
         if (reportPreview_ && !reportPreviewCurrent()) closeReportPreview();
         delegatedReviewsMenu_->close();
         if (pendingDelegatedReview_ && !delegatedReviewCurrent(pendingDelegatedReview_->conversation, pendingDelegatedReview_->run,
-                                                               pendingDelegatedReview_->childId))
+                                                               pendingDelegatedReview_->childId, pendingDelegatedReview_->teamRole))
             pendingDelegatedReview_.reset();
-        if (delegatedReview_ && !delegatedReviewCurrent(delegatedReview_->conversation, delegatedReview_->run, delegatedReview_->childId))
+        if (delegatedReview_ && !delegatedReviewCurrent(delegatedReview_->conversation, delegatedReview_->run,
+                                                       delegatedReview_->childId, delegatedReview_->teamRole))
             closeDelegatedReview();
         if (historyImage_ && !historyImageCurrent(historyImage_->conversation, historyImage_->run, historyImage_->name))
             closeHistoryImage();
@@ -1019,6 +1054,7 @@ void WorkbenchView::setHistoryLoading(bool loading)
         dismissWorkspaceReadArtifact();
         closeHistoryImage();
         delegatedReviewsMenu_->close();
+        if (pendingDelegatedReview_ && pendingDelegatedReview_->teamRole) pendingDelegatedReview_.reset();
     }
     historyLoading_ = loading;
     if (reportPreview_ && reportPreview_->dialog) {
@@ -1724,13 +1760,28 @@ TranscriptEntry WorkbenchView::addMessage(const Message& message, int index)
         parts->addWidget(disclose, 0, Qt::AlignLeft);
         parts->addWidget(detail);
     } else {
-        parts->addWidget(plainLabel(message.text, body));
+        auto* text = plainLabel(message.text, body);
+        parts->addWidget(text);
+        if (hasTeamResults(message)) entry = {message.runId, HistoryExcerpt::displayText(message.text), text, false};
         if (!message.retryTaskId.isEmpty()) {
             auto* retry = new QPushButton(tr("重试"), body);
             retry->setObjectName("loomAiRetry");
             connect(retry, &QPushButton::clicked, this, [this, id = message.retryTaskId] { emit retryRequested(id); });
             parts->addWidget(retry, 0, Qt::AlignLeft);
         }
+    }
+    if (hasTeamResults(message)) {
+        auto* actions = new QHBoxLayout;
+        for (const auto& result : message.teamResults) {
+            auto* role = new QPushButton(teamRoleTitle(result.role), body);
+            role->setObjectName(QStringLiteral("loomAiOpenTeamResult"));
+            connect(role, &QPushButton::clicked, this, [this, role, conversation = activeId_, run = message.runId, result] {
+                requestDelegatedReview(conversation, run, result.childId, role, result.role);
+            });
+            actions->addWidget(role);
+        }
+        actions->addStretch();
+        parts->addLayout(actions);
     }
     if (!message.workspaceReview.isEmpty()) {
         parts->addWidget(plainLabel(workspaceReviewSummary(message.workspaceReview), body));
@@ -1771,18 +1822,25 @@ TranscriptEntry WorkbenchView::addMessage(const Message& message, int index)
     return entry;
 }
 
-bool WorkbenchView::delegatedReviewCurrent(const QString& conversation, const QString& run, const QString& childId) const
+bool WorkbenchView::delegatedReviewCurrent(const QString& conversation, const QString& run, const QString& childId,
+                                           std::optional<loom_ai::ports::TeamTextRole> teamRole) const
 {
     return !historyRequired_ && !conversation.isEmpty() &&
            activeId_ == conversation && transcriptSession_ == conversation &&
            std::any_of(messages_.cbegin(), messages_.cend(), [&](const Message& message) {
-               return hasDelegatedReview(message) && message.runId == run && message.delegatedReviewChildId == childId;
+               if (message.runId != run) return false;
+               if (!teamRole) return hasDelegatedReview(message) && message.delegatedReviewChildId == childId;
+               return hasTeamResults(message) && message.teamResults.contains({childId, *teamRole});
            });
 }
 
 void WorkbenchView::updateDelegatedReviewActions()
 {
-    const int count = int(std::count_if(messages_.cbegin(), messages_.cend(), hasDelegatedReview));
+    int count = 0;
+    for (const auto& message : messages_) {
+        if (hasDelegatedReview(message)) ++count;
+        if (hasTeamResults(message)) count += int(message.teamResults.size());
+    }
     const bool available = !historyRequired_ && !historyLoading_ && !activeId_.isEmpty() &&
         transcriptSession_ == activeId_ && count > 0;
     const auto label = tr("子会话（%1）").arg(count);
@@ -1793,6 +1851,8 @@ void WorkbenchView::updateDelegatedReviewActions()
         delegatedReviewCatalogButton_->setEnabled(available);
     }
     for (auto* action : scroll_->findChildren<QPushButton*>(QStringLiteral("loomAiOpenDelegatedReview")))
+        action->setEnabled(available);
+    for (auto* action : scroll_->findChildren<QPushButton*>(QStringLiteral("loomAiOpenTeamResult")))
         action->setEnabled(available);
 }
 
@@ -1811,36 +1871,46 @@ void WorkbenchView::openDelegatedReviewCatalog(QPushButton* anchor)
 {
     if (historyLoading_ || !anchor->isVisible() || !anchor->isEnabled()) return;
     delegatedReviewsMenu_->clear();
-    for (const auto& message : messages_) {
-        if (!hasDelegatedReview(message)) continue;
-        auto title = delegatedReviewsMenu_->fontMetrics().elidedText(message.text.simplified(), Qt::ElideRight, 340);
+    const auto append = [this, anchor](QString title, const QString& run, const QString& childId,
+                                       std::optional<loom_ai::ports::TeamTextRole> teamRole = {}) {
+        title = delegatedReviewsMenu_->fontMetrics().elidedText(title, Qt::ElideRight, 340);
         title.replace('&', QStringLiteral("&&"));
         auto* action = delegatedReviewsMenu_->addAction(title);
-        if (delegatedReview_ && delegatedReview_->run == message.runId && delegatedReview_->childId == message.delegatedReviewChildId) {
+        if (delegatedReview_ && delegatedReview_->run == run && delegatedReview_->childId == childId &&
+            delegatedReview_->teamRole == teamRole) {
             action->setCheckable(true);
             action->setChecked(true);
         }
-        connect(action, &QAction::triggered, this, [this, conversation = activeId_, run = message.runId,
-                childId = message.delegatedReviewChildId, origin = QPointer<QPushButton>{anchor}] {
-            if (origin && origin->isVisible()) requestDelegatedReview(conversation, run, childId, origin);
+        connect(action, &QAction::triggered, this, [this, conversation = activeId_, run, childId, teamRole,
+                origin = QPointer<QPushButton>{anchor}] {
+            if (origin && origin->isVisible()) requestDelegatedReview(conversation, run, childId, origin, teamRole);
         });
+    };
+    for (const auto& message : messages_) {
+        if (hasDelegatedReview(message)) append(message.text.simplified(), message.runId, message.delegatedReviewChildId);
+        if (!hasTeamResults(message)) continue;
+        const auto parent = HistoryExcerpt::displayText(message.text).simplified();
+        for (const auto& result : message.teamResults)
+            append(tr("%1 · %2").arg(teamRoleTitle(result.role), parent), message.runId, result.childId, result.role);
     }
     if (!delegatedReviewsMenu_->isEmpty())
         delegatedReviewsMenu_->popup(anchor->mapToGlobal(QPoint(0, anchor->height())));
 }
 
-void WorkbenchView::requestDelegatedReview(const QString& conversation, const QString& run, const QString& childId, QWidget* origin)
+void WorkbenchView::requestDelegatedReview(const QString& conversation, const QString& run, const QString& childId,
+                                            QWidget* origin, std::optional<loom_ai::ports::TeamTextRole> teamRole)
 {
-    if (historyLoading_ || !delegatedReviewCurrent(conversation, run, childId)) return;
+    if (historyLoading_ || !delegatedReviewCurrent(conversation, run, childId, teamRole)) return;
     delegatedReviewsMenu_->close();
-    if (delegatedReview_ && delegatedReview_->run == run && delegatedReview_->childId == childId) {
+    if (delegatedReview_ && delegatedReview_->run == run && delegatedReview_->childId == childId &&
+        delegatedReview_->teamRole == teamRole) {
         pendingDelegatedReview_.reset();
         return;
     }
     closeReportPreview();
     const int parentScroll = delegatedReview_ ? delegatedReview_->parentScroll : scroll_->verticalScrollBar()->value();
     pendingDelegatedReview_ = DelegatedReviewSelection{conversation, run, childId,
-        origin == delegatedReviewCatalogButton_ ? nullptr : origin, parentScroll};
+        origin == delegatedReviewCatalogButton_ ? nullptr : origin, parentScroll, teamRole};
     emit delegatedReviewRequested(conversation, run, childId);
 }
 
@@ -1873,7 +1943,7 @@ void WorkbenchView::returnFromDelegatedReview()
     if (!delegatedReview_) return;
     const auto selection = *delegatedReview_;
     closeDelegatedReview();
-    if (!delegatedReviewCurrent(selection.conversation, selection.run, selection.childId)) return;
+    if (!delegatedReviewCurrent(selection.conversation, selection.run, selection.childId, selection.teamRole)) return;
 
     conversationStack_->layout()->activate();
     parentConversationPage_->layout()->activate();
@@ -1887,9 +1957,41 @@ void WorkbenchView::returnFromDelegatedReview()
 void WorkbenchView::showDelegatedReview(const QString& conversation, const QString& run, const QString& childId,
                                        const QString& prompt, const QString& report, const QString& model, bool copied)
 {
+    if (report.trimmed().isEmpty()) return;
+    showChildSession(conversation, run, childId, prompt, report, model, copied, {});
+}
+
+void WorkbenchView::showTeamResult(const QString& conversation, const QString& run, const QString& childId,
+                                  loom_ai::ports::TeamTextRole role, const QString& prompt, const QString& report,
+                                  const QString& model, const QString& status, const QString& error)
+{
+    const auto title = teamResultStatus(status);
+    const bool completed = status == QStringLiteral("completed");
+    const bool hasReport = !report.trimmed().isEmpty();
+    if (title.isEmpty() || completed != hasReport) {
+        rejectTeamResult(conversation, run, childId);
+        return;
+    }
+    showChildSession(conversation, run, childId, prompt, hasReport ? report : QString(), model, false,
+                     TeamResultState{role, title, teamResultError(error)});
+}
+
+void WorkbenchView::rejectTeamResult(const QString& conversation, const QString& run, const QString& childId)
+{
+    if (pendingDelegatedReview_ && pendingDelegatedReview_->teamRole &&
+        pendingDelegatedReview_->conversation == conversation && pendingDelegatedReview_->run == run &&
+        pendingDelegatedReview_->childId == childId) pendingDelegatedReview_.reset();
+}
+
+void WorkbenchView::showChildSession(const QString& conversation, const QString& run, const QString& childId,
+                                     const QString& prompt, const QString& report, const QString& model, bool copied,
+                                     const std::optional<TeamResultState>& team)
+{
+    std::optional<loom_ai::ports::TeamTextRole> teamRole;
+    if (team) teamRole = team->role;
     if (historyLoading_ || !pendingDelegatedReview_ || pendingDelegatedReview_->conversation != conversation ||
-        pendingDelegatedReview_->run != run || pendingDelegatedReview_->childId != childId ||
-        !delegatedReviewCurrent(conversation, run, childId) || prompt.trimmed().isEmpty() || report.trimmed().isEmpty()) return;
+        pendingDelegatedReview_->run != run || pendingDelegatedReview_->childId != childId || pendingDelegatedReview_->teamRole != teamRole ||
+        !delegatedReviewCurrent(conversation, run, childId, teamRole) || prompt.trimmed().isEmpty()) return;
 
     closeReportPreview();
     const auto previous = delegatedReviewPage_;
@@ -1897,8 +1999,8 @@ void WorkbenchView::showDelegatedReview(const QString& conversation, const QStri
     delegatedReviewPage_ = page;
     delegatedReview_ = std::move(pendingDelegatedReview_);
     pendingDelegatedReview_.reset();
-    page->setObjectName(QStringLiteral("loomAiDelegatedReview"));
-    page->setWindowTitle(tr("委派文字审阅"));
+    page->setObjectName(team ? QStringLiteral("loomAiTeamResult") : QStringLiteral("loomAiDelegatedReview"));
+    page->setWindowTitle(team ? teamRoleTitle(team->role) : tr("委派文字审阅"));
     page->setAccessibleName(page->windowTitle());
     auto* box = new QVBoxLayout(page);
     box->setContentsMargins(24, 14, 24, 14);
@@ -1926,25 +2028,45 @@ void WorkbenchView::showDelegatedReview(const QString& conversation, const QStri
     escape->setContext(Qt::WidgetWithChildrenShortcut);
     connect(escape, &QShortcut::activated, this, &WorkbenchView::returnFromDelegatedReview);
 
-    box->addWidget(plainLabel(tr("角色 · 文字审阅者    模型 · %1").arg(model.isEmpty() ? tr("未记录") : model), page));
+    const auto displayedModel = model.isEmpty() ? tr("未记录") : model;
+    const auto source = team ? tr("角色 · %1    模型 · %2").arg(teamRoleTitle(team->role), displayedModel)
+                             : tr("角色 · 文字审阅者    模型 · %1").arg(displayedModel);
+    box->addWidget(plainLabel(source, page));
+    if (team) {
+        auto* state = plainLabel(tr("状态 · %1").arg(team->status), page);
+        state->setObjectName(QStringLiteral("loomAiTeamResultStatus"));
+        box->addWidget(state);
+        if (!team->error.isEmpty()) {
+            auto* error = plainLabel(team->error, page);
+            error->setObjectName(QStringLiteral("loomAiTeamResultError"));
+            box->addWidget(error);
+        }
+    }
     if (copied) box->addWidget(plainLabel(tr("随分支复制的审阅记录"), page));
-    box->addWidget(plainLabel(tr("审阅任务"), page));
+    const auto inputTitle = team ? tr("原始提问") : tr("审阅任务");
+    box->addWidget(plainLabel(inputTitle, page));
     auto* input = new QPlainTextEdit(prompt, page);
-    input->setObjectName(QStringLiteral("loomAiDelegatedReviewPrompt"));
-    input->setAccessibleName(tr("审阅任务"));
+    input->setObjectName(team ? QStringLiteral("loomAiTeamResultPrompt") : QStringLiteral("loomAiDelegatedReviewPrompt"));
+    input->setAccessibleName(inputTitle);
     input->setReadOnly(true);
     input->setMaximumHeight(130);
     box->addWidget(input);
-    box->addWidget(plainLabel(tr("审阅结果"), page));
-    auto* result = new LocalMarkdownBrowser(page);
-    result->setObjectName(QStringLiteral("loomAiDelegatedReviewReport"));
-    result->setAccessibleName(tr("审阅结果"));
-    result->showMarkdown(report);
-    box->addWidget(result, 1);
-    auto* exportReport = new QPushButton(tr("预览或导出报告…"), page);
-    exportReport->setObjectName(QStringLiteral("loomAiExportDelegatedReview"));
-    connect(exportReport, &QPushButton::clicked, page, [this, page, report, run] { showMarkdownReport(report, page, run); });
-    box->addWidget(exportReport, 0, Qt::AlignRight);
+    if (report.isEmpty()) {
+        box->addWidget(plainLabel(tr("未保存结果正文"), page));
+        box->addStretch();
+    } else {
+        const auto resultTitle = team ? tr("角色结果") : tr("审阅结果");
+        box->addWidget(plainLabel(resultTitle, page));
+        auto* result = new LocalMarkdownBrowser(page);
+        result->setObjectName(team ? QStringLiteral("loomAiTeamResultReport") : QStringLiteral("loomAiDelegatedReviewReport"));
+        result->setAccessibleName(resultTitle);
+        result->showMarkdown(report);
+        box->addWidget(result, 1);
+        auto* exportReport = new QPushButton(tr("预览或导出报告…"), page);
+        exportReport->setObjectName(team ? QStringLiteral("loomAiExportTeamResult") : QStringLiteral("loomAiExportDelegatedReview"));
+        connect(exportReport, &QPushButton::clicked, page, [this, page, report, run] { showMarkdownReport(report, page, run); });
+        box->addWidget(exportReport, 0, Qt::AlignRight);
+    }
 
     ++scrollRevision_;
     conversationStack_->addWidget(page);
@@ -2154,7 +2276,7 @@ bool WorkbenchView::reportSourceCurrent(const QWidget* owner, const QString& run
     if (historyRequired_ || activeId_ != transcriptSession_) return false;
     if (delegatedReviewPage_) {
         return owner == delegatedReviewPage_ && delegatedReview_ && delegatedReview_->run == run &&
-            delegatedReviewCurrent(activeId_, run, delegatedReview_->childId);
+            delegatedReviewCurrent(activeId_, run, delegatedReview_->childId, delegatedReview_->teamRole);
     }
     if (owner != this && owner != deliverablesDialog_) return false;
     return std::any_of(messages_.cbegin(), messages_.cend(), [&](const Message& message) {

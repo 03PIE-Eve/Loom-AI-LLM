@@ -164,6 +164,7 @@ private:
     quint64 imagePreviewGeneration_ = 0;
     quint64 historyAttachmentRouteRevision_ = 0;
     quint64 readArtifactPreviewGeneration_ = 0;
+    quint64 teamResultRequest_ = 0;
     quint64 titlePolicyGeneration_ = 0;
     std::optional<SearchJump> jump_;
     QPointer<View> page_;

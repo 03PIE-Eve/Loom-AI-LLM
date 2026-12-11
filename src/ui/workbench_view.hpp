@@ -7,6 +7,7 @@
 #include "workflow_schedule_view.hpp"
 #include <loom_ai/agent_presets.hpp>
 #include <loom_ai/plan_review.hpp>
+#include <loom_ai/team_text.hpp>
 #include <loom_ai/workflow_template.hpp>
 #include "workspace_browser.hpp"
 #include "workspace_directory_reference.hpp"
@@ -119,6 +120,12 @@ struct WorkflowRunView {
     bool operator==(const WorkflowRunView& other) const;
 };
 
+struct TeamResultLink {
+    QString childId;
+    loom_ai::ports::TeamTextRole role;
+    bool operator==(const TeamResultLink& other) const { return childId == other.childId && role == other.role; }
+};
+
 struct Message {
     enum class Kind { User, Assistant, Tool, System };
 
@@ -137,6 +144,7 @@ struct Message {
     DeliverableKind deliverable = DeliverableKind::None;
     bool hasWorkspaceReadArtifact = false;
     std::optional<WorkflowRunView> workflow;
+    QVector<TeamResultLink> teamResults;
 };
 
 struct Approval {
@@ -209,6 +217,10 @@ public:
     bool historyImageApprovalCurrent(const QString& origin, const QString& submissionId) const;
     void showDelegatedReview(const QString& conversation, const QString& run, const QString& childId,
                              const QString& prompt, const QString& report, const QString& model, bool copied);
+    void showTeamResult(const QString& conversation, const QString& run, const QString& childId,
+                        loom_ai::ports::TeamTextRole role, const QString& prompt, const QString& report,
+                        const QString& model, const QString& status, const QString& error);
+    void rejectTeamResult(const QString& conversation, const QString& run, const QString& childId);
     void closeDelegatedReview();
     void closeDeliverables();
     void setConversationStatistics(const QString& conversation, const loom_ai::ConversationStatistics& statistics);
@@ -481,8 +493,17 @@ private:
     void openDelegatedReviewCatalog(QPushButton* anchor);
     void updateDelegatedReviewActions();
     void updateDelegatedReviewParentTitle();
-    void requestDelegatedReview(const QString& conversation, const QString& run, const QString& childId, QWidget* origin);
-    bool delegatedReviewCurrent(const QString& conversation, const QString& run, const QString& childId) const;
+    void requestDelegatedReview(const QString& conversation, const QString& run, const QString& childId, QWidget* origin,
+                                std::optional<loom_ai::ports::TeamTextRole> teamRole = {});
+    bool delegatedReviewCurrent(const QString& conversation, const QString& run, const QString& childId,
+                                std::optional<loom_ai::ports::TeamTextRole> teamRole) const;
+    struct TeamResultState {
+        loom_ai::ports::TeamTextRole role;
+        QString status, error;
+    };
+    void showChildSession(const QString& conversation, const QString& run, const QString& childId,
+                          const QString& prompt, const QString& report, const QString& model, bool copied,
+                          const std::optional<TeamResultState>& team);
     void retireDelegatedReviewPage(QWidget* page);
     void returnFromDelegatedReview();
     void removeWorkspaceBrowser();
@@ -582,6 +603,7 @@ private:
         QString conversation, run, childId;
         QPointer<QWidget> origin;
         int parentScroll = 0;
+        std::optional<loom_ai::ports::TeamTextRole> teamRole;
     };
     std::optional<DelegatedReviewSelection> delegatedReview_;
     std::optional<DelegatedReviewSelection> pendingDelegatedReview_;

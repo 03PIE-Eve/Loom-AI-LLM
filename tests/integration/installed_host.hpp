@@ -40,8 +40,9 @@ public:
 
     QString install(const QString& package, const QString& expectedModuleId);
     plugin_runtime::ui::ExtensionItem installed(const QString& moduleId) const;
+    bool hasExtension(const QString& moduleId) const;
     void setEnabled(const QString& moduleId, bool enabled);
-    void remove(const QString& moduleId);
+    void remove(const QString& moduleId, bool removeWorkspaceConfiguration = false);
     void configureHistory(const QString& directory);
     void configureEntry(const std::string& pluginId, const QJsonObject& settings);
     void publishIncompatibleAgent();

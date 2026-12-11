@@ -1757,6 +1757,91 @@ void delegatedReviewNavigation()
             "an explicit location in the same parent exits the active child first");
 }
 
+void teamResultNavigation()
+{
+    using Role = loom_ai::ports::TeamTextRole;
+    WorkbenchView view;
+    view.resize(980, 660);
+    view.show();
+    const QVector<SessionSummary> sessions{{"parent", "Original conversation"}, {"other", "Another conversation"}};
+    view.setSessions(sessions, "parent");
+    Message earlier{Message::Kind::Assistant, "Earlier answer"};
+    earlier.runId = "earlier";
+    Message partial{Message::Kind::Assistant, "Partial team report"};
+    partial.runId = "team-partial";
+    partial.teamResults = {{"review-partial", Role::Reviewer}, {"summary-partial", Role::Summarizer}};
+    Message failed{Message::Kind::System, "Team failed"};
+    failed.runId = "team-failed";
+    failed.teamResults = {{"review-failed", Role::Reviewer}, {"summary-failed", Role::Summarizer}};
+    view.setTranscript({earlier, partial, failed});
+    view.revealHistoryHit("parent", earlier.runId, true);
+    auto* outline = item<QComboBox>(view, "loomAiOutline");
+    QStringList opened;
+    QObject::connect(&view, &WorkbenchView::delegatedReviewRequested, &view,
+                    [&](const QString& conversation, const QString& run, const QString& child) {
+        require(conversation == "parent", "team result request escaped its original conversation");
+        opened.append(run + '/' + child);
+    });
+
+    const auto roleButtons = view.findChildren<QPushButton*>(QStringLiteral("loomAiOpenTeamResult"));
+    require(roleButtons.size() == 4, "terminal Assistant and System rows did not expose both roles");
+    roleButtons.at(0)->click();
+    require(opened == QStringList{"team-partial/review-partial"}, "original answer did not request its exact role");
+    view.showTeamResult("parent", "team-partial", "review-partial", Role::Reviewer, "Exact question", "**Saved review**",
+                        "fixture", "completed", {});
+    QPointer<QWidget> review = item<QWidget>(view, "loomAiTeamResult");
+    auto* input = item<QPlainTextEdit>(*review, "loomAiTeamResultPrompt");
+    require(!review->isWindow() && review->isVisible() && input->isReadOnly() && input->toPlainText() == "Exact question" &&
+            item<QTextBrowser>(*review, "loomAiTeamResultReport")->toPlainText() == "Saved review" &&
+            item<QLabel>(*review, "loomAiTeamResultStatus")->text().contains(QStringLiteral("已完成")),
+            "completed role was not rendered in its read-only child");
+
+    item<QPushButton>(*review, "loomAiChildSessionCatalogButton")->click();
+    auto* catalog = item<QMenu>(view, "loomAiDelegatedReviewCatalog");
+    require(catalog->actions().size() == 4 && catalog->actions().at(0)->isChecked(), "team roles missing from the child directory");
+    catalog->actions().at(1)->trigger();
+    require(opened.constLast() == "team-partial/summary-partial", "sibling points outside the original team Run");
+    view.showTeamResult("parent", "team-partial", "summary-partial", Role::Reviewer, "Wrong role", "Wrong report",
+                        "fixture", "completed", {});
+    view.rejectTeamResult("parent", "team-partial", "review-partial");
+    require(review->isVisible(), "mismatched role or unrelated rejection disturbed the selected report");
+    view.showTeamResult("parent", "team-partial", "summary-partial", Role::Summarizer, "Exact question", {},
+                        "fixture", "cancelled", {});
+    auto* summary = item<QWidget>(view, "loomAiTeamResult");
+    require(summary != review && item<QLabel>(*summary, "loomAiTeamResultStatus")->text().contains(QStringLiteral("已取消")) &&
+            !summary->findChild<QTextBrowser*>("loomAiTeamResultReport") && !summary->findChild<QPushButton*>("loomAiExportTeamResult"),
+            "cancelled sibling manufactured a report or did not show its own terminal state");
+    item<QPushButton>(*summary, "loomAiReturnFromDelegatedReview")->click();
+    require(outline->currentData().toString() == partial.runId, "return from sibling did not locate the original answer");
+
+    item<QPushButton>(view, "loomAiDelegatedReviews")->click();
+    catalog->actions().at(2)->trigger();
+    require(opened.constLast() == "team-failed/review-failed", "parent directory lost the all-failed team's identity");
+    view.setHistoryLoading(true);
+    view.setHistoryLoading(false);
+    view.showTeamResult("parent", "team-failed", "review-failed", Role::Reviewer, "Exact failed question", {},
+                        "fixture", "failed", "refused");
+    require(!view.findChild<QWidget*>("loomAiTeamResult"), "a pending lookup survived a history refresh");
+    item<QPushButton>(view, "loomAiDelegatedReviews")->click();
+    catalog->actions().at(2)->trigger();
+    view.showTeamResult("parent", "team-failed", "review-failed", Role::Reviewer, "Exact failed question", {},
+                        "fixture", "failed", "refused");
+    const auto* failedPage = item<QWidget>(view, "loomAiTeamResult");
+    require(item<QLabel>(*failedPage, "loomAiTeamResultStatus")->text().contains(QStringLiteral("失败")) &&
+            item<QLabel>(*failedPage, "loomAiTeamResultError")->text().contains(QStringLiteral("拒绝")),
+            "failed role lost its stored error category");
+    item<QPushButton>(*failedPage, "loomAiReturnFromDelegatedReview")->click();
+    require(outline->currentData().toString() == failed.runId, "return from a failed role did not locate its parent row");
+
+    item<QPushButton>(view, "loomAiDelegatedReviews")->click();
+    catalog->actions().at(0)->trigger();
+    view.setSessions(sessions, "other");
+    view.showTeamResult("parent", "team-partial", "review-partial", Role::Reviewer, "Exact question", "Late report",
+                        "fixture", "completed", {});
+    require(!view.findChild<QWidget*>("loomAiTeamResult") && !item<QPushButton>(view, "loomAiDelegatedReviews")->isVisible(),
+            "late team result remained accessible from another conversation");
+}
+
 void conversationDeliverablesFlow()
 {
     WorkbenchView view;
@@ -2364,6 +2449,7 @@ int main(int argc, char* argv[])
     workspaceDirectoryDraft();
     delegatedReviewScope();
     delegatedReviewNavigation();
+    teamResultNavigation();
     conversationDeliverablesFlow();
     conversationStatisticsFlow();
     conversationDiagnosticsFlow();
