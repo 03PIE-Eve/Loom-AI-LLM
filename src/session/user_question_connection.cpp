@@ -145,7 +145,7 @@ bool UserQuestionConnection::canAct(const HistoryUserQuestion& record) const
     return waiting(record.state) && inCurrentScope(record) && !busyFor(conversation) &&
         !owner_.runs_.contains(conversation) && !owner_.admitting_.contains(conversation) &&
         !owner_.goalAgent_.busyFor(conversation) && !owner_.planReviews_.busyFor(conversation) &&
-        !owner_.schedules_.busyFor(conversation) && !owner_.workflows_.busyFor(conversation);
+        !owner_.schedules_.busyFor(conversation) && !owner_.workflowBusyFor(conversation);
 }
 
 void UserQuestionConnection::render()

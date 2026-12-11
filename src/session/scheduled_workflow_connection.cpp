@@ -321,7 +321,7 @@ bool ScheduledWorkflowConnection::conversationBusy(const QString& conversation) 
     return owner_.runs_.contains(conversation) || owner_.admitting_.contains(conversation) ||
            owner_.goalAgent_.busyFor(conversation) || owner_.planReviews_.busyFor(conversation) ||
            owner_.userQuestions_.busyFor(conversation) || owner_.userQuestions_.waitingFor(conversation) ||
-           owner_.workflows_.busyFor(conversation) || busyFor(conversation);
+           owner_.workflowBusyFor(conversation) || busyFor(conversation);
 }
 
 void ScheduledWorkflowConnection::render()

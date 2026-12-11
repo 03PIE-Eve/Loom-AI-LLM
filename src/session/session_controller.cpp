@@ -204,6 +204,7 @@ SessionController::SessionController(QString directory, std::shared_ptr<ModelDis
       planReviews_(*this),
       userQuestions_(*this),
       workflows_(*this),
+      teamText_(*this),
       presets_(std::make_shared<PresetConnection>([this] { render(); })),
       scheduler_(std::make_shared<pr::qt::QtScheduler>(this))
 {
@@ -696,6 +697,7 @@ void SessionController::saveSettings(QString provider, QString model, QString en
     const bool imageRouteChanged = routeChanged || settings_.imageInputEnabled != images;
     if (routeChanged) {
         workflows_.interrupt();
+        teamText_.interrupt();
         if (page_) page_->invalidateWorkflowScheduleApproval();
     }
     if (imageRouteChanged || autoCompactContext != settings_.autoCompactContext) revokeHistoryAttachmentReferences();
@@ -804,7 +806,7 @@ void SessionController::load(const QString& id)
             const auto unpublished = [](const HistoryTurn& turn) {
                 return (turn.presetId == reviewedPlanPreset && turn.status == "completed" && turn.text.isEmpty()) ||
                     (turn.presetId == userQuestionPreset && (turn.status != "completed" || turn.text.isEmpty())) ||
-                    turn.presetId == workflowTemplatePreset;
+                    turn.presetId == workflowTemplatePreset || turn.presetId == teamTextPreset;
             };
             auto summaryTurns = turns;
             if (std::any_of(turns.cbegin(), turns.cend(), unpublished))
@@ -842,7 +844,7 @@ void SessionController::render()
     const bool goalBusy = goalAgent_.busyFor(selected_);
     const bool planReviewBusy = planReviews_.busyFor(selected_);
     const bool questionBusy = userQuestions_.busyFor(selected_);
-    const bool workflowBusy = workflows_.busyFor(selected_);
+    const bool workflowBusy = workflowBusyFor(selected_);
     summaries_.setRoute(settings_, open_ && historyReady_ && !stopping_ && !runs_.contains(selected_) &&
                         !admitting_.contains(selected_) && !goalBusy && !planReviewBusy && !questionBusy && !workflowBusy &&
                         !userQuestions_.waitingFor(selected_));
@@ -852,7 +854,7 @@ void SessionController::render()
     sessions.reserve(ordered.size());
     for (const auto& item : ordered)
         sessions.append({item.id, item.title, runs_.contains(item.id) || goalAgent_.busyFor(item.id) || planReviews_.busyFor(item.id) ||
-                        userQuestions_.busyFor(item.id) || workflows_.busyFor(item.id),
+                        userQuestions_.busyFor(item.id) || workflowBusyFor(item.id),
                          item.pinned, item.archived, item.workspaceId});
     QVector<ui::WorkspaceSummary> groups;
     HistoryWorkspace fileGroup;
@@ -888,7 +890,8 @@ void SessionController::render()
     const bool baseAgentAvailable = agent_.has_value() && !agentLifetime_.isCancellationRequested();
     const bool planReviewAvailable = planReviews_.available();
     const bool questionAvailable = userQuestions_.available();
-    page_->setAgentAvailable(baseAgentAvailable || planReviewAvailable || questionAvailable);
+    const bool teamAvailable = teamText_.available() && !filter_.archived;
+    page_->setAgentAvailable(baseAgentAvailable || planReviewAvailable || questionAvailable || teamAvailable);
     page_->setWorkspaceReadArtifactAvailable(!stopping_ && fileSearch_.readArtifactAvailable());
     QVector<ui::PresetChoice> choices;
     if (baseAgentAvailable) {
@@ -900,6 +903,7 @@ void SessionController::render()
     }
     if (planReviewAvailable) choices.append({QLatin1String(reviewedPlanPreset), tr("制定计划并审核"), false});
     if (questionAvailable) choices.append({QLatin1String(userQuestionPreset), tr("让 Agent 提问"), false});
+    if (teamAvailable) choices.append({QLatin1String(teamTextPreset), tr("审阅并生成摘要"), false});
     page_->setPresets(choices, selected_.isEmpty() ? draftPreset_ : selectedPreset_);
     page_->setWorkflowTemplates(workflows_.templates());
     auto run = runs_.value(selected_);
@@ -908,6 +912,7 @@ void SessionController::render()
     workflows_.decorate(transcript);
     page_->setTranscript(transcript, run ? run->draft : QString{});
     page_->setRunState(goalBusy || planReviewBusy || questionBusy || workflowBusy || bool(run) || bool(admitting) || schedules_.busyFor(selected_),
+        teamText_.cancelling(selected_) ||
         (admitting && admitting->preparingBudget && admitting->stop.token().isCancellationRequested()) ||
         (run && (run->stop.token().isCancellationRequested() ||
         (run->settling && run->review && run->review->stop.token().isCancellationRequested()))));
@@ -944,7 +949,14 @@ void SessionController::submit(const QString& text, const QString& path, bool up
     if (submissionId.isEmpty() || stopping_ || !open_ || !historyReady_ || text.trimmed().isEmpty() ||
         runs_.contains(before) || admitting_.contains(before) || goalAgent_.busyFor(before) || schedules_.busyFor(before) ||
         planReviews_.busyFor(before) || userQuestions_.busyFor(before) || userQuestions_.waitingFor(before) ||
-        workflows_.busyFor(before)) return reject();
+        workflowBusyFor(before)) return reject();
+    if (agentMode && presetId == teamTextPreset) {
+        if (image || !path.isEmpty() || upload || (page_ && (!page_->submittedDirectories(before, submissionId).isEmpty() ||
+            !page_->submittedReview(before, submissionId).workspace.isEmpty())))
+            return reject(tr("审阅与摘要只接收本轮文字，所选资料仍留在草稿中。"));
+        teamText_.start(text, submissionId);
+        return;
+    }
     const bool reviewedPlan = agentMode && presetId == reviewedPlanPreset;
     const bool question = agentMode && presetId == userQuestionPreset;
     if (reviewedPlan && (!planReviews_.available() || (!before.isEmpty() && filter_.archived)))
@@ -1106,11 +1118,12 @@ void SessionController::retry(const QString& taskId)
 {
     if (!open_ || !historyReady_ || stopping_ || runs_.contains(selected_) || admitting_.contains(selected_) ||
         goalAgent_.busyFor(selected_) || planReviews_.busyFor(selected_) || userQuestions_.busyFor(selected_) ||
-        userQuestions_.waitingFor(selected_) || workflows_.busyFor(selected_) || schedules_.busyFor(selected_)) return;
+        userQuestions_.waitingFor(selected_) || workflowBusyFor(selected_) || schedules_.busyFor(selected_)) return;
     auto existing = std::find_if(turns_.crbegin(), turns_.crend(), [&](const auto& t) { return t.taskId == taskId; });
     if (existing == turns_.crend() || existing->status == "completed" || existing->mode == "goal") return;
     const auto original = *existing;
-    if (original.presetId == ports::workspaceSearchPreset || original.presetId == workflowTemplatePreset) return;
+    if (original.presetId == ports::workspaceSearchPreset || original.presetId == workflowTemplatePreset ||
+        original.presetId == teamTextPreset) return;
     const bool reviewedPlan = original.presetId == reviewedPlanPreset;
     const bool question = original.presetId == userQuestionPreset;
     if (reviewedPlan && (!planReviews_.available() || filter_.archived)) {
@@ -1191,7 +1204,7 @@ void SessionController::admit(std::shared_ptr<Run> run, const QString& path, boo
     if (run->presetId == userQuestionPreset && !userQuestions_.current(run->questionGeneration))
         return rejectAdmission(before, run->input.requestKey, tr("询问插件已变更，草稿已保留。"));
     if (goalAgent_.busyFor(before) || schedules_.busyFor(before) || planReviews_.busyFor(before) ||
-        userQuestions_.busyFor(before) || userQuestions_.waitingFor(before) || workflows_.busyFor(before) ||
+        userQuestions_.busyFor(before) || userQuestions_.waitingFor(before) || workflowBusyFor(before) ||
         !historyAttachmentAdmissionCurrent(*run)) {
         if (page_ && retryTask.isEmpty()) page_->rejectSend(before, run->input.requestKey);
         return;
@@ -1678,7 +1691,7 @@ bool SessionController::startScheduledWorkflow(const HistoryScheduledWorkflowAdm
     const auto& id = launch.admission.conversationId;
     if (stopping_ || !schedules_.available(recurring) || launch.admission.replayed || launch.input.materials.size() != 1 ||
         runs_.contains(id) || admitting_.contains(id) || goalAgent_.busyFor(id) || planReviews_.busyFor(id) ||
-        userQuestions_.busyFor(id) || userQuestions_.waitingFor(id) || workflows_.busyFor(id)) return false;
+        userQuestions_.busyFor(id) || userQuestions_.waitingFor(id) || workflowBusyFor(id)) return false;
     auto run = std::make_shared<Run>();
     run->admission = launch.admission;
     run->input = launch.input;
@@ -1903,6 +1916,8 @@ void SessionController::cancelSelected()
     planReviews_.cancelFor(selected_);
     userQuestions_.stopFor(selected_);
     workflows_.cancelFor(selected_);
+    teamText_.cancelFor(selected_);
+    if (teamText_.busyFor(selected_)) render();
     goalAgent_.revoke(selected_);
     if (const auto pending = admitting_.value(selected_)) pending->stop.requestCancel();
     auto run = runs_.value(selected_);
@@ -2063,7 +2078,7 @@ void SessionController::poll()
         if (run->review && run->stop.token().isCancellationRequested()) run->review->stop.requestCancel();
         if (!run->settling && run->pending && run->pending->isReady()) finish(run);
     }
-    if (stopping_ && !closingLane_ && runs_.isEmpty() && admitting_.isEmpty() && !files_.busy() && !fileSearch_.busy() && !fileMedia_.busy() && !reminders_.busy() && !summaries_.busy() && !goalAgent_.busy() && !planReviews_.busy() && !userQuestions_.busy() && !workflows_.busy() && !schedules_.busy()) {
+    if (stopping_ && !closingLane_ && runs_.isEmpty() && admitting_.isEmpty() && !files_.busy() && !fileSearch_.busy() && !fileMedia_.busy() && !reminders_.busy() && !summaries_.busy() && !goalAgent_.busy() && !planReviews_.busy() && !userQuestions_.busy() && !workflows_.busy() && !teamText_.busy() && !schedules_.busy()) {
         closingLane_ = true;
         model_->shutdown().thenOn(scheduler_, [this](const pr::Result<void>& modelResult) {
             if (!modelResult.hasValue()) { stopped_.reject(modelResult.error()); return; }
@@ -2086,6 +2101,7 @@ ports::Task SessionController::stop()
     planReviews_.detach();
     userQuestions_.detach();
     workflows_.detach();
+    teamText_.detach();
     reminders_.stop();
     schedules_.stop();
     if (page_) {

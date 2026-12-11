@@ -12,6 +12,7 @@
 #include "installed_plan_review.hpp"
 #include "installed_user_question.hpp"
 #include "installed_workflow_template.hpp"
+#include "installed_team_text.hpp"
 #include "installed_skills.hpp"
 #include "installed_reminders.hpp"
 #include "installed_files.hpp"
@@ -119,6 +120,9 @@ void waitForAgentWithoutHarness(InstalledHost& host)
     QStringList independent{QStringLiteral("plan-review")};
     if (llmVersion >= QVersionNumber(0, 42, 0) && agentVersion >= QVersionNumber(0, 12, 0))
         independent.append(QStringLiteral("user-question"));
+    if (llmVersion >= QVersionNumber(0, 45, 0) && agentVersion >= QVersionNumber(0, 16, 0))
+        independent.append(QStringLiteral("team-text"));
+    independent.sort();
     until([&] {
         QStringList enabled;
         for (int i = 0; i < presets->count(); ++i)
@@ -1391,6 +1395,7 @@ void child(const QStringList& original, const QString& phase, const QString& dir
     }
     const bool liveModel = phase.startsWith("live") || phase == "workflow-retry" || phase == "workflow-template-resume" ||
                            phase == "workflow-template-schedule-create" || phase == "workflow-template-schedule-deliver" || phase == "scheduled-deliver" ||
+                           phase == "team-text-completed" ||
                            phase.startsWith("recurring-") ||
                            phase == "run-media-preview" || phase == "image-attach";
     const auto timeout = phase == "live-agent-workspace-query" ? 415000 :
@@ -1466,6 +1471,8 @@ int main(int argc, char** argv)
             const QStringList workflowTemplatePhases{"workflow-template-init", "workflow-template-start", "workflow-template-resume",
                 "workflow-template-cancel", "workflow-template-reopen", "workflow-template-standalone", "workflow-template-schedule-init",
                 "workflow-template-schedule-create", "workflow-template-schedule-deliver", "workflow-template-schedule-reopen"};
+            const QStringList teamTextPhases{"team-text-init", "team-text-completed", "team-text-failure", "team-text-cancel",
+                                             "team-text-reopen", "team-text-standalone"};
             const QStringList directoryReferencePhases{"directory-reference-init", "directory-reference-reopen",
                                                        "directory-reference-replaced-root"};
 #ifdef LOOM_AI_TEST_AGENT_CONTEXT
@@ -1485,6 +1492,7 @@ int main(int argc, char** argv)
                 catalogPhases.contains(live) || orderPhases.contains(live) || directoryReferencePhases.contains(live) ||
                 agentContextPhases.contains(live) || imageReusePhases.contains(live) || pdfPhases.contains(live) ||
                 diagnosticPhases.contains(live) || planReviewPhases.contains(live) || userQuestionPhases.contains(live) || workflowTemplatePhases.contains(live) ||
+                teamTextPhases.contains(live) ||
                 artifactPhases.contains(live) || workflowPhases.contains(live) || scheduledPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
@@ -1684,6 +1692,12 @@ int main(int argc, char** argv)
                 child(previous, "upgrade-seed", trial.path());
                 child(arguments, "upgrade-install", trial.path());
                 child(arguments, "upgrade-reopen", trial.path());
+                return 0;
+            }
+            if (teamTextPhases.contains(live)) {
+                const auto shared = qEnvironmentVariable("LOOM_AI_TEAM_TEXT_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated team text trial");
+                child(arguments, live, shared);
                 return 0;
             }
             if (live.startsWith("workflow-") || reminderPhases.contains(live) || scheduledPhases.contains(live)) {
@@ -2066,6 +2080,20 @@ int main(int argc, char** argv)
             }
             host.showChat();
             if (phase != "user-question-init") exerciseInstalledUserQuestion(host, phase, input.evidence);
+            host.close();
+        }
+        else if (phase.startsWith("team-text-")) {
+            const QDir trial(root);
+            InstalledHost host(input.runtime, trial.filePath("workspace"));
+            if (phase == "team-text-init") {
+                install(host, input.agentPackage, agent);
+                install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+                host.configureEntry("loom.ai.agent", {{"workflowDir", trial.filePath("agent-workflows")}});
+            }
+            if (phase == "team-text-reopen") host.setEnabled(agent, false);
+            host.showChat();
+            if (phase != "team-text-init") exerciseInstalledTeamText(host, phase, root, input.evidence);
             host.close();
         }
         else if (phase.startsWith("workflow-template-schedule-")) {

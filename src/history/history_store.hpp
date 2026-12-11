@@ -5,6 +5,7 @@
 #include <loom_ai/plan_review.hpp>
 #include <loom_ai/scheduled_workflow.hpp>
 #include <loom_ai/scheduled_workflow_calendar.hpp>
+#include <loom_ai/team_text.hpp>
 #include <loom_ai/user_question.hpp>
 #include <loom_ai/workflow_template.hpp>
 #include <loom_ai/workspace_read_artifact.hpp>
@@ -21,6 +22,8 @@
 #include <variant>
 
 namespace loom_ai {
+
+inline constexpr char teamTextPreset[] = "team-text";
 
 struct HistoryConversation {
     QString id, title;
@@ -433,6 +436,14 @@ public:
     bool finishWorkflowStage(const ports::WorkflowRunIdentity&, const QString& stageId, int attempt,
                              const QByteArray& payloadDigest, QJsonObject, const ModelUsage&,
                              const std::optional<HistoryWorkflowExecution>& = {});
+    HistoryAdmission submitTeamText(const QString& conversationId, const QString& requestKey, const QString& text,
+                                    const QString& summarySkillToken, const QString& provider, const QString& model,
+                                    const QString& endpoint, ports::TeamTextIdentity*, const QString& workspaceId = {});
+    bool claimTeamTextRole(const ports::TeamTextChild&);
+    bool settleTeamTextRole(const ports::TeamTextRoleResult&, const ModelUsage&);
+    bool finishTeamText(const ports::TeamTextIdentity&, const ports::TeamTextResult&);
+    bool interruptTeamText(const ports::TeamTextIdentity&);
+    bool teamTextCurrent(const ports::TeamTextIdentity&) const;
     QString templateScheduleScope(bool recurring = false) const;
     std::optional<HistoryTemplateSchedule> saveTemplateSchedule(const HistoryTemplateScheduleGrant&, qint64 nowUtcMs);
     QVector<HistoryTemplateSchedule> templateSchedules(const QString& conversation = {}) const;

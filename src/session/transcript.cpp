@@ -117,6 +117,7 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
             if (turn.mode == "agent" && !turn.runId.isEmpty() && !turn.text.trimmed().isEmpty()) {
                 if (turn.presetId == "plan" || turn.presetId == "plan-review") answer.deliverable = ui::DeliverableKind::Plan;
                 else if (turn.presetId == "material-workflow") answer.deliverable = ui::DeliverableKind::MaterialSummary;
+                else if (turn.presetId == teamTextPreset) answer.deliverable = ui::DeliverableKind::WorkflowReport;
             }
             answer.workspaceReview = workspaceReview;
             answer.delegatedReviewChildId = childByRun.value(turn.runId);
@@ -125,7 +126,8 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
             const auto status = turn.status == "cancelled" ? QObject::tr("已停止") :
                                 turn.status == "interrupted" ? QObject::tr("运行已中断") : QObject::tr("运行失败");
             const auto reason = turn.text.isEmpty() || turn.text == status ? status : status + "\n" + turn.text;
-            const bool freshScope = turn.mode == "goal" || turn.presetId == loom_ai::ports::workspaceSearchPreset;
+            const bool freshScope = turn.mode == "goal" || turn.presetId == loom_ai::ports::workspaceSearchPreset ||
+                turn.presetId == teamTextPreset;
             ui::Message end{ui::Message::Kind::System, reason, {}, {}, turn.runId, freshScope ? QString{} : turn.taskId};
             end.workspaceReview = workspaceReview;
             result.append(std::move(end));

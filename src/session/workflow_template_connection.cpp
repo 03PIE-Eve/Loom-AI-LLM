@@ -155,7 +155,7 @@ bool WorkflowTemplateConnection::canStartHere() const
 
 bool WorkflowTemplateConnection::conversationIdle(const QString& id) const
 {
-    return !active_.contains(id) && !owner_.runs_.contains(id) && !owner_.admitting_.contains(id) &&
+    return !owner_.workflowBusyFor(id) && !owner_.runs_.contains(id) && !owner_.admitting_.contains(id) &&
         !owner_.goalAgent_.busyFor(id) && !owner_.planReviews_.busyFor(id) && !owner_.userQuestions_.busyFor(id) &&
         !owner_.userQuestions_.waitingFor(id) && !owner_.schedules_.busyFor(id);
 }

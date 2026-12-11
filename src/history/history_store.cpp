@@ -19,6 +19,7 @@
 #include <sqlite3.h>
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <limits>
 #include <optional>
@@ -500,6 +501,43 @@ CREATE TRIGGER IF NOT EXISTS revoke_template_schedule_on_conversation_scope_v1
     END;
 )sql";
 
+constexpr const char* TeamTextSchema = R"sql(
+CREATE TABLE IF NOT EXISTS team_text_runs_v1(
+    run TEXT PRIMARY KEY NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    history_id TEXT NOT NULL, workspace TEXT NOT NULL, definition TEXT NOT NULL, summary_token TEXT NOT NULL,
+    input_digest BLOB NOT NULL CHECK(typeof(input_digest)='blob' AND length(input_digest)=64),
+    binding_digest BLOB NOT NULL CHECK(typeof(binding_digest)='blob' AND length(binding_digest)=64),
+    finalized INTEGER NOT NULL DEFAULT 0 CHECK(finalized IN (0,1)),
+    revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1))) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS team_text_roles_v1(
+    run TEXT NOT NULL REFERENCES team_text_runs_v1(run) ON DELETE CASCADE,
+    role TEXT NOT NULL CHECK(role IN ('reviewer','summarizer')),
+    child TEXT NOT NULL UNIQUE CHECK(length(child)=64),
+    status TEXT NOT NULL CHECK(status IN ('pending','reserved','completed','failed','cancelled','interrupted')),
+    error TEXT NOT NULL DEFAULT '' CHECK(error IN ('','refused','unavailable','model_failed','invalid_reply')),
+    text TEXT NOT NULL DEFAULT '',
+    outcome_digest BLOB NOT NULL DEFAULT X'' CHECK(typeof(outcome_digest)='blob' AND
+        (length(outcome_digest)=0 OR length(outcome_digest)=64)),
+    CHECK((status='completed' AND text<>'' AND error='') OR
+          (status='failed' AND text='' AND error<>'') OR
+          (status NOT IN ('completed','failed') AND text='' AND error='')),
+    PRIMARY KEY(run,role)) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS reject_team_text_retry_v1
+    BEFORE INSERT ON runs
+    WHEN EXISTS(SELECT 1 FROM tasks WHERE id=NEW.task AND preset='team-text')
+        AND EXISTS(SELECT 1 FROM runs WHERE task=NEW.task)
+    BEGIN
+        SELECT RAISE(ABORT,'Team text tasks require a fresh admission');
+    END;
+CREATE TRIGGER IF NOT EXISTS revoke_team_text_on_conversation_scope_v1
+    AFTER UPDATE OF workspace,archived ON conversations
+    WHEN NEW.workspace IS NOT OLD.workspace OR NEW.archived IS NOT OLD.archived
+    BEGIN
+        UPDATE team_text_runs_v1 SET revoked=1 WHERE finalized=0
+            AND run IN (SELECT id FROM runs WHERE conversation=NEW.id);
+    END;
+)sql";
+
 // A title job is scoped to this open history and never restarts after reopening it.
 // Invalidate even an explicit rename to the unchanged fallback, and workspace removal via ON DELETE SET NULL.
 constexpr const char* PendingTitleSchema = R"sql(
@@ -841,6 +879,8 @@ bool cancelRun(sqlite3* db, const QString& runId)
     return true;
 }
 
+void sealInterruptedTeamRuns(sqlite3* db, bool startup);
+
 } // namespace
 
 struct HistoryStore::Database {
@@ -902,7 +942,9 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
     execute(db, UserQuestionSchema);
     execute(db, WorkflowTemplateSchema);
     execute(db, TemplateScheduleSchema);
+    execute(db, TeamTextSchema);
     execute(db, PendingTitleSchema);
+    sealInterruptedTeamRuns(db, true);
     execute(db, "INSERT INTO events(run,kind,text) SELECT id,'interrupted','' FROM runs"
                 " WHERE status IN ('running','cancelling');"
                 "UPDATE runs SET status='interrupted' WHERE status IN ('running','cancelling');"
@@ -1761,20 +1803,26 @@ void HistoryStore::renameWorkspace(const QString& id, const QString& name)
 void HistoryStore::removeWorkspace(const QString& id)
 {
     auto* db = database_->handle;
+    Transaction transaction(db);
     Statement remove(db, "DELETE FROM workspaces WHERE id=?");
     remove.bind(1, id);
     remove.next();
     require(sqlite3_changes(db) == 1, "Unknown workspace");
+    sealInterruptedTeamRuns(db, false);
+    transaction.commit();
 }
 
 void HistoryStore::moveConversation(const QString& id, const QString& workspaceId)
 {
     auto* db = database_->handle;
+    Transaction transaction(db);
     Statement update(db, "UPDATE conversations SET workspace=NULLIF(?, '') WHERE id=?");
     update.bind(1, workspaceId);
     update.bind(2, id);
     update.next();
     require(sqlite3_changes(db) == 1, "Unknown conversation");
+    sealInterruptedTeamRuns(db, false);
+    transaction.commit();
 }
 
 QString HistoryStore::createConversation(const QString& title, const QString& workspaceId)
@@ -1942,6 +1990,7 @@ void HistoryStore::setArchived(const QString& id, bool archived)
         pause.bind(1, id);
         pause.next();
     }
+    sealInterruptedTeamRuns(db, false);
     transaction.commit();
 }
 
@@ -1960,9 +2009,9 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
     auto* db = database_->handle;
     Transaction transaction(db);
     Statement source(db, R"sql(SELECT r.conversation,r.rowid,c.title,
-        CASE WHEN t.preset='workflow-template' THEN c.preferred_preset ELSE t.preset END,c.workspace FROM runs r
+        CASE WHEN t.preset IN ('workflow-template','team-text') THEN c.preferred_preset ELSE t.preset END,c.workspace FROM runs r
         JOIN conversations c ON c.id=r.conversation JOIN tasks t ON t.id=r.task WHERE r.id=? AND r.status='completed'
-        AND (t.preset NOT IN ('plan-review','user-question','workflow-template') OR r.text<>''))sql");
+        AND (t.preset NOT IN ('plan-review','user-question','workflow-template','team-text') OR r.text<>''))sql");
     source.bind(1, completedRunId);
     require(source.next(), "A branch requires a completed turn");
     const auto sourceId = source.string(0);
@@ -1977,7 +2026,7 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
 
     Statement prefix(db, R"sql(SELECT r.id,r.task FROM runs r JOIN tasks t ON t.id=r.task
         WHERE r.conversation=? AND r.rowid<=? AND (t.preset<>'plan-review' OR r.status<>'completed' OR r.text<>'')
-        AND (t.preset NOT IN ('user-question','workflow-template') OR (r.status='completed' AND r.text<>''))
+        AND (t.preset NOT IN ('user-question','workflow-template','team-text') OR (r.status='completed' AND r.text<>''))
         ORDER BY r.rowid)sql");
     prefix.bind(1, sourceId);
     prefix.bind(2, through);
@@ -2060,7 +2109,7 @@ std::optional<QVector<ContextSummaryTurn>> contextTextTurns(const QVector<Histor
     }
     QVector<ContextSummaryTurn> turns;
     for (const auto& turn : history) {
-        if (turn.status != "completed" || turn.mode == "goal" || turn.presetId == "workflow-template" ||
+        if (turn.status != "completed" || turn.mode == "goal" || turn.presetId == "workflow-template" || turn.presetId == teamTextPreset ||
             ((turn.presetId == "plan-review" || turn.presetId == "user-question") && turn.text.isEmpty())) continue;
         if (turn.mode != "direct" || turn.provider != input.provider || turn.model != input.model ||
             turn.endpoint != input.endpoint ||
@@ -2083,6 +2132,7 @@ HistoryAdmission HistoryStore::submit(const HistorySubmission& input, const std:
     require(!input.requestKey.isEmpty() && !input.prompt.trimmed().isEmpty(), "Missing request key or prompt");
     require(input.mode != "goal", "Goal rounds require a current conversation goal");
     require(input.presetId != "workflow-template", "Workflow templates require scoped admission");
+    require(input.presetId != teamTextPreset, "Team text requires scoped admission");
     require(input.presetId.isEmpty() || input.mode == "agent", "Only Agent tasks select a preset");
     if (input.image) {
         const auto& image = *input.image;
@@ -2149,7 +2199,8 @@ HistoryAdmission HistoryStore::retry(const QString& taskId, const QString& reque
     auto* db = database_->handle;
     Transaction transaction(db);
     Statement task(db, R"sql(SELECT t.conversation,i.sha256,t.model,t.endpoint FROM tasks t
-        LEFT JOIN task_image_snapshots_v1 i ON i.task=t.id WHERE t.id=? AND t.mode<>'goal' AND t.preset<>'workflow-template')sql");
+        LEFT JOIN task_image_snapshots_v1 i ON i.task=t.id WHERE t.id=? AND t.mode<>'goal'
+        AND t.preset NOT IN ('workflow-template','team-text'))sql");
     task.bind(1, taskId);
     require(task.next(), "Unknown task");
     const auto conversation = task.string(0);
@@ -2254,6 +2305,211 @@ void writeRunUsage(sqlite3* db, const QString& run, const ModelUsage& usage, boo
     }
 }
 
+using TeamRole = ports::TeamTextRole;
+using TeamStatus = ports::TeamTextRoleStatus;
+using TeamError = ports::TeamTextRoleError;
+
+constexpr std::array<TeamRole, 2> teamRoles{TeamRole::Reviewer, TeamRole::Summarizer};
+
+QString teamStatus(TeamStatus status)
+{
+    switch (status) {
+    case TeamStatus::Completed: return QStringLiteral("completed");
+    case TeamStatus::Failed: return QStringLiteral("failed");
+    case TeamStatus::Cancelled: return QStringLiteral("cancelled");
+    }
+    return {};
+}
+
+QString teamError(TeamError error)
+{
+    switch (error) {
+    case TeamError::None: return {};
+    case TeamError::Refused: return QStringLiteral("refused");
+    case TeamError::Unavailable: return QStringLiteral("unavailable");
+    case TeamError::ModelFailed: return QStringLiteral("model_failed");
+    case TeamError::InvalidReply: return QStringLiteral("invalid_reply");
+    }
+    return {};
+}
+
+bool validTeamOutcome(const ports::TeamTextRoleResult& outcome)
+{
+    if (!ports::validTeamTextChild(outcome.child)) return false;
+    switch (outcome.status) {
+    case TeamStatus::Completed:
+        return outcome.error == TeamError::None &&
+            ports::validTeamTextModelReply(outcome.child, {outcome.child, outcome.text});
+    case TeamStatus::Failed: return !teamError(outcome.error).isEmpty() && outcome.text.isEmpty();
+    case TeamStatus::Cancelled: return outcome.error == TeamError::None && outcome.text.isEmpty();
+    }
+    return false;
+}
+
+struct StoredTeamRun {
+    ports::TeamTextIdentity identity;
+    QString attempt, publicStatus;
+    bool finalized, revoked, workspaceCurrent;
+};
+
+std::optional<StoredTeamRun> readTeamRun(sqlite3* db, const QString& run)
+{
+    Statement row(db, R"sql(SELECT x.history_id,r.conversation,x.workspace,r.task,r.id,x.definition,x.summary_token,
+        x.input_digest,x.binding_digest,r.attempt,r.status,x.finalized,x.revoked,c.archived,ifnull(c.workspace,''),
+        t.prompt,t.provider,t.model,t.endpoint
+        FROM team_text_runs_v1 x JOIN runs r ON r.id=x.run JOIN tasks t ON t.id=r.task AND t.conversation=r.conversation
+        JOIN conversations c ON c.id=r.conversation WHERE x.run=? AND t.mode='agent' AND t.preset='team-text')sql");
+    row.bind(1, run);
+    if (!row.next()) return {};
+    ports::TeamTextIdentity identity{{row.string(0), row.string(1), row.string(2), row.string(3), row.string(4)},
+        row.string(5), row.string(6), row.bytes(7), row.bytes(8)};
+    if (!ports::validTeamTextIdentity(identity) || ports::teamTextInputDigest(row.string(15)) != identity.inputSha256 ||
+        ports::teamTextModelBindingDigest(identity, row.string(16), row.string(17), row.string(18)) != identity.modelBindingSha256)
+        return {};
+    const bool scopeCurrent = row.number(13) == 0 && row.string(14) == identity.owner.workspaceId;
+    return StoredTeamRun{std::move(identity), row.string(9), row.string(10), row.number(11) != 0, row.number(12) != 0, scopeCurrent};
+}
+
+bool ownsTeamRun(const StoredTeamRun& saved, const ports::TeamTextIdentity& expected, const QString& history)
+{
+    return !saved.finalized && expected.owner.historyId == history && ports::sameTeamTextIdentity(saved.identity, expected);
+}
+
+bool liveTeamScope(const StoredTeamRun& saved)
+{
+    return !saved.revoked && saved.workspaceCurrent;
+}
+
+struct StoredTeamRole {
+    QString child, status, error, text;
+};
+
+using TeamRoles = std::array<StoredTeamRole, 2>;
+
+bool settledTeamRole(const StoredTeamRole& role)
+{
+    return role.status != "pending" && role.status != "reserved";
+}
+
+QByteArray teamRoleOutcomeDigest(const StoredTeamRole& role)
+{
+    return digest(QJsonDocument(QJsonArray{QStringLiteral("loom.ai.team-text-role-outcome/v1"), role.child,
+        role.status, role.error, role.text}).toJson(QJsonDocument::Compact));
+}
+
+std::optional<TeamRoles> readTeamRoles(sqlite3* db, const ports::TeamTextIdentity& identity)
+{
+    Statement list(db, R"sql(SELECT role,child,status,error,text,outcome_digest FROM team_text_roles_v1
+        WHERE run=? ORDER BY CASE role WHEN 'reviewer' THEN 0 ELSE 1 END)sql");
+    list.bind(1, identity.owner.runId);
+    TeamRoles result;
+    for (std::size_t i = 0; i < teamRoles.size(); ++i) {
+        if (!list.next() || list.string(0) != ports::teamTextRoleId(teamRoles[i]) ||
+            list.string(1) != ports::teamTextChildId(identity, teamRoles[i])) return {};
+        StoredTeamRole role{list.string(1), list.string(2), list.string(3), list.string(4)};
+        const auto savedDigest = list.bytes(5);
+        if (settledTeamRole(role) ? savedDigest != teamRoleOutcomeDigest(role) : !savedDigest.isEmpty()) return {};
+        result[i] = std::move(role);
+    }
+    return result;
+}
+
+bool saveTeamRole(sqlite3* db, const QString& run, TeamRole role, const QString& previous, const StoredTeamRole& value)
+{
+    Statement save(db, R"sql(UPDATE team_text_roles_v1 SET status=?,error=?,text=?,outcome_digest=?
+        WHERE run=? AND role=? AND child=? AND status=?)sql");
+    save.bind(1, value.status);
+    save.bind(2, value.error);
+    save.bind(3, value.text);
+    save.bind(4, teamRoleOutcomeDigest(value));
+    save.bind(5, run);
+    save.bind(6, ports::teamTextRoleId(role));
+    save.bind(7, value.child);
+    save.bind(8, previous);
+    save.next();
+    return sqlite3_changes(db) == 1;
+}
+
+QString teamRoleReport(const StoredTeamRole& role)
+{
+    if (role.status == "completed") return role.text;
+    if (role.status == "cancelled") return QStringLiteral("已取消。");
+    if (role.status == "interrupted") return QStringLiteral("已中断。");
+    if (role.error == "refused") return QStringLiteral("模型拒绝了本次请求。");
+    if (role.error == "unavailable") return QStringLiteral("模型服务不可用。");
+    if (role.error == "invalid_reply") return QStringLiteral("模型回复未通过核验。");
+    return QStringLiteral("模型调用失败。");
+}
+
+bool closeTeamRun(sqlite3* db, const StoredTeamRun& saved, const TeamRoles& roles, bool revoke)
+{
+    const bool completed = std::any_of(roles.cbegin(), roles.cend(), [](const auto& role) { return role.status == "completed"; });
+    const bool cancelled = std::all_of(roles.cbegin(), roles.cend(), [](const auto& role) { return role.status == "cancelled"; });
+    const bool interrupted = std::any_of(roles.cbegin(), roles.cend(), [](const auto& role) { return role.status == "interrupted"; });
+    const auto status = completed ? QStringLiteral("completed") : cancelled ? QStringLiteral("cancelled") :
+        interrupted ? QStringLiteral("interrupted") : QStringLiteral("failed");
+    const auto report = QStringLiteral("## 审阅\n\n%1\n\n## 摘要\n\n%2").arg(teamRoleReport(roles[0]), teamRoleReport(roles[1]));
+    const auto& run = saved.identity.owner.runId;
+    Statement finish(db, R"sql(UPDATE runs SET status=?,text=? WHERE id=? AND attempt=?
+        AND status IN ('running','cancelling','interrupted'))sql");
+    finish.bind(1, status);
+    finish.bind(2, report);
+    finish.bind(3, run);
+    finish.bind(4, saved.attempt);
+    finish.next();
+    if (sqlite3_changes(db) != 1) return false;
+    Statement seal(db, "UPDATE team_text_runs_v1 SET finalized=1, revoked=revoked OR ? WHERE run=? AND finalized=0");
+    seal.bind(1, qint64(revoke));
+    seal.bind(2, run);
+    seal.next();
+    if (sqlite3_changes(db) != 1) return false;
+    writeRunUsage(db, run, accumulatedUsage(db, run), true);
+    if (saved.publicStatus == "interrupted" && status == "interrupted") {
+        Statement existing(db, "SELECT 1 FROM events WHERE run=? AND update_id IS NULL AND kind='interrupted' LIMIT 1");
+        existing.bind(1, run);
+        if (existing.next()) return true;
+    }
+    storeEvent(db, run, status, report);
+    return true;
+}
+
+bool interruptStoredTeamRun(sqlite3* db, const StoredTeamRun& saved, TeamRoles roles)
+{
+    for (std::size_t i = 0; i < teamRoles.size(); ++i) {
+        auto& role = roles[i];
+        if (settledTeamRole(role)) continue;
+        const auto previous = role.status;
+        role.status = QStringLiteral("interrupted");
+        if (!saveTeamRole(db, saved.identity.owner.runId, teamRoles[i], previous, role)) return false;
+    }
+    return closeTeamRun(db, saved, roles, true);
+}
+
+void sealInterruptedTeamRuns(sqlite3* db, bool startup)
+{
+    Statement pending(db, R"sql(SELECT x.run FROM team_text_runs_v1 x JOIN runs r ON r.id=x.run
+        WHERE x.finalized=0 AND (? OR x.revoked=1) AND r.status IN ('running','cancelling','interrupted'))sql");
+    pending.bind(1, qint64(startup));
+    QStringList runs;
+    while (pending.next()) runs.append(pending.string(0));
+    for (const auto& run : runs) {
+        const auto saved = readTeamRun(db, run);
+        const auto roles = saved ? readTeamRoles(db, saved->identity) : std::nullopt;
+        if (saved && roles) {
+            require(interruptStoredTeamRun(db, *saved, *roles), "Could not seal interrupted team text Run");
+        } else {
+            // An incomplete or corrupt private ledger cannot publish a role result.
+            Statement quarantine(db, "UPDATE team_text_runs_v1 SET finalized=1,revoked=1 WHERE run=?");
+            quarantine.bind(1, run);
+            quarantine.next();
+            Statement interrupt(db, "UPDATE runs SET status='interrupted',text='' WHERE id=? AND status IN ('running','cancelling')");
+            interrupt.bind(1, run);
+            interrupt.next();
+            if (sqlite3_changes(db) == 1) storeEvent(db, run, QStringLiteral("interrupted"), {});
+        }
+    }
+}
+
 bool finishRun(sqlite3* db, bool goalRound, const QString& runId, const QString& attemptId, HistoryOutcome outcome,
                const QString& text, const QStringList& references, const ModelUsage& usage, const QString& reviewMetadata,
                const QString& searchMetadata = {}, bool planReviewPreparation = false, bool userQuestion = false)
@@ -2264,7 +2520,7 @@ bool finishRun(sqlite3* db, bool goalRound, const QString& runId, const QString&
     Statement update(db, "UPDATE runs SET status=?1,text=?2 WHERE id=?3 AND attempt=?4"
                          " AND (status='running' OR (status='cancelling' AND ?5))"
                          " AND ((SELECT mode FROM tasks WHERE id=runs.task)='goal')=?6"
-                         " AND (SELECT preset FROM tasks WHERE id=runs.task)<>'workflow-template'"
+                         " AND (SELECT preset FROM tasks WHERE id=runs.task) NOT IN ('workflow-template','team-text')"
                          " AND (?1<>'completed' OR ((SELECT preset FROM tasks WHERE id=runs.task)='plan-review')=?7)"
                          " AND (?8 OR (NOT EXISTS(SELECT 1 FROM user_question_runs_v1 q WHERE q.run=runs.id)"
                          " AND (?1<>'completed' OR (SELECT preset FROM tasks WHERE id=runs.task)<>'user-question')))");
@@ -3518,6 +3774,166 @@ std::optional<HistoryWorkflow> HistoryStore::startWorkflow(HistorySubmission inp
     return admitted;
 }
 
+HistoryAdmission HistoryStore::submitTeamText(const QString& conversationId, const QString& requestKey, const QString& text,
+    const QString& summarySkillToken, const QString& provider, const QString& model, const QString& endpoint,
+    ports::TeamTextIdentity* output, const QString& workspaceId)
+{
+    const auto definition = QString::fromLatin1(ports::teamTextDefinitionId);
+    const auto textDigest = ports::teamTextInputDigest(text);
+    const auto history = reminderScope();
+    require(output && !history.isEmpty() && !requestKey.isEmpty() && !textDigest.isEmpty() &&
+            validWorkflowRoute(provider, model, endpoint) &&
+            ports::validTeamTextDefinition({definition, QStringLiteral("审阅与摘要"), summarySkillToken}),
+            "Invalid team text admission");
+    const HistorySubmission input{conversationId, requestKey, text, provider, model, endpoint, {}, "agent",
+                                  QString::fromLatin1(teamTextPreset), workspaceId};
+    const auto hash = digest(fingerprint(input) + ':' + summarySkillToken.toUtf8());
+    auto* db = database_->handle;
+    Transaction transaction(db);
+
+    auto conversation = conversationId;
+    if (conversation.isEmpty()) {
+        Statement prior(db, "SELECT conversation,initial_workspace FROM first_submissions WHERE request_key=?");
+        prior.bind(1, requestKey);
+        if (prior.next()) {
+            require(prior.string(1) == workspaceId, "Team text request refers to another workspace");
+            conversation = prior.string(0);
+        } else {
+            conversation = createConversation(conversationTitle(text), workspaceId);
+            Statement link(db, "INSERT INTO first_submissions(request_key,conversation,initial_workspace) VALUES(?,?,?)");
+            link.bind(1, requestKey);
+            link.bind(2, conversation);
+            link.bind(3, workspaceId);
+            link.next();
+        }
+    }
+    const auto owner = this->conversation(conversation);
+    require(owner && !owner->archived && owner->workspaceId == workspaceId, "Team text conversation scope changed");
+
+    auto admitted = submitInConversation(db, input, conversation, hash);
+    ports::TeamTextIdentity identity{{history, conversation, workspaceId, admitted.taskId, admitted.runId},
+        definition, summarySkillToken, textDigest, {}};
+    identity.modelBindingSha256 = ports::teamTextModelBindingDigest(identity, provider, model, endpoint);
+    require(ports::validTeamTextIdentity(identity), "Could not bind team text admission");
+    if (admitted.replayed) {
+        const auto saved = readTeamRun(db, admitted.runId);
+        require(saved && ports::sameTeamTextIdentity(saved->identity, identity) &&
+                readTeamRoles(db, identity).has_value(), "Missing original team text admission");
+    } else {
+        Statement parent(db, R"sql(INSERT INTO team_text_runs_v1
+            (run,history_id,workspace,definition,summary_token,input_digest,binding_digest) VALUES(?,?,?,?,?,?,?))sql");
+        parent.bind(1, admitted.runId);
+        parent.bind(2, history);
+        parent.bind(3, workspaceId);
+        parent.bind(4, definition);
+        parent.bind(5, summarySkillToken);
+        parent.bind(6, identity.inputSha256);
+        parent.bind(7, identity.modelBindingSha256);
+        parent.next();
+        Statement child(db, "INSERT INTO team_text_roles_v1(run,role,child,status) VALUES(?,?,?,'pending')");
+        for (const auto role : teamRoles) {
+            child.bind(1, admitted.runId);
+            child.bind(2, ports::teamTextRoleId(role));
+            child.bind(3, ports::teamTextChildId(identity, role));
+            child.next();
+            child.reset();
+        }
+    }
+    transaction.commit();
+    *output = std::move(identity);
+    return admitted;
+}
+
+bool HistoryStore::teamTextCurrent(const ports::TeamTextIdentity& identity) const
+{
+    if (!ports::validTeamTextIdentity(identity)) return false;
+    auto* db = database_->handle;
+    const auto saved = readTeamRun(db, identity.owner.runId);
+    return saved && ownsTeamRun(*saved, identity, reminderScope()) && liveTeamScope(*saved) &&
+        saved->publicStatus == "running" && readTeamRoles(db, identity).has_value();
+}
+
+bool HistoryStore::claimTeamTextRole(const ports::TeamTextChild& child)
+{
+    if (!ports::validTeamTextChild(child)) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    if (!teamTextCurrent(child.parent)) return false;
+    Statement claim(db, "UPDATE team_text_roles_v1 SET status='reserved' WHERE run=? AND role=? AND child=? AND status='pending'");
+    claim.bind(1, child.parent.owner.runId);
+    claim.bind(2, ports::teamTextRoleId(child.role));
+    claim.bind(3, child.childId);
+    claim.next();
+    if (sqlite3_changes(db) != 1) return false;
+    transaction.commit();
+    return true;
+}
+
+bool HistoryStore::settleTeamTextRole(const ports::TeamTextRoleResult& result, const ModelUsage& usage)
+{
+    if (!validTeamOutcome(result) || !validModelUsage(usage) || usage.completedCalls > 1) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto& identity = result.child.parent;
+    const auto& run = identity.owner.runId;
+    const auto saved = readTeamRun(db, run);
+    if (!saved || !ownsTeamRun(*saved, identity, reminderScope()) || !liveTeamScope(*saved) ||
+        (saved->publicStatus != "running" && (saved->publicStatus != "cancelling" || result.status == TeamStatus::Completed)) ||
+        !readTeamRoles(db, identity).has_value()) return false;
+    if (!saveTeamRole(db, run, result.child.role, "reserved",
+                     {result.child.childId, teamStatus(result.status), teamError(result.error), result.text})) return false;
+    writeRunUsage(db, run, accumulatedUsage(db, run, usage), false);
+    transaction.commit();
+    return true;
+}
+
+bool HistoryStore::finishTeamText(const ports::TeamTextIdentity& identity, const ports::TeamTextResult& result)
+{
+    if (!ports::validTeamTextResult(identity, result)) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto& run = identity.owner.runId;
+    const auto saved = readTeamRun(db, run);
+    if (!saved || !ownsTeamRun(*saved, identity, reminderScope()) || !liveTeamScope(*saved) ||
+        (saved->publicStatus != "running" && saved->publicStatus != "cancelling")) return false;
+    auto roles = readTeamRoles(db, identity);
+    if (!roles) return false;
+    for (std::size_t i = 0; i < teamRoles.size(); ++i) {
+        auto& role = (*roles)[i];
+        const auto& terminal = result.roles.at(static_cast<int>(i));
+        const auto status = teamStatus(terminal.status);
+        const auto error = teamError(terminal.error);
+        if (settledTeamRole(role)) {
+            if (role.status != status || role.error != error || role.text != terminal.text) return false;
+            continue;
+        }
+        if (role.status != "pending" || terminal.status == TeamStatus::Completed) return false;
+        const StoredTeamRole settled{role.child, status, error, {}};
+        if (!saveTeamRole(db, run, teamRoles[i], role.status, settled)) return false;
+        role = settled;
+    }
+    if (!closeTeamRun(db, *saved, *roles, false)) return false;
+    transaction.commit();
+    return true;
+}
+
+bool HistoryStore::interruptTeamText(const ports::TeamTextIdentity& identity)
+{
+    if (!ports::validTeamTextIdentity(identity)) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto saved = readTeamRun(db, identity.owner.runId);
+    if (!saved || identity.owner.historyId != reminderScope() || !ports::sameTeamTextIdentity(saved->identity, identity)) return false;
+    if (saved->finalized) {
+        transaction.commit();
+        return true;
+    }
+    const auto roles = readTeamRoles(db, identity);
+    if (!roles || !interruptStoredTeamRun(db, *saved, *roles)) return false;
+    transaction.commit();
+    return true;
+}
+
 QVector<HistoryWorkflow> HistoryStore::workflows(const QString& conversation, bool archived, const QString& actualWorkspace) const
 {
     return readWorkflows(database_->handle, reminderScope(), conversation, archived, actualWorkspace);
@@ -4638,7 +5054,7 @@ void HistoryStore::writeSummary(const HistorySummary& summary)
             && !summary.model.trimmed().isEmpty(), "Incomplete conversation summary");
     auto* db = database_->handle;
     Statement rows(db, R"sql(SELECT r.id,t.prompt,r.text FROM runs r JOIN tasks t ON t.id=r.task
-        WHERE r.conversation=? AND r.status='completed' AND t.mode<>'goal' AND t.preset<>'workflow-template'
+        WHERE r.conversation=? AND r.status='completed' AND t.mode<>'goal' AND t.preset NOT IN ('workflow-template','team-text')
         AND (t.preset NOT IN ('plan-review','user-question') OR r.text<>'')
         ORDER BY r.rowid)sql");
     rows.bind(1, summary.conversationId);
@@ -4677,7 +5093,7 @@ QVector<HistoryTurn> HistoryStore::turns(const QString& conversationId, HistoryT
         (?1 AND EXISTS(SELECT 1 FROM workspace_read_artifact_refs_v1 artifact WHERE artifact.run=r.id)),c.archived,c.workspace
         FROM runs r JOIN tasks t ON r.task=t.id JOIN conversations c ON c.id=r.conversation
         LEFT JOIN task_image_snapshots_v1 i ON i.task=t.id AND ?1
-        WHERE r.conversation=?2 AND (?1 OR (t.mode<>'goal' AND t.preset<>'workflow-template' AND
+        WHERE r.conversation=?2 AND (?1 OR (t.mode<>'goal' AND t.preset NOT IN ('workflow-template','team-text') AND
             (t.preset NOT IN ('plan-review','user-question') OR (r.status='completed' AND r.text<>''))))
         ORDER BY r.rowid)sql");
     const auto transcript = qint64(scope == HistoryTurnScope::Transcript);
