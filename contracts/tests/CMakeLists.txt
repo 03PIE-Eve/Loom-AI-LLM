@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.21)
 project(LoomAiContractsConsumerTests LANGUAGES CXX)
 
 # This project consumes an installed package and can also run legacy probes against older versions.
-set(LOOM_AI_CONTRACTS_TEST_VERSION "1.32.0" CACHE STRING "Exact installed Contracts version to consume")
+set(LOOM_AI_CONTRACTS_TEST_VERSION "1.33.0" CACHE STRING "Exact installed Contracts version to consume")
 find_package(LoomAiContracts ${LOOM_AI_CONTRACTS_TEST_VERSION} EXACT CONFIG REQUIRED)
 enable_testing()
 
@@ -43,5 +43,12 @@ if(LOOM_AI_CONTRACTS_TEST_VERSION VERSION_GREATER_EQUAL "1.32")
     add_contract_consumer(goal_workspace_search_consumer goal_workspace_search_consumer.cpp)
     foreach(case IN ITEMS scope receipt sequence result fake_owner)
         add_test(NAME contracts.goal_workspace_search_${case} COMMAND goal_workspace_search_consumer ${case})
+    endforeach()
+endif()
+
+if(LOOM_AI_CONTRACTS_TEST_VERSION VERSION_GREATER_EQUAL "1.33")
+    add_contract_consumer(workspace_search_skill_consumer workspace_search_skill_consumer.cpp)
+    foreach(case IN ITEMS identity activation fake_owner)
+        add_test(NAME contracts.workspace_search_skill_${case} COMMAND workspace_search_skill_consumer ${case})
     endforeach()
 endif()
