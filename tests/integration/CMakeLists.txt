@@ -28,6 +28,7 @@ option(LOOM_AI_TEST_FILE_SEARCH "Verify file search and preview after upgrading 
 option(LOOM_AI_TEST_WORKSPACE_REVIEW "Verify opt-in local turn changes against an installed Files provider" OFF)
 option(LOOM_AI_TEST_MEDIA_PREVIEW "Verify local image, PDF and Markdown preview without model uploads" OFF)
 option(LOOM_AI_TEST_IMAGE_ATTACHMENT "Verify approved single-image input in an installed standalone LLM" OFF)
+option(LOOM_AI_TEST_HISTORY_IMAGE_REUSE "Verify approved reuse of an installed LLM's historical image snapshot" OFF)
 option(LOOM_AI_TEST_GOAL_ROUNDS "Verify installed Wuwe work rounds and cold recovery with local vLLM" OFF)
 option(LOOM_AI_TEST_AGENT_WORKSPACE_SEARCH "Verify installed Wuwe workspace search and scoped local vLLM tool traffic" OFF)
 option(LOOM_AI_TEST_AGENT_WORKSPACE_QUERY "Verify installed Wuwe path and regex tools and their scoped local vLLM traffic" OFF)
@@ -99,7 +100,7 @@ if(BUILD_TESTING)
         set_tests_properties(ai.installed_package_upgrade PROPERTIES TIMEOUT 120)
     endif()
     if(LOOM_AI_TEST_LIVE_VLLM OR LOOM_AI_TEST_REMINDERS OR LOOM_AI_TEST_CALENDAR OR LOOM_AI_TEST_WORKSPACE_QUERY OR
-       LOOM_AI_TEST_SCHEDULED_WORKFLOW OR LOOM_AI_TEST_RECURRING_WORKFLOW OR LOOM_AI_TEST_IMAGE_ATTACHMENT OR
+       LOOM_AI_TEST_SCHEDULED_WORKFLOW OR LOOM_AI_TEST_RECURRING_WORKFLOW OR LOOM_AI_TEST_IMAGE_ATTACHMENT OR LOOM_AI_TEST_HISTORY_IMAGE_REUSE OR
        LOOM_AI_TEST_REMINDER_MANAGEMENT OR LOOM_AI_TEST_AUTO_COMPACTION OR LOOM_AI_TEST_AUTO_TITLE OR
        LOOM_AI_TEST_INDEXED_HISTORY_SEARCH OR LOOM_AI_TEST_SESSION_CATALOG OR LOOM_AI_TEST_SESSION_ORDER OR
        LOOM_AI_TEST_DIRECTORY_REFERENCE OR LOOM_AI_TEST_AGENT_CONTEXT)
@@ -160,6 +161,12 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/image_attachment_wire.py" $<TARGET_FILE:loom_ai_installed_test>
             "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "" "" "" "${CMAKE_BINARY_DIR}/artifacts")
         set_tests_properties(ai.installed_image_attachment PROPERTIES TIMEOUT 210 RESOURCE_LOCK loom_ai_local_model)
+    endif()
+    if(LOOM_AI_TEST_HISTORY_IMAGE_REUSE)
+        add_test(NAME ai.installed_history_image_reuse COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/history_image_reuse_wire.py" $<TARGET_FILE:loom_ai_installed_test>
+            "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "" "" "" "${CMAKE_BINARY_DIR}/artifacts")
+        set_tests_properties(ai.installed_history_image_reuse PROPERTIES TIMEOUT 375 RESOURCE_LOCK loom_ai_local_model)
     endif()
     if(LOOM_AI_TEST_WORKSPACE_QUERY)
         if(NOT EXISTS "${LOOM_AI_TEST_FILES}" OR NOT EXISTS "${LOOM_AI_TEST_QUERY_PRIOR_FILES}")

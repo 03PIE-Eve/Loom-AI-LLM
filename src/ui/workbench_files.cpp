@@ -134,10 +134,9 @@ void WorkbenchView::openFileHit(const WorkspaceSearchHit& hit, const QString& li
 void WorkbenchView::selectWorkspaceAttachment(const WorkspaceFileDraft& file)
 {
     if (delegatedReviewPage_) return;
-    auto& draft = drafts_[activeId_];
-    draft.clearAttachment();
-    draft.file = file;
-    ++draft.revision;
+    const auto origin = activeId_;
+    clearComposerAttachment(origin);
+    drafts_[origin].file = file;
     updateControls();
 }
 

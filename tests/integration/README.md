@@ -90,6 +90,8 @@ ctest --preset msvc-release --no-tests=error
 
 配置 `-DLOOM_AI_TEST_IMAGE_ATTACHMENT=ON` 后运行 `ctest --preset msvc-release -R '^ai\.installed_image_attachment$' --no-tests=error`。用例只安装 LLM，验证模型设置、图片逐轮确认、源文件替换拒绝、模型请求中的完整像素、后续纯文本以及冷启动历史。默认由测试回环端点返回流式回答。试验使用合成图片，验收截图位于 `artifacts/image-answer.png` 和 `artifacts/image-reopened.png`。
 
+配置 `-DLOOM_AI_TEST_HISTORY_IMAGE_REUSE=ON` 后运行 `ctest --preset msvc-release -R '^ai\.installed_history_image_reuse$' --no-tests=error`。用例在两个会话保存同名但像素不同的图片，删除源文件后检查历史引用、取消和更换模型端点后的重新授权。当前端点对比计量与生成的完整本轮输入和用量。冷启动用例检查原快照和新快照，并确认摘要不匹配的图片无法复用。默认使用本机合成回复，设置 `LOOM_AI_TEST_HISTORY_IMAGE_REUSE_ENDPOINT` 和 `LOOM_AI_TEST_HISTORY_IMAGE_REUSE_MODEL` 可使用已启用视觉能力的本机 vLLM。
+
 本机视觉模型就绪后，可将 `LOOM_AI_TEST_IMAGE_ENDPOINT` 设为它的完整回环 HTTP `/v1/chat/completions` 地址，将 `LOOM_AI_TEST_IMAGE_MODEL` 设为模型 ID。模型 ID 默认采用 `qwen35-4b`。测试先在回环代理核对合成图片像素和发送范围，再转发请求并核对模型识别出的颜色。它用同一回答作为后续纯文本请求的验收基准。
 
 ## 会话目标工作轮与恢复

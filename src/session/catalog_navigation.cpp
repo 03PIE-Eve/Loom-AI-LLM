@@ -205,9 +205,14 @@ void SessionController::selectWorkspace(std::optional<QString> workspace)
 void SessionController::catalog(const CatalogCommand& command)
 {
     if (!open_ || stopping_) return;
-    if (command.action == CatalogAction::RemoveWorkspace) revokeDirectoryReferences({}, command.id);
-    if (command.action == CatalogAction::MoveSession || (command.action == CatalogAction::Archive && command.enabled))
+    if (command.action == CatalogAction::RemoveWorkspace) {
+        revokeDirectoryReferences({}, command.id);
+        revokeHistoryImageReferences({}, command.id);
+    }
+    if (command.action == CatalogAction::MoveSession || (command.action == CatalogAction::Archive && command.enabled)) {
         revokeDirectoryReferences(command.id);
+        revokeHistoryImageReferences(command.id);
+    }
     if (command.action == CatalogAction::Archive || command.action == CatalogAction::MoveSession ||
         command.action == CatalogAction::RemoveWorkspace) {
         cancelHistorySearch();

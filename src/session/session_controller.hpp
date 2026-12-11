@@ -66,6 +66,10 @@ private:
     void openWorkspaceSearchArtifact(const QString& conversation, const QString& run);
     void openDelegatedReview(const QString& conversation, const QString& run, const QString& child);
     void openHistoryImage(const QString& conversation, const QString& run);
+    bool historyImageSourceCurrent(const loom::ai::ui::HistoryImageReference&) const;
+    bool historyImageAdmissionCurrent(const Run&, bool checkDraft = true) const;
+    void revokeHistoryImageReferences(const QString& conversation = {}, const QString& workspace = {});
+    void invalidateHistoryImageApproval();
     void openConversationDiagnostics(const QString& conversation, const QString& request);
     void requestDirectoryCandidates(quint64 request, const QString& workspace, const ports::WorkspaceRoot& root,
                                     const QString& relativeParent);
@@ -134,6 +138,7 @@ private:
     plugin_runtime::CancellationSource historySearchStop_;
     plugin_runtime::CancellationSource directoryCandidatesStop_;
     quint64 imagePreviewGeneration_ = 0;
+    quint64 historyImageRouteRevision_ = 0;
     quint64 titlePolicyGeneration_ = 0;
     std::optional<SearchJump> jump_;
     QPointer<View> page_;

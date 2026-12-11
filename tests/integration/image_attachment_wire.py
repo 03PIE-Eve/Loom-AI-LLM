@@ -52,7 +52,7 @@ def paeth(left, above, corner):
     return min((left, above, corner), key=lambda sample: abs(estimate - sample))
 
 
-def check_image(png):
+def check_image(png, expected_pixels=EXPECTED_PIXELS):
     assert png.startswith(SIGNATURE) and METADATA not in png
     encoded = bytearray()
     scan = 8
@@ -90,7 +90,7 @@ def check_image(png):
         pixels += [tuple(row[i:i + 3]) for i in range(0, stride, channels)]
         assert channels == 3 or row[3::4] == b"\xff" * WIDTH
         prior = row
-    assert pixels == EXPECTED_PIXELS, "normalized image differs from the approved pixels"
+    assert pixels == expected_pixels, "normalized image differs from the approved pixels"
 
 
 class FixtureResponses(AuditHandler):
