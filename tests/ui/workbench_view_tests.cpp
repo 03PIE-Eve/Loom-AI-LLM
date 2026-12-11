@@ -2194,6 +2194,144 @@ void recurringWorkflowCalendarFlow()
 }
 
 
+void manualWorkflowFlow()
+{
+    namespace ports = loom_ai::ports;
+    using Status = ports::WorkflowStatus;
+    WorkbenchView view;
+    view.resize(1000, 720);
+    view.show();
+    view.setHistoryRequired(false);
+    view.setWorkspaces({{"group", "Group", {}}}, "group", false);
+    view.setSessions({{"session", "Session", false, false, false, "group"}}, "session");
+    view.setHistoryImageScope("session", "group", false);
+    view.setTranscript({}, {});
+
+    const ports::WorkflowTemplateDefinition definition{"requirements-coverage/v1", QStringLiteral("需求与方案对照审阅"),
+        {{"requirements", QStringLiteral("需求")}, {"proposal", QStringLiteral("待审方案")}}};
+    auto* launcher = item<QPushButton>(view, "loomAiWorkflowTemplates");
+    auto* composer = item<QPlainTextEdit>(view, "loomAiPrompt");
+    composer->setPlainText(QStringLiteral("独立的问答草稿"));
+    require(!launcher->isVisible(), "workflow launch was advertised without a provider");
+    view.setWorkflowTemplates({definition});
+    QApplication::processEvents();
+    require(launcher->isEnabled() && launcher->isVisible(), "workflow catalog did not enable the composer entry");
+
+    QVector<ports::WorkflowTextField> submitted;
+    int starts = 0;
+    QObject::connect(&view, &WorkbenchView::workflowRequested, &view, [&](const QString& id, const auto& fields) {
+        require(id == definition.id, "workflow form changed template identity");
+        ++starts;
+        submitted = fields;
+    });
+    launcher->click();
+    auto* dialog = item<QDialog>(view, "loomAiWorkflowForm");
+    auto* start = item<QPushButton>(*dialog, "loomAiWorkflowStart");
+    auto* requirements = item<QPlainTextEdit>(*dialog, "loomAiWorkflowInput_requirements");
+    auto* proposal = item<QPlainTextEdit>(*dialog, "loomAiWorkflowInput_proposal");
+    require(requirements->accessibleName() != proposal->accessibleName() && !start->isEnabled(),
+            "workflow form accepted absent inputs or mislabelled them");
+    const auto source = QStringLiteral("支持导出 Markdown。\n保留原始格式。");
+    const auto plan = QStringLiteral("增加 Markdown 下载按钮。\n") + QStringLiteral("保留各阶段的执行记录。\n").repeated(320);
+    requirements->setPlainText(source);
+    require(!start->isEnabled(), "workflow form accepted a missing proposal");
+    proposal->setPlainText(QStringLiteral(" \n\t "));
+    require(!start->isEnabled(), "workflow form accepted a blank proposal");
+    proposal->setPlainText(plan);
+    require(plan.size() > 3072 && start->isEnabled(), "workflow form still rejected valid long text");
+    start->click();
+    require(starts == 1 && submitted.size() == 2 && submitted.at(0).id == "requirements" && submitted.at(0).text == source &&
+            submitted.at(1).id == "proposal" && submitted.at(1).text == plan, "workflow form did not preserve ordered field text");
+    require(composer->toPlainText() == QStringLiteral("独立的问答草稿"), "workflow launch changed the ordinary draft");
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+    launcher->click();
+    auto* staleForm = item<QDialog>(view, "loomAiWorkflowForm");
+    item<QPlainTextEdit>(*staleForm, "loomAiWorkflowInput_requirements")->setPlainText(source);
+    item<QPlainTextEdit>(*staleForm, "loomAiWorkflowInput_proposal")->setPlainText(plan);
+    QPointer<QPushButton> stale = item<QPushButton>(*staleForm, "loomAiWorkflowStart");
+    require(stale->isEnabled(), "second workflow form was not actionable before switching scope");
+    view.setHistoryImageScope("session", "other", false);
+    if (stale) stale->click();
+    require(starts == 1, "workflow form remained actionable after workspace changed");
+    view.setHistoryImageScope("session", "group", false);
+    QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+
+    const ports::WorkflowRunIdentity identity{{"history", "session", "group", "task", "run"}, definition.id,
+        ports::workflowInputDigest(definition.id, submitted), QByteArray(64, 'a')};
+    Message card{Message::Kind::Tool, definition.label};
+    card.runId = identity.owner.runId;
+    card.workflow = WorkflowRunView{{identity, Status::Running,
+        {{"extract-requirements", QStringLiteral("提取验收项"), Status::Running, {{"requirements-analyst", QStringLiteral("需求分析"), Status::Running}}},
+         {"review-coverage", QStringLiteral("复核方案覆盖"), Status::Pending, {{"coverage-reviewer", QStringLiteral("覆盖复核"), Status::Pending}}},
+         {"publish-report", QStringLiteral("生成审阅报告"), Status::Pending, {}}}, {}}, false, true};
+    int cancellations = 0;
+    int resumptions = 0;
+    QObject::connect(&view, &WorkbenchView::workflowCancelRequested, &view, [&](const auto& emitted) {
+        require(ports::sameWorkflowIdentity(emitted, identity), "workflow cancellation changed Run identity");
+        ++cancellations;
+    });
+    QObject::connect(&view, &WorkbenchView::workflowResumeRequested, &view, [&](const auto& emitted) {
+        require(ports::sameWorkflowIdentity(emitted, identity), "workflow resume changed Run identity");
+        ++resumptions;
+    });
+    view.setTranscript({card}, {});
+    auto* disclosure = item<QToolButton>(view, "loomAiWorkflowRunToggle");
+    auto* phase = view.findChildren<QToolButton*>(QStringLiteral("loomAiWorkflowStageToggle")).constFirst();
+    require(disclosure->isChecked() && phase->isChecked() &&
+            item<QWidget>(view, "loomAiWorkflowMember")->property("workflowNodeId") == QStringLiteral("requirements-analyst"),
+            "workflow did not open active phase and member hierarchy");
+    disclosure->click();
+    auto& stages = card.workflow->snapshot.stages;
+    stages[0].status = stages[0].members[0].status = Status::Completed;
+    stages[1].status = stages[1].members[0].status = Status::Running;
+    view.setTranscript({card}, {});
+    QApplication::processEvents();
+    require(!item<QToolButton>(view, "loomAiWorkflowRunToggle")->isChecked(), "live update reset the user's disclosure selection");
+    auto* cancel = item<QPushButton>(view, "loomAiWorkflowCancel");
+    require(cancel->isVisible() && cancel->isEnabled(), "running workflow cancellation was not actionable");
+    cancel->click();
+    require(cancellations == 1, "running workflow did not deliver its cancel control");
+    view.setHistoryImageScope("session", "other", false);
+    cancel->click();
+    require(cancellations == 1, "stale workflow cancellation was delivered after a workspace switch");
+    view.setHistoryImageScope("session", "group", false);
+
+    card.workflow->snapshot.status = stages[1].status = stages[1].members[0].status = Status::Interrupted;
+    card.workflow->canResume = true;
+    view.setTranscript({card}, {});
+    QApplication::processEvents();
+    require(item<QToolButton>(view, "loomAiWorkflowRunToggle")->isChecked(), "interrupted run was not expanded for review");
+    auto* resume = item<QPushButton>(view, "loomAiWorkflowResume");
+    resume->click();
+    view.setWorkflowTemplates({});
+    resume->click();
+    require(resumptions == 1 && !launcher->isVisible(), "workflow resume remained enabled with the Agent missing");
+    require(item<QPushButton>(view, "loomAiSend")->isEnabled(), "removing Agent disabled basic Q&A");
+    item<QPushButton>(view, "loomAiWorkflowCancel")->click();
+    require(cancellations == 2, "local cancellation was lost when the Agent became unavailable");
+
+    card.workflow->snapshot.status = Status::Completed;
+    card.workflow->canResume = false;
+    card.workflow->canCancel = false;
+    card.workflow->snapshot.report = QStringLiteral("# 需求覆盖报告");
+    for (auto& stage : stages) {
+        stage.status = Status::Completed;
+        for (auto& member : stage.members) member.status = Status::Completed;
+    }
+    Message report{Message::Kind::Assistant, card.workflow->snapshot.report};
+    report.runId = card.runId;
+    report.deliverable = DeliverableKind::WorkflowReport;
+    view.setTranscript({card, report}, {});
+    QApplication::processEvents();
+    require(!item<QToolButton>(view, "loomAiWorkflowRunToggle")->isChecked(), "completed workflow did not fold by default");
+    item<QPushButton>(view, "loomAiReport")->click();
+    auto* reportPreview = item<QDialog>(view, "loomAiReportPreview");
+    require(reportPreview->isVisible() && item<QPushButton>(*reportPreview, "loomAiExport")->isEnabled(),
+            "completed workflow report could not be previewed and exported without Agent");
+    reportPreview->reject();
+}
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -2231,6 +2369,7 @@ int main(int argc, char* argv[])
     conversationDiagnosticsFlow();
     scheduledWorkflowReviewFlow();
     recurringWorkflowCalendarFlow();
+    manualWorkflowFlow();
     std::cout << "workbench interactions passed\n";
     return EXIT_SUCCESS;
 }

@@ -765,7 +765,8 @@ void WorkbenchView::updateDeliverables()
     list->clear();
     for (const auto& message : messages_) {
         if (!isDeliverable(message)) continue;
-        const auto title = message.deliverable == DeliverableKind::Plan ? tr("计划") : tr("资料摘要");
+        const auto title = message.deliverable == DeliverableKind::Plan ? tr("计划") :
+            message.deliverable == DeliverableKind::WorkflowReport ? tr("工作流报告") : tr("资料摘要");
         const auto snippet = list->fontMetrics().elidedText(message.text.simplified(), Qt::ElideRight, 420);
         auto* row = new QListWidgetItem(tr("%1\n%2").arg(title, snippet), list);
         row->setData(Qt::UserRole, message.runId);

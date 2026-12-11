@@ -430,6 +430,42 @@ CREATE TRIGGER IF NOT EXISTS expire_user_question_on_conversation_scope_v1
     END;
 )sql";
 
+constexpr const char* WorkflowTemplateSchema = R"sql(
+CREATE TABLE IF NOT EXISTS workflow_template_runs_v1(
+    run TEXT PRIMARY KEY NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    history_id TEXT NOT NULL, workspace TEXT NOT NULL, template TEXT NOT NULL,
+    input_digest BLOB NOT NULL CHECK(typeof(input_digest)='blob' AND length(input_digest)=64),
+    binding_digest BLOB NOT NULL CHECK(typeof(binding_digest)='blob' AND length(binding_digest)=64),
+    fields BLOB NOT NULL CHECK(typeof(fields)='blob' AND length(fields) BETWEEN 1 AND 8388608),
+    stages BLOB NOT NULL DEFAULT X'5B5D' CHECK(typeof(stages)='blob' AND length(stages) BETWEEN 2 AND 262144),
+    status TEXT NOT NULL CHECK(status IN ('pending','running','completed','failed','cancelled','interrupted')),
+    revoked INTEGER NOT NULL DEFAULT 0 CHECK(revoked IN (0,1))) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS workflow_stage_attempts_v1(
+    run TEXT NOT NULL REFERENCES workflow_template_runs_v1(run) ON DELETE CASCADE,
+    stage TEXT NOT NULL,
+    attempt INTEGER NOT NULL CHECK(attempt BETWEEN 1 AND 2147483647),
+    payload_digest BLOB NOT NULL CHECK(typeof(payload_digest)='blob' AND length(payload_digest)=64),
+    closed INTEGER NOT NULL DEFAULT 0 CHECK(closed IN (0,1)),
+    response BLOB CHECK(response IS NULL OR (typeof(response)='blob' AND length(response) BETWEEN 1 AND 1048576)),
+    response_digest BLOB CHECK(response_digest IS NULL OR (typeof(response_digest)='blob' AND length(response_digest)=64)),
+    CHECK((response IS NULL)=(response_digest IS NULL)),
+    PRIMARY KEY(run,stage,attempt)) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS revoke_workflow_on_conversation_scope_v1
+    AFTER UPDATE OF workspace,archived ON conversations
+    WHEN NEW.workspace IS NOT OLD.workspace OR NEW.archived IS NOT OLD.archived
+    BEGIN
+        INSERT INTO events(run,kind,text) SELECT r.id,'interrupted',''
+            FROM runs r JOIN workflow_template_runs_v1 w ON w.run=r.id WHERE r.conversation=NEW.id
+            AND w.status IN ('pending','running') AND w.revoked=0;
+        UPDATE runs SET status='interrupted'
+            WHERE conversation=NEW.id AND id IN (SELECT run FROM workflow_template_runs_v1
+                WHERE status IN ('pending','running') AND revoked=0);
+        UPDATE workflow_template_runs_v1
+            SET revoked=1,status=CASE WHEN status IN ('pending','running') THEN 'interrupted' ELSE status END
+            WHERE run IN (SELECT id FROM runs WHERE conversation=NEW.id);
+    END;
+)sql";
+
 // A title job is scoped to this open history and never restarts after reopening it.
 // Invalidate even an explicit rename to the unchanged fallback, and workspace removal via ON DELETE SET NULL.
 constexpr const char* PendingTitleSchema = R"sql(
@@ -830,11 +866,15 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
     execute(db, RunDiagnosticCodeSchema);
     execute(db, PlanReviewSchema);
     execute(db, UserQuestionSchema);
+    execute(db, WorkflowTemplateSchema);
     execute(db, PendingTitleSchema);
     execute(db, "INSERT INTO events(run,kind,text) SELECT id,'interrupted','' FROM runs"
                 " WHERE status IN ('running','cancelling');"
                 "UPDATE runs SET status='interrupted' WHERE status IN ('running','cancelling');"
                 "UPDATE user_question_runs_v1 SET state='interrupted' WHERE state='running';"
+                "UPDATE workflow_template_runs_v1 SET status='interrupted' WHERE status IN ('pending','running');"
+                "UPDATE workflow_stage_attempts_v1 SET closed=1 WHERE response IS NULL AND closed=0"
+                " AND run IN (SELECT run FROM workflow_template_runs_v1 WHERE status='interrupted');"
                 "UPDATE conversation_goals SET status='paused',detail='interrupted',active_run=NULL"
                 " WHERE status IN ('ready','running');");
     transaction.commit();
@@ -1884,9 +1924,10 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
 {
     auto* db = database_->handle;
     Transaction transaction(db);
-    Statement source(db, R"sql(SELECT r.conversation,r.rowid,c.title,t.preset,c.workspace FROM runs r
+    Statement source(db, R"sql(SELECT r.conversation,r.rowid,c.title,
+        CASE WHEN t.preset='workflow-template' THEN c.preferred_preset ELSE t.preset END,c.workspace FROM runs r
         JOIN conversations c ON c.id=r.conversation JOIN tasks t ON t.id=r.task WHERE r.id=? AND r.status='completed'
-        AND (t.preset NOT IN ('plan-review','user-question') OR r.text<>''))sql");
+        AND (t.preset NOT IN ('plan-review','user-question','workflow-template') OR r.text<>''))sql");
     source.bind(1, completedRunId);
     require(source.next(), "A branch requires a completed turn");
     const auto sourceId = source.string(0);
@@ -1901,7 +1942,7 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
 
     Statement prefix(db, R"sql(SELECT r.id,r.task FROM runs r JOIN tasks t ON t.id=r.task
         WHERE r.conversation=? AND r.rowid<=? AND (t.preset<>'plan-review' OR r.status<>'completed' OR r.text<>'')
-        AND (t.preset<>'user-question' OR (r.status='completed' AND r.text<>''))
+        AND (t.preset NOT IN ('user-question','workflow-template') OR (r.status='completed' AND r.text<>''))
         ORDER BY r.rowid)sql");
     prefix.bind(1, sourceId);
     prefix.bind(2, through);
@@ -1984,7 +2025,7 @@ std::optional<QVector<ContextSummaryTurn>> contextTextTurns(const QVector<Histor
     }
     QVector<ContextSummaryTurn> turns;
     for (const auto& turn : history) {
-        if (turn.status != "completed" || turn.mode == "goal" ||
+        if (turn.status != "completed" || turn.mode == "goal" || turn.presetId == "workflow-template" ||
             ((turn.presetId == "plan-review" || turn.presetId == "user-question") && turn.text.isEmpty())) continue;
         if (turn.mode != "direct" || turn.provider != input.provider || turn.model != input.model ||
             turn.endpoint != input.endpoint ||
@@ -2006,6 +2047,7 @@ HistoryAdmission HistoryStore::submit(const HistorySubmission& input, const std:
 {
     require(!input.requestKey.isEmpty() && !input.prompt.trimmed().isEmpty(), "Missing request key or prompt");
     require(input.mode != "goal", "Goal rounds require a current conversation goal");
+    require(input.presetId != "workflow-template", "Workflow templates require scoped admission");
     require(input.presetId.isEmpty() || input.mode == "agent", "Only Agent tasks select a preset");
     if (input.image) {
         const auto& image = *input.image;
@@ -2072,7 +2114,7 @@ HistoryAdmission HistoryStore::retry(const QString& taskId, const QString& reque
     auto* db = database_->handle;
     Transaction transaction(db);
     Statement task(db, R"sql(SELECT t.conversation,i.sha256,t.model,t.endpoint FROM tasks t
-        LEFT JOIN task_image_snapshots_v1 i ON i.task=t.id WHERE t.id=? AND t.mode<>'goal')sql");
+        LEFT JOIN task_image_snapshots_v1 i ON i.task=t.id WHERE t.id=? AND t.mode<>'goal' AND t.preset<>'workflow-template')sql");
     task.bind(1, taskId);
     require(task.next(), "Unknown task");
     const auto conversation = task.string(0);
@@ -2187,6 +2229,7 @@ bool finishRun(sqlite3* db, bool goalRound, const QString& runId, const QString&
     Statement update(db, "UPDATE runs SET status=?1,text=?2 WHERE id=?3 AND attempt=?4"
                          " AND (status='running' OR (status='cancelling' AND ?5))"
                          " AND ((SELECT mode FROM tasks WHERE id=runs.task)='goal')=?6"
+                         " AND (SELECT preset FROM tasks WHERE id=runs.task)<>'workflow-template'"
                          " AND (?1<>'completed' OR ((SELECT preset FROM tasks WHERE id=runs.task)='plan-review')=?7)"
                          " AND (?8 OR (NOT EXISTS(SELECT 1 FROM user_question_runs_v1 q WHERE q.run=runs.id)"
                          " AND (?1<>'completed' OR (SELECT preset FROM tasks WHERE id=runs.task)<>'user-question')))");
@@ -2477,6 +2520,222 @@ bool moveQuestionRun(sqlite3* db, const QString& run, const char* from, const ch
     if (sqlite3_changes(db) != 1) return false;
     storeEvent(db, run, status, {});
     return true;
+}
+
+using WorkflowStatus = ports::WorkflowStatus;
+constexpr auto extractionStage = "extract-requirements";
+constexpr int maxWorkflowFieldsBytes = 8 * 1024 * 1024;
+constexpr int maxWorkflowStageBytes = 1024 * 1024;
+constexpr int maxWorkflowStagesBytes = 256 * 1024;
+constexpr int maxWorkflowReportBytes = 4 * 1024 * 1024;
+
+QString workflowStatusName(WorkflowStatus status)
+{
+    switch (status) {
+    case WorkflowStatus::Pending: return QStringLiteral("pending");
+    case WorkflowStatus::Running: return QStringLiteral("running");
+    case WorkflowStatus::Completed: return QStringLiteral("completed");
+    case WorkflowStatus::Failed: return QStringLiteral("failed");
+    case WorkflowStatus::Cancelled: return QStringLiteral("cancelled");
+    case WorkflowStatus::Interrupted: return QStringLiteral("interrupted");
+    }
+    return {};
+}
+
+std::optional<WorkflowStatus> readWorkflowStatus(const QString& name)
+{
+    static const QHash<QString, WorkflowStatus> statuses{{"pending", WorkflowStatus::Pending},
+        {"running", WorkflowStatus::Running}, {"completed", WorkflowStatus::Completed}, {"failed", WorkflowStatus::Failed},
+        {"cancelled", WorkflowStatus::Cancelled}, {"interrupted", WorkflowStatus::Interrupted}};
+    const auto it = statuses.constFind(name);
+    return it == statuses.cend() ? std::nullopt : std::optional<WorkflowStatus>{*it};
+}
+
+bool workflowExecuting(WorkflowStatus status)
+{
+    return status == WorkflowStatus::Pending || status == WorkflowStatus::Running;
+}
+
+bool workflowTerminal(WorkflowStatus status)
+{
+    return status == WorkflowStatus::Completed || status == WorkflowStatus::Cancelled || status == WorkflowStatus::Failed;
+}
+
+bool validWorkflowRoute(const QString& provider, const QString& model, const QString& endpoint)
+{
+    return (provider == "replay" && ports::validWorkflowId(model) && endpoint == "local:replay") ||
+        localModelRouteValid({provider, model, endpoint});
+}
+
+QByteArray workflowRouteDigest(const ports::WorkflowRunIdentity& identity, const QString& provider,
+                               const QString& model, const QString& endpoint)
+{
+    const auto& owner = identity.owner;
+    return digest(QJsonDocument(QJsonArray{QStringLiteral("loom.ai.workflow-route/v1"), owner.historyId, owner.conversationId,
+        owner.workspaceId, owner.taskId, owner.runId, identity.templateId, QString::fromLatin1(identity.inputSha256),
+        provider, model, endpoint}).toJson(QJsonDocument::Compact));
+}
+
+QByteArray encodeWorkflowFields(const QVector<ports::WorkflowTextField>& fields)
+{
+    QJsonArray rows;
+    for (const auto& field : fields) rows.append(QJsonArray{field.id, field.text});
+    return QJsonDocument(rows).toJson(QJsonDocument::Compact);
+}
+
+QByteArray encodeWorkflowStages(const QVector<ports::WorkflowStageState>& stages)
+{
+    if (stages.size() > 64) return {};
+    QJsonArray rows;
+    QSet<QString> stageIds;
+    for (const auto& stage : stages) {
+        if (!ports::validWorkflowId(stage.id) || !ports::validWorkflowId(stage.label) ||
+            stageIds.contains(stage.id) || workflowStatusName(stage.status).isEmpty() || stage.members.size() > 32) return {};
+        stageIds.insert(stage.id);
+        QJsonArray members;
+        QSet<QString> memberIds;
+        for (const auto& member : stage.members) {
+            if (!ports::validWorkflowId(member.id) || !ports::validWorkflowId(member.label) ||
+                memberIds.contains(member.id) || workflowStatusName(member.status).isEmpty()) return {};
+            memberIds.insert(member.id);
+            members.append(QJsonArray{member.id, member.label, workflowStatusName(member.status)});
+        }
+        rows.append(QJsonArray{stage.id, stage.label, workflowStatusName(stage.status), members});
+    }
+    return QJsonDocument(rows).toJson(QJsonDocument::Compact);
+}
+
+std::optional<QVector<ports::WorkflowStageState>> readWorkflowStages(const QByteArray& bytes)
+{
+    const auto document = QJsonDocument::fromJson(bytes);
+    if (!document.isArray() || bytes.size() > maxWorkflowStagesBytes) return {};
+    QVector<ports::WorkflowStageState> result;
+    for (const auto& item : document.array()) {
+        const auto values = item.toArray();
+        if (values.size() != 4 || !values.at(3).isArray()) return {};
+        const auto status = readWorkflowStatus(values.at(2).toString());
+        if (!status) return {};
+        ports::WorkflowStageState stage{values.at(0).toString(), values.at(1).toString(), *status, {}};
+        for (const auto& item : values.at(3).toArray()) {
+            const auto member = item.toArray();
+            if (member.size() != 3) return {};
+            const auto state = readWorkflowStatus(member.at(2).toString());
+            if (!state) return {};
+            stage.members.append({member.at(0).toString(), member.at(1).toString(), *state});
+        }
+        result.append(std::move(stage));
+    }
+    if (encodeWorkflowStages(result) != bytes) return {};
+    return result;
+}
+
+std::optional<HistoryWorkflow> readWorkflowRecord(const Statement& row, const QString& history, const QString& conversation)
+{
+    const auto status = readWorkflowStatus(row.string(12));
+    if (!status || !validWorkflowRoute(row.string(3), row.string(4), row.string(5))) return {};
+    const auto run = row.string(0);
+    const auto task = row.string(1);
+    ports::WorkflowRunIdentity identity{{history, conversation, row.string(6), task, run}, row.string(7), row.bytes(8), row.bytes(9)};
+    ports::WorkflowRunRequest request{identity, {}};
+    const auto fieldBytes = row.bytes(10);
+    const auto fields = QJsonDocument::fromJson(fieldBytes);
+    if (!fields.isArray() || fieldBytes.size() > maxWorkflowFieldsBytes) return {};
+    for (const auto& field : fields.array()) {
+        const auto values = field.toArray();
+        if (values.size() != 2 || !values.at(0).isString() || !values.at(1).isString()) return {};
+        request.fields.append({values.at(0).toString(), values.at(1).toString()});
+    }
+    if (!ports::validWorkflowRequest(request) || encodeWorkflowFields(request.fields) != fieldBytes ||
+        workflowRouteDigest(identity, row.string(3), row.string(4), row.string(5)) != identity.modelBindingSha256) return {};
+
+    const auto publicStatus = row.string(14);
+    const auto revoked = row.number(13) != 0;
+    if (workflowExecuting(*status) ? (revoked || (publicStatus != "running" && publicStatus != "cancelling"))
+                                  : publicStatus != workflowStatusName(*status)) return {};
+    auto stages = readWorkflowStages(row.bytes(11));
+    if (!stages) return {};
+    if (*status == WorkflowStatus::Interrupted || *status == WorkflowStatus::Cancelled) {
+        for (auto& stage : *stages) {
+            if (stage.status == WorkflowStatus::Running) stage.status = *status;
+            for (auto& member : stage.members)
+                if (member.status == WorkflowStatus::Running) member.status = *status;
+        }
+    }
+    auto report = *status == WorkflowStatus::Completed ? row.string(15) : QString{};
+    if (*status == WorkflowStatus::Completed && report.trimmed().isEmpty()) return {};
+    return HistoryWorkflow{{task, run, row.string(2), false, conversation, row.string(16)}, std::move(request),
+        {std::move(identity), *status, std::move(*stages), std::move(report)},
+        row.string(3), row.string(4), row.string(5), revoked};
+}
+
+QVector<HistoryWorkflow> readWorkflows(sqlite3* db, const QString& history, const QString& conversation,
+                                       bool archived, const QString& workspace, const QString& run = {})
+{
+    if (history.isEmpty() || conversation.isEmpty()) return {};
+    Statement row(db, R"sql(SELECT r.id,r.task,r.attempt,t.provider,t.model,t.endpoint,w.workspace,w.template,
+        w.input_digest,w.binding_digest,w.fields,w.stages,w.status,w.revoked,r.status,r.text,d.code
+        FROM workflow_template_runs_v1 w JOIN runs r ON r.id=w.run JOIN conversations c ON c.id=r.conversation
+        JOIN tasks t ON t.id=r.task AND t.conversation=r.conversation LEFT JOIN run_diagnostic_codes_v1 d ON d.run=r.id
+        WHERE c.id=?1 AND c.archived=?2 AND ifnull(c.workspace,'')=?3 AND w.workspace=?3 AND w.history_id=?4
+          AND (?5='' OR r.id=?5) AND t.mode='agent' AND t.preset='workflow-template' ORDER BY r.rowid DESC)sql");
+    row.bind(1, conversation);
+    row.bind(2, qint64(archived));
+    row.bind(3, workspace);
+    row.bind(4, history);
+    row.bind(5, run);
+    QVector<HistoryWorkflow> result;
+    while (row.next()) {
+        if (auto record = readWorkflowRecord(row, history, conversation)) result.append(std::move(*record));
+    }
+    return result;
+}
+
+std::optional<HistoryWorkflow> readAuthorizedWorkflow(sqlite3* db, const ports::WorkflowRunIdentity& identity,
+                                                      const QString& history)
+{
+    const auto& owner = identity.owner;
+    if (!ports::validWorkflowIdentity(identity) || owner.historyId != history) return {};
+    auto entries = readWorkflows(db, history, owner.conversationId, false, owner.workspaceId, owner.runId);
+    if (entries.isEmpty() || entries.front().revoked ||
+        !ports::sameWorkflowIdentity(entries.front().request.identity, identity)) return {};
+    return std::move(entries.front());
+}
+
+bool updateWorkflowPublicRun(sqlite3* db, const QString& run, WorkflowStatus previous, WorkflowStatus next,
+                             const QString& report = {})
+{
+    const auto nextStatus = workflowExecuting(next) ? QStringLiteral("running") : workflowStatusName(next);
+    Statement update(db, R"sql(UPDATE runs SET status=?1,text=?2 WHERE id=?3 AND
+        ((?4 AND status IN ('running','cancelling')) OR (NOT ?4 AND status=?5)))sql");
+    update.bind(1, nextStatus);
+    update.bind(2, report);
+    update.bind(3, run);
+    update.bind(4, qint64(workflowExecuting(previous)));
+    update.bind(5, workflowStatusName(previous));
+    update.next();
+    if (sqlite3_changes(db) != 1) return false;
+    if (previous != next && (!workflowExecuting(previous) || !workflowExecuting(next)))
+        storeEvent(db, run, nextStatus, report);
+    return true;
+}
+
+QByteArray workflowStageReceiptDigest(const ports::WorkflowRunIdentity& identity, const QString& stage,
+                                     const QByteArray& payloadDigest, const QJsonObject& output)
+{
+    return digest(QJsonDocument(QJsonArray{QStringLiteral("loom.ai.workflow-stage-receipt/v1"), identity.owner.runId,
+        identity.templateId, QString::fromLatin1(identity.modelBindingSha256), stage, QString::fromLatin1(payloadDigest), output})
+                      .toJson(QJsonDocument::Compact));
+}
+
+std::optional<QJsonObject> readWorkflowStageReceipt(const Statement& row, int first, const ports::WorkflowRunIdentity& identity,
+                                                    const QString& stage, const QByteArray& payloadDigest)
+{
+    const auto raw = row.bytes(first);
+    if (raw.isEmpty() || raw.size() > maxWorkflowStageBytes) return {};
+    const auto output = QJsonDocument::fromJson(raw);
+    if (!output.isObject() || output.object().isEmpty() || raw != output.toJson(QJsonDocument::Compact) ||
+        row.bytes(first + 1) != workflowStageReceiptDigest(identity, stage, payloadDigest, output.object())) return {};
+    return output.object();
 }
 
 struct WorkspaceReadHistorySource {
@@ -2876,6 +3135,282 @@ bool HistoryStore::finishUserQuestion(const ports::UserQuestionScope& scope, His
         outcome == HistoryOutcome::Cancelled ? "cancelled" : "failed";
     if (!finishRun(db, false, scope.runId, owner->admission.attemptId, outcome, text, {}, total, {}, {}, false, true) ||
         !moveQuestionState(db, scope.runId, "running", next)) return false;
+    transaction.commit();
+    return true;
+}
+
+std::optional<HistoryWorkflow> HistoryStore::startWorkflow(HistorySubmission input, QString templateId,
+                                                            QVector<ports::WorkflowTextField> fields)
+{
+    if (input.requestKey.isEmpty() || input.prompt.trimmed().isEmpty() || !input.prompt.isValidUtf16() ||
+        input.mode != "agent" || input.presetId != "workflow-template" || !input.materials.isEmpty() ||
+        input.image || input.reviewFiles || !validWorkflowRoute(input.provider, input.model, input.endpoint) ||
+        std::any_of(fields.cbegin(), fields.cend(), [](const auto& field) { return !field.text.isValidUtf16(); })) return {};
+    const auto inputDigest = ports::workflowInputDigest(templateId, fields);
+    const auto fieldBytes = encodeWorkflowFields(fields);
+    const auto history = reminderScope();
+    if (history.isEmpty() || inputDigest.isEmpty() || fieldBytes.size() > maxWorkflowFieldsBytes) return {};
+    const auto key = digest(fingerprint(input) + ':' + inputDigest);
+
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    auto conversation = input.conversationId;
+    if (conversation.isEmpty()) {
+        Statement prior(db, "SELECT conversation,initial_workspace FROM first_submissions WHERE request_key=?");
+        prior.bind(1, input.requestKey);
+        if (prior.next()) {
+            if (prior.string(1) != input.workspaceId) return {};
+            conversation = prior.string(0);
+        } else {
+            conversation = createConversation(conversationTitle(input.prompt), input.workspaceId);
+            Statement link(db, "INSERT INTO first_submissions(request_key,conversation,initial_workspace) VALUES(?,?,?)");
+            link.bind(1, input.requestKey);
+            link.bind(2, conversation);
+            link.bind(3, input.workspaceId);
+            link.next();
+        }
+    }
+    const auto current = this->conversation(conversation);
+    if (!current || current->archived || current->workspaceId != input.workspaceId) return {};
+
+    auto admission = submitInConversation(db, input, conversation, key);
+    ports::WorkflowRunIdentity identity{{history, conversation, current->workspaceId, admission.taskId, admission.runId},
+                                        std::move(templateId), inputDigest, {}};
+    identity.modelBindingSha256 = workflowRouteDigest(identity, input.provider, input.model, input.endpoint);
+    if (admission.replayed) {
+        auto existing = readAuthorizedWorkflow(db, identity, history);
+        if (!existing) return {};
+        existing->admission.replayed = true;
+        transaction.commit();
+        return existing;
+    }
+    if (!ports::validWorkflowIdentity(identity)) return {};
+    Statement save(db, R"sql(INSERT INTO workflow_template_runs_v1(run,history_id,workspace,template,
+        input_digest,binding_digest,fields,status) VALUES(?,?,?,?,?,?,?,'pending'))sql");
+    save.bind(1, admission.runId);
+    save.bind(2, history);
+    save.bind(3, current->workspaceId);
+    save.bind(4, identity.templateId);
+    save.bind(5, identity.inputSha256);
+    save.bind(6, identity.modelBindingSha256);
+    save.bind(7, fieldBytes);
+    save.next();
+    transaction.commit();
+    return HistoryWorkflow{std::move(admission), {identity, std::move(fields)},
+        {std::move(identity), WorkflowStatus::Pending, {}, {}}, input.provider, input.model, input.endpoint};
+}
+
+QVector<HistoryWorkflow> HistoryStore::workflows(const QString& conversation, bool archived, const QString& actualWorkspace) const
+{
+    return readWorkflows(database_->handle, reminderScope(), conversation, archived, actualWorkspace);
+}
+
+std::optional<HistoryWorkflow> HistoryStore::claimWorkflow(const ports::WorkflowRunIdentity& identity)
+{
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    auto record = readAuthorizedWorkflow(db, identity, reminderScope());
+    if (!record || record->snapshot.status != WorkflowStatus::Interrupted ||
+        !scheduledConversationIdle(db, identity.owner.conversationId)) return {};
+    Statement claim(db, "UPDATE workflow_template_runs_v1 SET status='running' WHERE run=? AND status='interrupted' AND revoked=0");
+    claim.bind(1, identity.owner.runId);
+    claim.next();
+    if (sqlite3_changes(db) != 1 ||
+        !updateWorkflowPublicRun(db, identity.owner.runId, WorkflowStatus::Interrupted, WorkflowStatus::Running)) return {};
+    record->snapshot.status = WorkflowStatus::Running;
+    transaction.commit();
+    return record;
+}
+
+bool HistoryStore::saveWorkflowSnapshot(const ports::WorkflowRunSnapshot& snapshot, bool inspectedTerminal)
+{
+    const auto status = workflowStatusName(snapshot.status);
+    if (status.isEmpty() || !snapshot.report.isValidUtf16() || snapshot.report.toUtf8().size() > maxWorkflowReportBytes ||
+        (snapshot.status == WorkflowStatus::Completed ? snapshot.report.trimmed().isEmpty() : !snapshot.report.isEmpty())) return false;
+    if (snapshot.status == WorkflowStatus::Completed && (snapshot.stages.isEmpty() ||
+        std::any_of(snapshot.stages.cbegin(), snapshot.stages.cend(), [](const auto& stage) {
+            return stage.status != WorkflowStatus::Completed ||
+                std::any_of(stage.members.cbegin(), stage.members.cend(), [](const auto& member) {
+                    return member.status != WorkflowStatus::Completed;
+                });
+        }))) return false;
+
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto& identity = snapshot.identity;
+    const auto record = readAuthorizedWorkflow(db, identity, reminderScope());
+    if (!record) return false;
+    const auto before = record->snapshot.status;
+    const auto& previous = record->snapshot.stages;
+    const auto& stages = snapshot.stages.isEmpty() && snapshot.status != WorkflowStatus::Completed ? previous : snapshot.stages;
+    const auto encoded = encodeWorkflowStages(stages);
+    if (encoded.isEmpty() || encoded.size() > maxWorkflowStagesBytes) return false;
+
+    if (workflowTerminal(before)) {
+        return before == snapshot.status && record->snapshot.report == snapshot.report && encodeWorkflowStages(previous) == encoded;
+    }
+    if (before == WorkflowStatus::Interrupted && (!inspectedTerminal || !workflowTerminal(snapshot.status))) return false;
+    if (before == WorkflowStatus::Running && snapshot.status == WorkflowStatus::Pending) return false;
+    if (!previous.isEmpty()) {
+        if (stages.size() != previous.size()) return false;
+        for (int i = 0; i < stages.size(); ++i) {
+            const auto& saved = previous.at(i);
+            const auto& incoming = stages.at(i);
+            if (saved.id != incoming.id || saved.label != incoming.label || saved.members.size() != incoming.members.size() ||
+                (saved.status == WorkflowStatus::Completed && incoming.status != WorkflowStatus::Completed)) return false;
+            for (int member = 0; member < saved.members.size(); ++member) {
+                const auto& oldMember = saved.members.at(member);
+                const auto& newMember = incoming.members.at(member);
+                if (oldMember.id != newMember.id || oldMember.label != newMember.label ||
+                    (oldMember.status == WorkflowStatus::Completed && newMember.status != WorkflowStatus::Completed)) return false;
+            }
+        }
+    }
+    // A cancelling public run can only be completed by the explicit scoped cancellation path.
+    if (workflowExecuting(before) && snapshot.status != WorkflowStatus::Cancelled) {
+        Statement live(db, "SELECT 1 FROM runs WHERE id=? AND status='running'");
+        live.bind(1, identity.owner.runId);
+        if (!live.next()) return false;
+    }
+    Statement update(db, R"sql(UPDATE workflow_template_runs_v1 SET status=?,stages=? WHERE run=? AND status=? AND revoked=0)sql");
+    update.bind(1, status);
+    update.bind(2, encoded);
+    update.bind(3, identity.owner.runId);
+    update.bind(4, workflowStatusName(before));
+    update.next();
+    if (sqlite3_changes(db) != 1 ||
+        !updateWorkflowPublicRun(db, identity.owner.runId, before, snapshot.status, snapshot.report)) return false;
+    if (snapshot.status == WorkflowStatus::Interrupted || workflowTerminal(snapshot.status)) {
+        Statement close(db, "UPDATE workflow_stage_attempts_v1 SET closed=1 WHERE run=? AND response IS NULL AND closed=0");
+        close.bind(1, identity.owner.runId);
+        close.next();
+    }
+    if (workflowTerminal(snapshot.status)) writeRunUsage(db, identity.owner.runId, accumulatedUsage(db, identity.owner.runId), true);
+    transaction.commit();
+    return true;
+}
+
+bool HistoryStore::cancelWorkflow(const ports::WorkflowRunIdentity& identity)
+{
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto record = readAuthorizedWorkflow(db, identity, reminderScope());
+    if (!record) return false;
+    const auto before = record->snapshot.status;
+    if (before == WorkflowStatus::Cancelled) return true;
+    if (workflowTerminal(before)) return false;
+    auto stages = record->snapshot.stages;
+    for (auto& stage : stages) {
+        if (stage.status == WorkflowStatus::Running || stage.status == WorkflowStatus::Interrupted)
+            stage.status = WorkflowStatus::Cancelled;
+        for (auto& member : stage.members)
+            if (member.status == WorkflowStatus::Running || member.status == WorkflowStatus::Interrupted)
+                member.status = WorkflowStatus::Cancelled;
+    }
+    Statement cancel(db, "UPDATE workflow_template_runs_v1 SET status='cancelled',stages=? WHERE run=? AND status=? AND revoked=0");
+    cancel.bind(1, encodeWorkflowStages(stages));
+    cancel.bind(2, identity.owner.runId);
+    cancel.bind(3, workflowStatusName(before));
+    cancel.next();
+    if (sqlite3_changes(db) != 1 ||
+        !updateWorkflowPublicRun(db, identity.owner.runId, before, WorkflowStatus::Cancelled)) return false;
+    Statement close(db, "UPDATE workflow_stage_attempts_v1 SET closed=1 WHERE run=? AND response IS NULL AND closed=0");
+    close.bind(1, identity.owner.runId);
+    close.next();
+    writeRunUsage(db, identity.owner.runId, accumulatedUsage(db, identity.owner.runId), true);
+    transaction.commit();
+    return true;
+}
+
+std::optional<QJsonObject> HistoryStore::workflowExtraction(const ports::WorkflowRunIdentity& identity) const
+{
+    auto* db = database_->handle;
+    if (!readAuthorizedWorkflow(db, identity, reminderScope())) return {};
+    Statement result(db, R"sql(SELECT response,response_digest,payload_digest FROM workflow_stage_attempts_v1
+        WHERE run=? AND stage=? AND response IS NOT NULL ORDER BY attempt DESC LIMIT 1)sql");
+    result.bind(1, identity.owner.runId);
+    result.bind(2, QString::fromLatin1(extractionStage));
+    if (!result.next()) return {};
+    return readWorkflowStageReceipt(result, 0, identity, QString::fromLatin1(extractionStage), result.bytes(2));
+}
+
+bool HistoryStore::workflowHasAttempts(const ports::WorkflowRunIdentity& identity) const
+{
+    auto* db = database_->handle;
+    if (!readAuthorizedWorkflow(db, identity, reminderScope())) return false;
+    Statement query(db, "SELECT 1 FROM workflow_stage_attempts_v1 WHERE run=? LIMIT 1");
+    query.bind(1, identity.owner.runId);
+    return query.next();
+}
+
+std::optional<HistoryWorkflowStageAdmission> HistoryStore::reserveWorkflowStage(
+    const ports::WorkflowRunIdentity& identity, const QString& stageId, int attempt, const QByteArray& payloadDigest)
+{
+    if (!ports::validWorkflowId(stageId) || attempt < 1 || !hexDigest(payloadDigest)) return {};
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto record = readAuthorizedWorkflow(db, identity, reminderScope());
+    if (!record || !workflowExecuting(record->snapshot.status)) return {};
+    Statement live(db, "SELECT 1 FROM runs WHERE id=? AND status='running'");
+    live.bind(1, identity.owner.runId);
+    if (!live.next()) return {};
+    Statement latest(db, R"sql(SELECT attempt,payload_digest,(response IS NULL AND closed=0) FROM workflow_stage_attempts_v1
+        WHERE run=? AND stage=? ORDER BY attempt DESC LIMIT 1)sql");
+    latest.bind(1, identity.owner.runId);
+    latest.bind(2, stageId);
+    if (latest.next() && (latest.number(0) >= attempt || latest.bytes(1) != payloadDigest || latest.number(2) != 0)) return {};
+
+    Statement prior(db, R"sql(SELECT response,response_digest FROM workflow_stage_attempts_v1
+        WHERE run=? AND stage=? AND payload_digest=? AND response IS NOT NULL ORDER BY attempt DESC LIMIT 1)sql");
+    prior.bind(1, identity.owner.runId);
+    prior.bind(2, stageId);
+    prior.bind(3, payloadDigest);
+    std::optional<QJsonObject> cached;
+    if (prior.next()) {
+        cached = readWorkflowStageReceipt(prior, 0, identity, stageId, payloadDigest);
+        if (!cached) return {};
+    }
+    Statement add(db, R"sql(INSERT INTO workflow_stage_attempts_v1
+        (run,stage,attempt,payload_digest,response,response_digest) VALUES(?,?,?,?,?,?))sql");
+    add.bind(1, identity.owner.runId);
+    add.bind(2, stageId);
+    add.bind(3, qint64(attempt));
+    add.bind(4, payloadDigest);
+    if (cached) {
+        add.bind(5, prior.bytes(0));
+        add.bind(6, prior.bytes(1));
+    } else {
+        add.bindNull(5);
+        add.bindNull(6);
+    }
+    add.next();
+    transaction.commit();
+    return HistoryWorkflowStageAdmission{std::move(cached)};
+}
+
+bool HistoryStore::finishWorkflowStage(const ports::WorkflowRunIdentity& identity, const QString& stageId, int attempt,
+                                        const QByteArray& payloadDigest, QJsonObject output, const ModelUsage& usage)
+{
+    if (!ports::validWorkflowId(stageId) || attempt < 1 || !hexDigest(payloadDigest) || output.isEmpty()) return false;
+    const auto encoded = QJsonDocument(output).toJson(QJsonDocument::Compact);
+    if (encoded.size() > maxWorkflowStageBytes || QJsonDocument::fromJson(encoded).object() != output) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto record = readAuthorizedWorkflow(db, identity, reminderScope());
+    if (!record || !workflowExecuting(record->snapshot.status)) return false;
+    Statement save(db, R"sql(UPDATE workflow_stage_attempts_v1 SET response=?1,response_digest=?2
+        WHERE run=?3 AND stage=?4 AND attempt=?5 AND payload_digest=?6 AND response IS NULL AND closed=0
+          AND EXISTS(SELECT 1 FROM runs WHERE id=?3 AND status='running')
+          AND NOT EXISTS(SELECT 1 FROM workflow_stage_attempts_v1 newer WHERE newer.run=?3 AND newer.stage=?4 AND newer.attempt>?5))sql");
+    save.bind(1, encoded);
+    save.bind(2, workflowStageReceiptDigest(identity, stageId, payloadDigest, output));
+    save.bind(3, identity.owner.runId);
+    save.bind(4, stageId);
+    save.bind(5, qint64(attempt));
+    save.bind(6, payloadDigest);
+    save.next();
+    if (sqlite3_changes(db) != 1) return false;
+    writeRunUsage(db, identity.owner.runId, accumulatedUsage(db, identity.owner.runId, usage), false);
     transaction.commit();
     return true;
 }
@@ -3512,7 +4047,7 @@ void HistoryStore::writeSummary(const HistorySummary& summary)
             && !summary.model.trimmed().isEmpty(), "Incomplete conversation summary");
     auto* db = database_->handle;
     Statement rows(db, R"sql(SELECT r.id,t.prompt,r.text FROM runs r JOIN tasks t ON t.id=r.task
-        WHERE r.conversation=? AND r.status='completed' AND t.mode<>'goal'
+        WHERE r.conversation=? AND r.status='completed' AND t.mode<>'goal' AND t.preset<>'workflow-template'
         AND (t.preset NOT IN ('plan-review','user-question') OR r.text<>'')
         ORDER BY r.rowid)sql");
     rows.bind(1, summary.conversationId);
@@ -3551,7 +4086,7 @@ QVector<HistoryTurn> HistoryStore::turns(const QString& conversationId, HistoryT
         (?1 AND EXISTS(SELECT 1 FROM workspace_read_artifact_refs_v1 artifact WHERE artifact.run=r.id)),c.archived,c.workspace
         FROM runs r JOIN tasks t ON r.task=t.id JOIN conversations c ON c.id=r.conversation
         LEFT JOIN task_image_snapshots_v1 i ON i.task=t.id AND ?1
-        WHERE r.conversation=?2 AND (?1 OR (t.mode<>'goal' AND
+        WHERE r.conversation=?2 AND (?1 OR (t.mode<>'goal' AND t.preset<>'workflow-template' AND
             (t.preset NOT IN ('plan-review','user-question') OR (r.status='completed' AND r.text<>''))))
         ORDER BY r.rowid)sql");
     const auto transcript = qint64(scope == HistoryTurnScope::Transcript);

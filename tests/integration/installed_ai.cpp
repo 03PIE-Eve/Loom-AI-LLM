@@ -11,6 +11,7 @@
 #include "installed_diagnostic_codes.hpp"
 #include "installed_plan_review.hpp"
 #include "installed_user_question.hpp"
+#include "installed_workflow_template.hpp"
 #include "installed_skills.hpp"
 #include "installed_reminders.hpp"
 #include "installed_files.hpp"
@@ -1367,13 +1368,14 @@ void child(const QStringList& original, const QString& phase, const QString& dir
     if (phase.startsWith("default-history-")) arguments << "--workspace=" + defaultHistoryTestWorkspace(directory, phase);
     process.start(runtime.absoluteFilePath(executable), arguments);
     verify(process.waitForStarted(), "failed to launch an isolated test process");
-    if (phase == "workflow-crash" || phase == "goal-crash") {
+    if (phase == "workflow-crash" || phase == "goal-crash" || phase == "workflow-template-start") {
         // The loopback fixture holds the first summary response. At this point
         // the read receipt is durable but the public Run still lacks a result.
-        const auto marker = QDir(directory).absoluteFilePath(phase == "goal-crash" ? "held-goal-reply" : "summary-entered");
+        const auto marker = QDir(directory).absoluteFilePath(phase == "goal-crash" ? "held-goal-reply" :
+            phase == "workflow-template-start" ? "held-template-review" : "summary-entered");
         QElapsedTimer deadline;
         deadline.start();
-        const auto limit = phase == "goal-crash" ? 125000 : 25000;
+        const auto limit = phase == "goal-crash" ? 125000 : phase == "workflow-template-start" ? 80000 : 25000;
         while (!QFileInfo::exists(marker) && deadline.elapsed() < limit) {
             if (phase == "goal-crash" && QFileInfo::exists(QDir(directory).filePath("invalid-goal-upstream-reply"))) {
                 process.kill();
@@ -1387,7 +1389,7 @@ void child(const QStringList& original, const QString& phase, const QString& dir
                process.exitStatus() == QProcess::CrashExit, "did not interrupt the held model reply in the installed host");
         return;
     }
-    const bool liveModel = phase.startsWith("live") || phase == "workflow-retry" || phase == "scheduled-deliver" ||
+    const bool liveModel = phase.startsWith("live") || phase == "workflow-retry" || phase == "workflow-template-resume" || phase == "scheduled-deliver" ||
                            phase.startsWith("recurring-") ||
                            phase == "run-media-preview" || phase == "image-attach";
     const auto timeout = phase == "live-agent-workspace-query" ? 415000 :
@@ -1460,6 +1462,8 @@ int main(int argc, char** argv)
                                                 "diagnostic-codes-no-output"};
             const QStringList planReviewPhases{"plan-review-init", "plan-review-draft", "plan-review-decide", "plan-review-reopen"};
             const QStringList userQuestionPhases{"user-question-init", "user-question-draft", "user-question-resolve", "user-question-reopen"};
+            const QStringList workflowTemplatePhases{"workflow-template-init", "workflow-template-start", "workflow-template-resume",
+                "workflow-template-cancel", "workflow-template-reopen", "workflow-template-standalone"};
             const QStringList directoryReferencePhases{"directory-reference-init", "directory-reference-reopen",
                                                        "directory-reference-replaced-root"};
 #ifdef LOOM_AI_TEST_AGENT_CONTEXT
@@ -1478,7 +1482,7 @@ int main(int argc, char** argv)
             verify(live.isEmpty() || compactionPhases.contains(live) || titlePhases.contains(live) || indexedHistoryPhases.contains(live) ||
                 catalogPhases.contains(live) || orderPhases.contains(live) || directoryReferencePhases.contains(live) ||
                 agentContextPhases.contains(live) || imageReusePhases.contains(live) || pdfPhases.contains(live) ||
-                diagnosticPhases.contains(live) || planReviewPhases.contains(live) || userQuestionPhases.contains(live) ||
+                diagnosticPhases.contains(live) || planReviewPhases.contains(live) || userQuestionPhases.contains(live) || workflowTemplatePhases.contains(live) ||
                 artifactPhases.contains(live) || workflowPhases.contains(live) || scheduledPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
@@ -1577,6 +1581,12 @@ int main(int argc, char** argv)
             if (userQuestionPhases.contains(live)) {
                 const auto shared = qEnvironmentVariable("LOOM_AI_USER_QUESTION_TRIAL");
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated user question trial");
+                child(arguments, live, shared);
+                return 0;
+            }
+            if (workflowTemplatePhases.contains(live)) {
+                const auto shared = qEnvironmentVariable("LOOM_AI_WORKFLOW_TEMPLATE_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated workflow template trial");
                 child(arguments, live, shared);
                 return 0;
             }
@@ -1931,7 +1941,8 @@ int main(int argc, char** argv)
         }
         else if (phase.startsWith("scheduled-")) exerciseScheduledWorkflow(input, root, phase);
         else if (phase.startsWith("recurring-")) exerciseRecurringWorkflow(input, root, phase);
-        else if (phase == "live-workflow" || phase == "reopen-workflow" || phase.startsWith("workflow-"))
+        else if (phase == "live-workflow" || phase == "reopen-workflow" || phase == "workflow-deny" ||
+                 phase == "workflow-crash" || phase == "workflow-unknown" || phase == "workflow-retry")
             exerciseWorkflow(input, root, phase);
         else if (phase == QStringLiteral("live-plan")) exerciseLivePlan(input, root);
         else if (phase == QStringLiteral("reopen-plan")) exercisePlanReopen(input, root);
@@ -2053,6 +2064,20 @@ int main(int argc, char** argv)
             }
             host.showChat();
             if (phase != "user-question-init") exerciseInstalledUserQuestion(host, phase, input.evidence);
+            host.close();
+        }
+        else if (phase.startsWith("workflow-template-")) {
+            const QDir trial(root);
+            InstalledHost host(input.runtime, trial.filePath("workspace"));
+            if (phase == "workflow-template-init") {
+                install(host, input.agentPackage, agent);
+                install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+                host.configureEntry("loom.ai.agent", {{"workflowDir", trial.absoluteFilePath("agent-workflows")}});
+            }
+            if (phase == "workflow-template-reopen" || phase == "workflow-template-standalone") host.setEnabled(agent, false);
+            host.showChat();
+            if (phase != "workflow-template-init") exerciseInstalledWorkflowTemplate(host, phase, input.evidence);
             host.close();
         }
         else if (phase.startsWith("directory-reference-")) {

@@ -174,6 +174,16 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     const auto questions = mountConnection<UserQuestionPort>(root, session, userQuestionKey, &SessionController::userQuestions);
     if (!questions.hasValue()) return questions;
 
+    pr::Runtime workflowModel([session](pr::Context context) {
+        const std::shared_ptr<WorkflowStageModelPort> gateway(session, &session->workflows());
+        const auto port = context.provide<WorkflowStageModelPort>({workflowStageModelKey}, gateway);
+        return port.hasValue() ? pr::completedTask() : pr::failedTask(port.error());
+    }, {}, {pr::ServiceOutput::of<WorkflowStageModelPort>({workflowStageModelKey})});
+    const auto workflowModelChild = root.inject(workflowModel);
+    if (!workflowModelChild.hasValue()) return pr::Result<void>::failure(workflowModelChild.error());
+    const auto templates = mountConnection<WorkflowTemplatePort>(root, session, workflowTemplateKey, &SessionController::workflows);
+    if (!templates.hasValue()) return templates;
+
     const auto files = mountConnection<WorkspaceFilesPort>(root, session, workspaceFilesKey, &SessionController::files);
     if (!files.hasValue()) return files;
     const auto browser = mountConnection<WorkspaceBrowserPort>(root, session, workspaceBrowserKey, &SessionController::fileBrowser);

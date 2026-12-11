@@ -114,7 +114,7 @@ bool sameTranscript(const QVector<Message>& previous, const QVector<Message>& ne
             || a.hasWorkspaceSearchArtifact != b.hasWorkspaceSearchArtifact || a.imageName != b.imageName
             || a.hasWorkspaceReadArtifact != b.hasWorkspaceReadArtifact
             || a.delegatedReviewChildId != b.delegatedReviewChildId || a.deliverable != b.deliverable
-            || a.references.size() != b.references.size() || a.planSteps != b.planSteps) return false;
+            || a.references.size() != b.references.size() || a.planSteps != b.planSteps || !(a.workflow == b.workflow)) return false;
         for (int j = 0; j < a.references.size(); ++j) {
             if (a.references.at(j).label != b.references.at(j).label
                 || a.references.at(j).text != b.references.at(j).text
@@ -458,11 +458,15 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
                        {"file", tr("/attach　选取本地文档…")}, {"model", tr("/model　模型设置…")}};
             if (summaryCanGenerate_ || summaryStored_) choices.append({"compact", tr("/compact　会话摘要…")});
             if (goalState_.canOpen) choices.append({"goal", tr("/goal　会话目标…")});
+            const bool workflow = canLaunchWorkflow();
+            if (workflow) choices.append({"workflow", tr("/workflow　运行工作流…")});
             for (int index = 0; agentAvailable_ && !running_ && index < preset_->count(); ++index) {
                 const auto token = preset_->itemData(index).toString();
                 const auto command = loom_ai::ports::skillCommandName(token);
                 static const QSet<QString> reserved{"new", "sessions", "attach", "model", "compact"};
-                if (!command.isEmpty() && !reserved.contains(command.toLower()) && preset_->itemData(index, Qt::UserRole + 1).toBool())
+                if (!command.isEmpty() && !reserved.contains(command.toLower()) &&
+                    (!workflow || command.compare(QStringLiteral("workflow"), Qt::CaseInsensitive) != 0) &&
+                    preset_->itemData(index, Qt::UserRole + 1).toBool())
                     choices.append({token, QStringLiteral("/%1　%2").arg(command, preset_->itemText(index))});
             }
         } else {
@@ -488,6 +492,7 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
             }
         } else if (action == "compact") summaryButton_->click();
         else if (action == "goal") openGoal();
+        else if (action == "workflow") openWorkflowTemplates();
         else if (action == "new") newSession_->click();
         else if (action == "sessions") {
             sidebarToggle_->setChecked(true);
@@ -539,6 +544,8 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
     preset_ = new QComboBox(composer);
     preset_->setObjectName("loomAiAgentPreset");
     preset_->setAccessibleName(tr("Agent 预设"));
+    workflowLauncher_ = new QPushButton(tr("工作流…"), composer);
+    workflowLauncher_->setObjectName(QStringLiteral("loomAiWorkflowTemplates"));
     send_ = new QPushButton(tr("发送"), composer);
     send_->setObjectName(QStringLiteral("loomAiSend"));
     send_->setToolTip(tr("发送消息（Ctrl+Enter）"));
@@ -549,6 +556,7 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
     actions->addWidget(model_);
     actions->addWidget(mode_);
     actions->addWidget(preset_);
+    actions->addWidget(workflowLauncher_);
     actions->addStretch();
     actions->addWidget(send_);
     actions->addWidget(stop_);
@@ -557,6 +565,7 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
 
     connect(addMaterial_, &QPushButton::clicked, this, &WorkbenchView::chooseMaterial);
     connect(addImage_, &QPushButton::clicked, this, &WorkbenchView::chooseImage);
+    connect(workflowLauncher_, &QPushButton::clicked, this, &WorkbenchView::openWorkflowTemplates);
     connect(removeMaterial_, &QPushButton::clicked, this, [this] {
         clearComposerAttachment(activeId_);
         updateControls();
@@ -612,6 +621,8 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
     if (changed) {
         setPlanReview(std::nullopt);
         setUserQuestion(std::nullopt);
+        closeWorkflowForm();
+        workflowDisclosures_.clear();
         closeReportPreview();
     }
     activeId_ = activeId;
@@ -703,6 +714,7 @@ void WorkbenchView::setTranscript(const QVector<Message>& messages, const QStrin
         composerMenu_->refreshIfOpen();
     }
     setStreamingDraft(draft);
+    updateWorkflowControls();
 }
 
 void WorkbenchView::setStreamingDraft(const QString& draft)
@@ -772,6 +784,7 @@ void WorkbenchView::setModelSettings(const ModelSettings& settings)
     if (routeChanged) {
         retireContextSummary();
         retireScheduledWorkflowReview();
+        closeWorkflowForm();
     }
     if (routeChanged || imageCapabilityChanged || compactionChanged) {
         upload_->setDown(false);
@@ -1244,6 +1257,7 @@ void WorkbenchView::updateControls()
     stop_->setVisible(running_);
     stop_->setEnabled(running_ && !stopping_);
     stop_->setText(stopping_ ? tr("正在停止…") : tr("停止"));
+    updateWorkflowControls();
 }
 
 void WorkbenchView::clearComposerAttachment(const QString& origin)
@@ -1578,6 +1592,7 @@ void WorkbenchView::acceptSend(const QString& originSession, const QString& subm
 
 void WorkbenchView::renderMessages()
 {
+    workflowControls_.clear();
     while (messagesLayout_->count() > 3) {
         auto* item = messagesLayout_->takeAt(1);
         delete item->widget();
@@ -1609,7 +1624,9 @@ TranscriptEntry WorkbenchView::addMessage(const Message& message, int index)
     auto* parts = new QVBoxLayout(body);
     parts->setContentsMargins(8, 5, 8, 5);
     parts->setSpacing(5);
-    if (message.kind == Message::Kind::User) {
+    if (message.workflow) {
+        addWorkflowRun(*parts, message);
+    } else if (message.kind == Message::Kind::User) {
         line->addStretch(1);
         body->setObjectName(QStringLiteral("loomAiUserBubble"));
         const auto metrics = body->fontMetrics();
@@ -1979,6 +1996,7 @@ void WorkbenchView::setHistoryImageScope(const QString& conversation, const QStr
     if (historyImageScope_ && historyImageScope_->conversation == conversation && historyImageScope_->workspace == workspace &&
         historyImageScope_->archived == archived) return;
     historyImageScope_ = HistoryImageScope{conversation, workspace, archived};
+    closeWorkflowForm();
     setPlanReview(std::nullopt);
     setUserQuestion(std::nullopt);
     closeReportPreview();

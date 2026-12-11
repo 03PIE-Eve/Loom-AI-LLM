@@ -4,6 +4,7 @@
 
 #include <QByteArray>
 #include <QJsonArray>
+#include <QJsonObject>
 #include <QStringList>
 #include <QUrl>
 #include <QVector>
@@ -12,8 +13,13 @@
 
 namespace loom_ai {
 
+namespace ports {
+struct WorkflowRunRequest;
+struct WorkflowStagePrompt;
+}
+
 enum class ModelProvider { Replay, Vllm };
-enum class ModelOutput { Text, Plan, ContextSummary, GoalRound, ReminderProposal, ConversationTitle };
+enum class ModelOutput { Text, Plan, ContextSummary, GoalRound, ReminderProposal, ConversationTitle, WorkflowStage };
 
 struct ModelConfig {
     ModelProvider provider = ModelProvider::Replay;
@@ -81,6 +87,11 @@ inline constexpr int maximumConversationTitleCharacters = 64;
 bool supportsConversationTitle(const ModelConfig& config);
 std::optional<ModelRequest> conversationTitleRequest(const ModelConfig& config, const QString& firstPrompt);
 std::optional<QString> decodeConversationTitle(const QString& output);
+bool supportsWorkflowStages(const ModelConfig& config);
+std::optional<ModelRequest> workflowStageRequest(const ModelConfig&, const ports::WorkflowRunRequest&,
+                                                const ports::WorkflowStagePrompt&, const std::optional<QJsonObject>& savedExtraction);
+QByteArray workflowStageDigest(const ModelRequest&);
+std::optional<QJsonObject> decodeWorkflowStageReply(const ModelRequest&, const ModelResult&);
 /** Measures the complete prompt on the approved local vLLM tokenizer, including an authorized current attachment. */
 std::optional<ModelTokenBudget> measureLocalContext(const ModelRequest& request, const Cancelled& cancelled);
 bool supportsAgentContext(const ModelConfig& config);

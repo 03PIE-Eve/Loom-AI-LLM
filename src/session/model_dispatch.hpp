@@ -96,6 +96,8 @@ public:
                          std::shared_ptr<ports::ModelReply> output) override;
     ports::Task generate(ports::UserQuestionScope, ports::ModelStep, ports::Delta,
                          std::shared_ptr<ports::ModelReply>) override;
+    ports::Task generateWorkflowStage(QString runId, ModelRequest request, plugin_runtime::CancellationToken,
+                                       std::shared_ptr<QJsonObject>);
     ports::Task measure(ports::ModelStep, int omittedPairs, std::shared_ptr<ports::AgentContextMeasurement>) override;
     ports::Task generateMeasured(QString runId, QString preparedCall, plugin_runtime::CancellationToken,
                                  ports::Delta, std::shared_ptr<ports::ModelReply>) override;
