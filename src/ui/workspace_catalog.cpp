@@ -175,9 +175,15 @@ void WorkbenchView::buildWorkspaceSelector(QVBoxLayout& layout, QWidget* sidebar
     layout.addLayout(row);
     setWorkspaces({}, {}, true);
     connect(workspaceSelector_, QOverload<int>::of(&QComboBox::activated), this, [this](int index) {
+        const auto id = workspaceSelector_->itemData(index).toString();
+        const bool all = index == 0;
         closeHistorySearch();
         closeHistoryImage();
-        emit workspaceRequested(workspaceSelector_->itemData(index).toString(), index == 0);
+        if (selectedWorkspace_ != id || allWorkspaces_ != all) {
+            revokeHistoryImageApproval(activeId_);
+            updateControls();
+        }
+        emit workspaceRequested(id, all);
     });
     connect(workspaceActions_, &QPushButton::clicked, this, &WorkbenchView::showWorkspaceActions);
     browseFiles_ = new QPushButton(tr("浏览工作区文件"), sidebar);
@@ -493,10 +499,12 @@ void WorkbenchView::sessionMenu(const QPoint& point)
 
 void WorkbenchView::setCatalogFilter(const QString& title, bool archived)
 {
-    if (title != sessionSearch_->text() || archived != archivedSessions_->isChecked()) sessionCatalogDirty_ = true;
-    if (archivedSessions_->isChecked() != archived) {
+    const bool archiveChanged = archivedSessions_->isChecked() != archived;
+    if (title != sessionSearch_->text() || archiveChanged) sessionCatalogDirty_ = true;
+    if (archiveChanged) {
         closeHistorySearch();
         closeHistoryImage();
+        revokeHistoryImageApproval(activeId_);
         closeDelegatedReview();
         closeDeliverables();
         closeConversationStatistics();
@@ -504,14 +512,17 @@ void WorkbenchView::setCatalogFilter(const QString& title, bool archived)
     const QSignalBlocker a(archivedSessions_), b(sessionSearch_);
     archivedSessions_->setChecked(archived);
     sessionSearch_->setText(title);
+    if (archiveChanged) updateControls();
 }
 
 void WorkbenchView::setWorkspaces(const QVector<WorkspaceSummary>& groups, const QString& id, bool all)
 {
-    if (groups != workspaces_ || selectedWorkspace_ != id || allWorkspaces_ != all) sessionCatalogDirty_ = true;
-    if (selectedWorkspace_ != id || allWorkspaces_ != all) {
+    const bool scopeChanged = selectedWorkspace_ != id || allWorkspaces_ != all;
+    if (groups != workspaces_ || scopeChanged) sessionCatalogDirty_ = true;
+    if (scopeChanged) {
         closeHistorySearch();
         closeHistoryImage();
+        revokeHistoryImageApproval(activeId_);
         closeDelegatedReview();
         closeDeliverables();
         closeConversationStatistics();
@@ -538,6 +549,7 @@ void WorkbenchView::setWorkspaces(const QVector<WorkspaceSummary>& groups, const
         if (id == group.id) selected = index;
     }
     workspaceSelector_->setCurrentIndex(selected);
+    if (scopeChanged) updateControls();
 }
 
 void WorkbenchView::showWorkspaceActions()

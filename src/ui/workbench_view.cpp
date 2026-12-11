@@ -188,9 +188,11 @@ void WorkbenchView::buildPage()
     connect(archived, &QCheckBox::toggled, this, [this, filter] {
         closeHistorySearch();
         closeHistoryImage();
+        revokeHistoryImageApproval(activeId_);
         closeDelegatedReview();
         closeDeliverables();
         closeConversationStatistics();
+        updateControls();
         filter();
     });
     buildSessionCatalog(*navigation, sidebar);
@@ -498,15 +500,19 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
     connect(addMaterial_, &QPushButton::clicked, this, &WorkbenchView::chooseMaterial);
     connect(addImage_, &QPushButton::clicked, this, &WorkbenchView::chooseImage);
     connect(removeMaterial_, &QPushButton::clicked, this, [this] {
-        auto& draft = drafts_[activeId_];
-        draft.clearAttachment();
-        ++draft.revision;
+        clearComposerAttachment(activeId_);
         updateControls();
     });
     connect(upload_, &QCheckBox::toggled, this, [this](bool enabled) {
-        auto& draft = drafts_[activeId_];
+        const auto origin = activeId_;
+        auto& draft = drafts_[origin];
+        if (enabled && draft.historyImage && !canUseHistoryImage(*draft.historyImage)) {
+            updateControls();
+            return;
+        }
         draft.upload = enabled;
         ++draft.revision;
+        if (!enabled && draft.historyImage) notifyHistoryImageApprovalRevoked(origin);
         updateControls();
     });
     connect(prompt_, &QPlainTextEdit::textChanged, this, [this] {
@@ -518,8 +524,10 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
     });
     connect(model_, &QPushButton::clicked, this, &WorkbenchView::openModelSettings);
     connect(mode_, QOverload<int>::of(&QComboBox::currentIndexChanged), this, [this] {
-        auto& draft = drafts_[activeId_];
-        if (draft.upload && (!draft.imagePath.isEmpty() || modelSettings_.autoCompactContext)) {
+        const auto origin = activeId_;
+        auto& draft = drafts_[origin];
+        if (draft.historyImage) revokeHistoryImageApproval(origin);
+        else if (draft.upload && (!draft.imagePath.isEmpty() || modelSettings_.autoCompactContext)) {
             draft.upload = false;
             ++draft.revision;
         }
@@ -540,12 +548,20 @@ void WorkbenchView::buildComposer(QVBoxLayout& layout)
 
 void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const QString& activeId, const QString& activeTitle)
 {
-    const bool changed = activeId_ != activeId;
+    const auto previous = activeId_;
+    const bool changed = previous != activeId;
     activeId_ = activeId;
+    if (changed) revokeHistoryImageApproval(previous);
     if (changed) invalidateWorkspaceBrowserSelection();
     if (catalogSessions_ != sessions) {
         catalogSessions_ = sessions;
         sessionCatalogDirty_ = true;
+        for (const auto& session : sessions) {
+            const auto draft = drafts_.constFind(session.id);
+            if (draft != drafts_.cend() && draft->historyImage &&
+                (session.archived || session.workspaceId != draft->historyImage->workspace))
+                clearComposerAttachment(session.id);
+        }
     }
     if (sessionCatalogDirty_) rebuildSessionCatalog();
     else if (changed) selectCatalogSession();
@@ -600,6 +616,12 @@ void WorkbenchView::setTranscript(const QVector<Message>& messages, const QStrin
             closeDelegatedReview();
         if (historyImage_ && !historyImageCurrent(historyImage_->conversation, historyImage_->run, historyImage_->name))
             closeHistoryImage();
+        const auto draft = drafts_.constFind(activeId_);
+        if (!historyLoading_ && draft != drafts_.cend() && draft->historyImage &&
+            !historyImageCurrent(activeId_, draft->historyImage->run, draft->historyImage->name)) {
+            clearComposerAttachment(activeId_);
+            updateControls();
+        }
         validateContextSummarySource();
         renderMessages();
         updateDelegatedReviewActions();
@@ -645,6 +667,9 @@ void WorkbenchView::setHistoryRequired(bool required, bool canChoose)
         dismissWorkspaceSearchArtifact();
         dismissScheduledWorkflows();
         closeHistoryImage();
+        const auto origins = drafts_.keys();
+        for (const auto& origin : origins)
+            if (drafts_.value(origin).historyImage) clearComposerAttachment(origin);
         closeDelegatedReview();
         closeDeliverables();
     }
@@ -671,12 +696,15 @@ void WorkbenchView::setModelSettings(const ModelSettings& settings)
     }
     if (routeChanged || imageCapabilityChanged || compactionChanged) {
         upload_->setDown(false);
-        for (auto& draft : drafts_) {
-            if (draft.upload && (routeChanged || compactionChanged || !draft.imagePath.isEmpty())) {
-                draft.upload = false;
-                ++draft.revision;
+        QStringList revoked;
+        for (auto it = drafts_.begin(); it != drafts_.end(); ++it) {
+            if (it->upload && (routeChanged || compactionChanged || !it->imagePath.isEmpty() || it->historyImage)) {
+                it->upload = false;
+                ++it->revision;
+                if (it->historyImage) revoked.append(it.key());
             }
         }
+        for (const auto& origin : revoked) notifyHistoryImageApprovalRevoked(origin);
         composerMenu_->refreshIfOpen();
     }
     const auto label = providerLabel(settings.provider);
@@ -892,8 +920,10 @@ void WorkbenchView::updateControls()
     updateScheduledWorkflowAction();
     const auto draft = drafts_.value(activeId_);
     const bool attached = draft.hasMaterial();
-    const bool withImage = !draft.imagePath.isEmpty();
+    const bool withImage = !draft.imagePath.isEmpty() || draft.historyImage;
     const bool imageAvailable = canSendImage();
+    const bool imageScope = !draft.historyImage || (historyImageOwnerMatches(*draft.historyImage) &&
+                            draft.historyImage->routeRevision == historyImageRouteRevision_);
     const bool enhanced = agentAvailable_ && mode_->currentData().toBool();
     const bool onlyMessages = enhanced && preset_->count() && !preset_->currentData(Qt::UserRole + 2).toBool();
     const auto selectedPreset = preset_->currentData().toString();
@@ -922,11 +952,14 @@ void WorkbenchView::updateControls()
         skillScope_->setToolTip(selectedPreset);
         skillScope_->setAccessibleDescription(selectedPreset);
     }
-    const bool remoteUpload = withImage ? imageAvailable
+    const bool remoteUpload = withImage ? imageAvailable && imageScope
         : attached && !onlyMessages && modelSettings_.provider == QStringLiteral("vllm");
     QString tooltip = withImage ? draft.imagePath : draft.materialPath;
     QString name = QFileInfo(tooltip).fileName();
-    if (!draft.excerpt.runId.isEmpty()) {
+    if (draft.historyImage) {
+        name = tr("历史图片 · %1").arg(draft.historyImage->name);
+        tooltip = draft.historyImage->name;
+    } else if (!draft.excerpt.runId.isEmpty()) {
         name = tr("公开回答 %1 · “%2”").arg(draft.excerpt.runId.left(8), draft.excerptPreview);
         tooltip = draft.excerpt.materialName();
     } else if (!draft.file.digest.isEmpty()) {
@@ -935,6 +968,8 @@ void WorkbenchView::updateControls()
     }
     if (withImage && !imageAvailable)
         name = tr("%1 · 图片需要启用支持图片的本机 vLLM 直接问答").arg(name);
+    else if (!imageScope)
+        name = tr("%1 · 图片来源已失效").arg(name);
     else if (!withImage && onlyMessages && attached)
         name = tr("%1 · 本轮只发送消息，资料留在草稿中").arg(name);
     material_->setText(name);
@@ -948,7 +983,7 @@ void WorkbenchView::updateControls()
     upload_->setVisible(remoteUpload);
     const auto pending = submissions_.constFind(activeId_);
     const bool budgetPending = pending != submissions_.cend() && pending->lockAttachmentApproval;
-    upload_->setEnabled(!budgetPending);
+    upload_->setEnabled(!budgetPending || (pending->historyImage && draft.historyImage));
     auto uploadScope = withImage ? tr("允许仅在本轮将图片发送至 %1（%2）").arg(modelSettings_.model, modelSettings_.endpoint)
                                  : tr("允许本轮将所选资料发送至本机模型 %1").arg(modelSettings_.endpoint);
     if (!enhanced && modelSettings_.autoCompactContext) uploadScope += tr("，含同一服务的 /tokenize 计量");
@@ -967,6 +1002,8 @@ void WorkbenchView::updateControls()
     addMaterial_->setEnabled(!historyRequired_);
     addImage_->setVisible(imageAvailable);
     addImage_->setEnabled(!historyRequired_ && !historyLoading_ && !running_);
+    if (historyImageUse_)
+        historyImageUse_->setEnabled(historyImage_ && historyImage_->reference && canUseHistoryImage(*historyImage_->reference));
     reviewTurn_->setEnabled(!running_ && !historyLoading_ && !historyRequired_);
     mode_->setEnabled(agentAvailable_ && !running_ && !historyRequired_);
     preset_->setVisible(enhanced && preset_->count() > 0);
@@ -974,10 +1011,35 @@ void WorkbenchView::updateControls()
     const bool presetReady = !enhanced || !preset_->count() || preset_->currentData(Qt::UserRole + 1).toBool();
     send_->setVisible(!running_);
     send_->setEnabled(presetReady && searchReady && (!routing || !routingSkills_.isEmpty()) && !running_ && !historyLoading_ && !historyRequired_ && approval_.id.isEmpty()
-        && !budgetPending && !draft.text.trimmed().isEmpty() && (!withImage || imageAvailable) && (!remoteUpload || draft.upload));
+        && !budgetPending && !draft.text.trimmed().isEmpty() && (!withImage || (imageAvailable && imageScope)) && (!remoteUpload || draft.upload));
     stop_->setVisible(running_);
     stop_->setEnabled(running_ && !stopping_);
     stop_->setText(stopping_ ? tr("正在停止…") : tr("停止"));
+}
+
+void WorkbenchView::clearComposerAttachment(const QString& origin)
+{
+    auto& draft = drafts_[origin];
+    const bool revoke = draft.historyImage.has_value();
+    draft.clearAttachment();
+    ++draft.revision;
+    if (revoke) notifyHistoryImageApprovalRevoked(origin);
+}
+
+void WorkbenchView::revokeHistoryImageApproval(const QString& origin)
+{
+    auto draft = drafts_.find(origin);
+    if (draft == drafts_.end() || !draft->historyImage || !draft->upload) return;
+    draft->upload = false;
+    ++draft->revision;
+    notifyHistoryImageApprovalRevoked(origin);
+}
+
+void WorkbenchView::notifyHistoryImageApprovalRevoked(const QString& origin)
+{
+    auto submitted = submissions_.find(origin);
+    if (submitted != submissions_.end() && submitted->historyImage) submitted->historyImageApprovalRevoked = true;
+    emit historyImageApprovalRevoked(origin);
 }
 
 void WorkbenchView::chooseMaterial()
@@ -988,10 +1050,8 @@ void WorkbenchView::chooseMaterial()
     chooser->setNameFilter(tr("文本与 Markdown (*.txt *.md *.markdown)"));
     const auto session = activeId_;
     connect(chooser, &QFileDialog::fileSelected, this, [this, session](const QString& path) {
-        auto& draft = drafts_[session];
-        draft.clearAttachment();
-        draft.materialPath = path;
-        ++draft.revision;
+        clearComposerAttachment(session);
+        drafts_[session].materialPath = path;
         updateControls();
     });
     chooser->open();
@@ -1007,18 +1067,22 @@ void WorkbenchView::chooseImage()
     chooser->setNameFilter(tr("图片 (*.png *.jpg *.jpeg)"));
     connect(chooser, &QFileDialog::fileSelected, this, [this, session = activeId_](const QString& path) {
         if (session != activeId_ || !addImage_->isEnabled() || !canSendImage() || path.isEmpty()) return;
-        auto& draft = drafts_[session];
-        draft.upload = false;
-        ++draft.revision;
         QFile source(path);
         const auto bytes = QFileInfo(source).isFile() && source.open(QIODevice::ReadOnly)
             ? source.read(loom_ai::maxModelImageBytes + 1) : QByteArray{};
         if (bytes.isEmpty() || bytes.size() > loom_ai::maxModelImageBytes || source.error() != QFileDevice::NoError) {
+            auto& draft = drafts_[session];
+            if (draft.historyImage) revokeHistoryImageApproval(session);
+            else {
+                draft.upload = false;
+                ++draft.revision;
+            }
             showStatus(tr("无法读取图片，或图片超过 4 MiB。"));
             updateControls();
             return;
         }
-        draft.clearAttachment();
+        clearComposerAttachment(session);
+        auto& draft = drafts_[session];
         draft.imagePath = path;
         draft.imageSha256 = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256);
         updateControls();
@@ -1048,11 +1112,10 @@ void WorkbenchView::chooseExcerpt(const Message& answer)
     connect(actions, &QDialogButtonBox::accepted, dialog, [this, dialog, text, session = activeId_, id = answer.runId] {
         const auto cursor = text->textCursor();
         if (!cursor.hasSelection()) return;
+        clearComposerAttachment(session);
         auto& draft = drafts_[session];
-        draft.clearAttachment();
         draft.excerpt = {id, cursor.selectionStart(), cursor.selectionEnd() - cursor.selectionStart()};
         draft.excerptPreview = cursor.selectedText().left(80).simplified();
-        ++draft.revision;
         updateControls();
         dialog->accept();
     });
@@ -1175,10 +1238,29 @@ HistoryExcerpt WorkbenchView::submittedExcerpt(const QString& originSession, con
     return it != submissions_.cend() && it->id == submissionId ? it->excerpt : HistoryExcerpt{};
 }
 
+std::optional<HistoryImageReference> WorkbenchView::submittedHistoryImage(const QString& origin, const QString& submissionId) const
+{
+    const auto it = submissions_.constFind(origin);
+    return it != submissions_.cend() && it->id == submissionId ? it->historyImage : std::nullopt;
+}
+
+bool WorkbenchView::historyImageApprovalCurrent(const QString& origin, const QString& submissionId) const
+{
+    const auto submitted = submissions_.constFind(origin);
+    const auto draft = drafts_.constFind(origin);
+    if (origin != activeId_ || submitted == submissions_.cend() || submitted->id != submissionId ||
+        submitted->historyImageApprovalRevoked || !submitted->historyImage || draft == drafts_.cend() ||
+        !draft->historyImage || !draft->upload || draft->historyImageChosenAt != submitted->historyImageChosenAt) return false;
+    const auto& reference = *submitted->historyImage;
+    return reference == *draft->historyImage && reference.routeRevision == historyImageRouteRevision_ && canSendImage() &&
+        !delegatedReviewPage_ && historyImageOwnerMatches(reference) && historyImageCurrent(origin, reference.run, reference.name);
+}
+
 void WorkbenchView::submit()
 {
     if (historyLoading_ || delegatedReviewPage_ || !send_->isEnabled()) return;
     const auto draft = drafts_.value(activeId_);
+    if (draft.historyImage && (!draft.upload || !canUseHistoryImage(*draft.historyImage))) return;
     if (draft.text.trimmed() == QStringLiteral("/goal")) {
         if (goalState_.visible) openGoal();
         else showStatus(tr("启用支持目标执行的 Agent 后可以创建会话目标"));
@@ -1194,13 +1276,17 @@ void WorkbenchView::submit()
     QVector<WorkspaceDirectoryReference> directories;
     directories.reserve(draft.directories.size());
     for (const auto& mention : draft.directories) directories.append(mention.reference);
-    submissions_.insert(activeId_, {token, draft.revision, onlyMessages && draft.hasMaterial(),
+    submissions_.insert(activeId_, {token, draft.revision, !draft.historyImage && onlyMessages && draft.hasMaterial(),
                                     onlyMessages ? HistoryExcerpt{} : draft.excerpt, onlyMessages ? WorkspaceFileDraft{} : draft.file,
                                     reviewTurn_->isChecked() ? reviewRoot_ : WorkspaceReviewScope{},
                                     enhanced && preset_->currentData() == "skill-routing" ? routingSkills_ : QVector<loom_ai::ports::AgentPreset>{},
-                                    std::move(search), !enhanced && modelSettings_.autoCompactContext && draft.hasMaterial(),
-                                    std::move(directories)});
+                                    std::move(search), draft.historyImage.has_value() || (!enhanced && modelSettings_.autoCompactContext && draft.hasMaterial()),
+                                    std::move(directories), draft.historyImage, draft.historyImageChosenAt});
     updateControls();
+    if (draft.historyImage) {
+        emit historyImageSendRequested(draft.text.trimmed(), draft.upload, token);
+        return;
+    }
     if (!draft.imagePath.isEmpty()) {
         emit imageSendRequested(draft.text.trimmed(), draft.imagePath, draft.upload, token, draft.imageSha256);
         return;
@@ -1217,6 +1303,7 @@ void WorkbenchView::acceptSend(const QString& originSession, const QString& subm
     if (it == submissions_.end() || it->id != submissionId) return;
     const auto revision = it->revision;
     const bool keptMaterial = it->keptMaterial;
+    const auto imageChosenAt = it->historyImageChosenAt;
     if (activeId_ == originSession && !it->review.workspace.isEmpty()) reviewTurn_->setChecked(false);
     submissions_.erase(it);
     if (drafts_.value(originSession).revision == revision) {
@@ -1238,6 +1325,13 @@ void WorkbenchView::acceptSend(const QString& originSession, const QString& subm
             const QSignalBlocker blocker(prompt_);
             prompt_->clear();
             updateDirectoryDraftHighlights();
+        }
+    } else if (imageChosenAt) {
+        auto draft = drafts_.find(originSession);
+        if (draft != drafts_.end() && draft->historyImageChosenAt == imageChosenAt) {
+            // The question draft may have changed while this one-turn reference was admitted.
+            draft->clearAttachment();
+            ++draft->revision;
         }
     }
     updateControls();
@@ -1606,6 +1700,67 @@ bool WorkbenchView::historyImageCurrent(const QString& conversation, const QStri
         });
 }
 
+bool WorkbenchView::historyImageOwnerMatches(const HistoryImageReference& reference) const
+{
+    if (reference.conversation.isEmpty() || reference.archived || archivedSessions_->isChecked() ||
+        (!allWorkspaces_ && reference.workspace != selectedWorkspace_)) return false;
+    if (historyImageScope_)
+        return historyImageScope_->conversation == reference.conversation && historyImageScope_->workspace == reference.workspace &&
+            !historyImageScope_->archived;
+    const auto row = std::find_if(catalogSessions_.cbegin(), catalogSessions_.cend(), [&](const SessionSummary& item) {
+        return item.id == reference.conversation;
+    });
+    return row != catalogSessions_.cend() && !row->archived && row->workspaceId == reference.workspace;
+}
+
+bool WorkbenchView::canUseHistoryImage(const HistoryImageReference& reference) const
+{
+    return !running_ && !delegatedReviewPage_ && canSendImage() && reference.routeRevision == historyImageRouteRevision_ &&
+        historyImageOwnerMatches(reference) && historyImageCurrent(reference.conversation, reference.run, reference.name);
+}
+
+void WorkbenchView::setHistoryImageScope(const QString& conversation, const QString& workspace, bool archived)
+{
+    if (historyImageScope_ && historyImageScope_->conversation == conversation && historyImageScope_->workspace == workspace &&
+        historyImageScope_->archived == archived) return;
+    historyImageScope_ = HistoryImageScope{conversation, workspace, archived};
+    closeHistoryImage();
+    const auto draft = drafts_.constFind(conversation);
+    if (draft != drafts_.cend() && draft->historyImage && (archived || draft->historyImage->workspace != workspace))
+        clearComposerAttachment(conversation);
+    updateControls();
+}
+
+void WorkbenchView::invalidateHistoryImageApproval(quint64 routeRevision)
+{
+    if (historyImageRouteRevision_ == routeRevision) return;
+    historyImageRouteRevision_ = routeRevision;
+    closeHistoryImage();
+    QStringList revoked;
+    for (auto it = drafts_.begin(); it != drafts_.end(); ++it) {
+        if (!it->historyImage) continue;
+        it->historyImage->routeRevision = routeRevision;
+        it->upload = false;
+        ++it->revision;
+        revoked.append(it.key());
+    }
+    for (const auto& origin : revoked) notifyHistoryImageApprovalRevoked(origin);
+    updateControls();
+}
+
+void WorkbenchView::chooseHistoryImage()
+{
+    if (!historyImage_ || !historyImage_->reference || !canUseHistoryImage(*historyImage_->reference)) return;
+    const auto reference = *historyImage_->reference;
+    clearComposerAttachment(reference.conversation);
+    auto& draft = drafts_[reference.conversation];
+    draft.historyImage = reference;
+    draft.historyImageChosenAt = draft.revision;
+    if (historyImageDialog_) historyImageDialog_->accept();
+    prompt_->setFocus();
+    updateControls();
+}
+
 void WorkbenchView::updateHistoryImageActions()
 {
     const bool available = !historyRequired_ && !historyLoading_ && !activeId_.isEmpty() && transcriptSession_ == activeId_;
@@ -1635,15 +1790,21 @@ void WorkbenchView::requestHistoryImage(const QString& conversation, const QStri
         layout->addWidget(historyImageStatus_);
         layout->addWidget(historyImageScroll_, 1);
         auto* actions = new QDialogButtonBox(QDialogButtonBox::Close, historyImageDialog_);
+        historyImageUse_ = actions->addButton(tr("引用到本轮"), QDialogButtonBox::ActionRole);
+        historyImageUse_->setObjectName(QStringLiteral("loomAiUseHistoryImage"));
+        historyImageUse_->setToolTip(tr("在当前会话使用支持图片的本机模型直接问答"));
+        connect(historyImageUse_, &QPushButton::clicked, this, &WorkbenchView::chooseHistoryImage);
         connect(actions, &QDialogButtonBox::rejected, historyImageDialog_.data(), &QDialog::reject);
         layout->addWidget(actions);
         connect(historyImageDialog_.data(), &QDialog::finished, this, [this] {
             historyImage_.reset();
             historyImagePixels_->clear();
+            historyImageUse_ = nullptr;
             historyImageDialog_.clear();
         });
     }
     historyImage_ = HistoryImageSelection{conversation, run, name};
+    historyImageUse_->setEnabled(false);
     historyImagePixels_->clear();
     historyImagePixels_->setAccessibleName(tr("预览图片 · %1").arg(name));
     historyImageScroll_->hide();
@@ -1655,7 +1816,7 @@ void WorkbenchView::requestHistoryImage(const QString& conversation, const QStri
 }
 
 void WorkbenchView::showHistoryImage(const QString& conversation, const QString& run, const QString& name,
-                                     const QByteArray& encoded)
+                                     const QByteArray& encoded, const HistoryImageReference& reference)
 {
     if (!historyImageDialog_ || !historyImage_ || !historyImage_->pending || historyImage_->conversation != conversation ||
         historyImage_->run != run || !historyImageCurrent(conversation, run, historyImage_->name)) return;
@@ -1670,6 +1831,13 @@ void WorkbenchView::showHistoryImage(const QString& conversation, const QString&
     historyImagePixels_->resize(pixmap.size());
     historyImageStatus_->hide();
     historyImageScroll_->show();
+    const bool matchingType = (reference.mimeType == "image/png" && encoded.startsWith("\x89PNG\r\n\x1a\n")) ||
+        (reference.mimeType == "image/jpeg" && encoded.startsWith("\xff\xd8\xff"));
+    if (reference.conversation == conversation && reference.run == run && reference.name == name && matchingType &&
+        reference.sha256 == QCryptographicHash::hash(encoded, QCryptographicHash::Sha256).toHex()) {
+        historyImage_->reference = reference;
+        historyImageUse_->setEnabled(canUseHistoryImage(reference));
+    }
 }
 
 void WorkbenchView::closeHistoryImage()

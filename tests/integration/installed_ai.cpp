@@ -1354,7 +1354,7 @@ void child(const QStringList& original, const QString& phase, const QString& dir
     const auto timeout = phase == "live-agent-workspace-query" ? 415000 :
         (phase == "live-agent-workspace-search" || phase == "live-agent-workspace-read" ||
          phase == "live-agent-workspace-artifact") ? 235000 : phase.startsWith("goal-") ? 155000 :
-        phase == "reminder-management" ? 220000 : phase == "image-attach" ? 175000 :
+        phase == "reminder-management" ? 220000 : phase == "image-attach" || phase.startsWith("image-reuse-") ? 175000 :
         phase.startsWith("auto-compaction-") ? 210000 : phase == "auto-title-live" ? 100000 :
         phase == "run-workspace-review" ? 145000 : (liveModel ? 105000 : 30000);
     if (!process.waitForFinished(timeout)) {
@@ -1422,6 +1422,8 @@ int main(int argc, char** argv)
 #else
             const QStringList agentContextPhases;
 #endif
+            const QStringList imageReusePhases{"image-reuse-init", "image-reuse-send", "image-reuse-reopen",
+                                               "image-reuse-archived", "image-reuse-tamper"};
             const QStringList reminderPhases{"reminder-init", "reminder-init-other", "reminder-create", "reminder-check-other",
                                             "reminder-deliver", "reminder-reopen", "calendar-old", "calendar-create",
                                             "calendar-reopen", "calendar-deliver", "calendar-final", "reminder-init-management",
@@ -1430,7 +1432,7 @@ int main(int argc, char** argv)
                                              "legacy-agent-workspace-artifact", "restore-agent-workspace-artifact"};
             verify(live.isEmpty() || compactionPhases.contains(live) || titlePhases.contains(live) || indexedHistoryPhases.contains(live) ||
                 catalogPhases.contains(live) || orderPhases.contains(live) || directoryReferencePhases.contains(live) ||
-                agentContextPhases.contains(live) ||
+                agentContextPhases.contains(live) || imageReusePhases.contains(live) ||
                 artifactPhases.contains(live) || workflowPhases.contains(live) || scheduledPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
@@ -1534,6 +1536,12 @@ int main(int argc, char** argv)
                 child(arguments, "image-reopen", shared);
                 return 0;
             }
+            if (imageReusePhases.contains(live)) {
+                const auto shared = qEnvironmentVariable("LOOM_AI_IMAGE_REUSE_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated image-reuse trial");
+                child(arguments, live, shared);
+                return 0;
+            }
             if (live.endsWith("-agent-workspace-search")) {
                 const auto shared = qEnvironmentVariable("LOOM_AI_AGENT_WORKSPACE_SEARCH_TRIAL");
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated Agent workspace search trial");
@@ -1633,6 +1641,18 @@ int main(int argc, char** argv)
         else if (phase == QStringLiteral("reverse")) exerciseReverse(input, root);
         else if (phase == QStringLiteral("live")) exerciseLive(input, root);
         else if (phase == "image-attach" || phase == "image-reopen") exerciseImages(input, root, phase == "image-reopen");
+        else if (phase.startsWith("image-reuse-")) {
+            const QDir trial(root);
+            InstalledHost host(input.runtime, trial.filePath("workspace"));
+            if (phase == "image-reuse-init") {
+                install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+            }
+            host.showChat();
+            waitForDirectOnly(host);
+            exerciseInstalledHistoryImageReuse(host, root, input.evidence, phase);
+            host.close();
+        }
         else if (phase == QStringLiteral("live-catalog")) exerciseLiveCatalog(input, root, false);
         else if (phase == QStringLiteral("reopen-catalog")) exerciseLiveCatalog(input, root, true);
         else if (phase == "live-delegation" || phase == "reopen-delegation")

@@ -17,6 +17,7 @@
 #include <QStringList>
 #include <QVector>
 #include <QWidget>
+#include <optional>
 
 class QCheckBox;
 class QComboBox;
@@ -80,6 +81,20 @@ struct Reference {
     QString label;
     QString text;
     QString materialId;
+};
+
+struct HistoryImageReference {
+    QString conversation, run, workspace, name, mimeType;
+    QByteArray sha256;
+    bool archived = false;
+    quint64 routeRevision = 0;
+
+    bool operator==(const HistoryImageReference& other) const
+    {
+        return conversation == other.conversation && run == other.run && workspace == other.workspace &&
+            name == other.name && mimeType == other.mimeType && sha256 == other.sha256 &&
+            archived == other.archived && routeRevision == other.routeRevision;
+    }
 };
 
 struct PlanStep {
@@ -150,8 +165,12 @@ public:
     void revealHistoryHit(const QString& sessionId, const QString& runId, bool answer);
     void setTranscript(const QVector<Message>& messages, const QString& draft = {});
     void showHistoryImage(const QString& conversation, const QString& run, const QString& name,
-                          const QByteArray& encoded);
+                          const QByteArray& encoded, const HistoryImageReference& reference = {});
     void closeHistoryImage();
+    void setHistoryImageScope(const QString& conversation, const QString& workspace, bool archived);
+    void invalidateHistoryImageApproval(quint64 routeRevision);
+    std::optional<HistoryImageReference> submittedHistoryImage(const QString& origin, const QString& submissionId) const;
+    bool historyImageApprovalCurrent(const QString& origin, const QString& submissionId) const;
     void showDelegatedReview(const QString& conversation, const QString& run, const QString& childId,
                              const QString& prompt, const QString& report, const QString& model, bool copied);
     void closeDelegatedReview();
@@ -234,6 +253,8 @@ Q_SIGNALS:
                        bool allowMaterialUpload, bool agentMode, const QString& submissionId, const QString& presetId);
     void imageSendRequested(const QString& prompt, const QString& path, bool approved, const QString& submissionId,
                             const QByteArray& sourceSha256);
+    void historyImageSendRequested(const QString& prompt, bool approved, const QString& submissionId);
+    void historyImageApprovalRevoked(const QString& origin);
     void presetRequested(const QString& conversationId, const QString& presetId);
     void stopRequested();
     void modelSettingsRequested(const QString& provider, const QString& model,
@@ -275,6 +296,8 @@ private:
         QString materialPath;
         QString imagePath;
         QByteArray imageSha256;
+        std::optional<HistoryImageReference> historyImage;
+        quint64 historyImageChosenAt = 0;
         HistoryExcerpt excerpt;
         QString excerptPreview;
         WorkspaceFileDraft file;
@@ -282,12 +305,14 @@ private:
         bool upload = false;
         quint64 revision = 0;
         bool hasMaterial() const
-        { return !materialPath.isEmpty() || !imagePath.isEmpty() || !excerpt.runId.isEmpty() || !file.digest.isEmpty(); }
+        { return !materialPath.isEmpty() || !imagePath.isEmpty() || historyImage || !excerpt.runId.isEmpty() || !file.digest.isEmpty(); }
         void clearAttachment()
         {
             materialPath.clear();
             imagePath.clear();
             imageSha256.clear();
+            historyImage.reset();
+            historyImageChosenAt = 0;
             excerpt = {};
             excerptPreview.clear();
             file = {};
@@ -321,6 +346,9 @@ private:
     void buildApproval(QVBoxLayout& layout);
     void chooseMaterial();
     void chooseImage();
+    void clearComposerAttachment(const QString& origin);
+    void revokeHistoryImageApproval(const QString& origin);
+    void notifyHistoryImageApprovalRevoked(const QString& origin);
     bool canSendImage() const;
     void chooseExcerpt(const Message& answer);
     void openModelSettings();
@@ -339,6 +367,9 @@ private:
     void requestHistoryImage(const QString& conversation, const QString& run, const QString& name);
     void updateHistoryImageActions();
     bool historyImageCurrent(const QString& conversation, const QString& run, const QString& name) const;
+    bool historyImageOwnerMatches(const HistoryImageReference& reference) const;
+    bool canUseHistoryImage(const HistoryImageReference& reference) const;
+    void chooseHistoryImage();
     void showReport(const Message& message, QWidget* owner = nullptr);
     void showMarkdownReport(QString markdown, QWidget* owner);
     void openDeliverables();
@@ -390,13 +421,21 @@ private:
     struct HistoryImageSelection {
         QString conversation, run, name;
         bool pending = true;
+        std::optional<HistoryImageReference> reference;
+    };
+    struct HistoryImageScope {
+        QString conversation, workspace;
+        bool archived = false;
     };
     std::optional<HistoryImageSelection> historyImage_;
+    std::optional<HistoryImageScope> historyImageScope_;
+    quint64 historyImageRouteRevision_ = 0;
     QPointer<QDialog> historyImageDialog_;
     QLabel* historyImageName_ = nullptr;
     QLabel* historyImageStatus_ = nullptr;
     QLabel* historyImagePixels_ = nullptr;
     QScrollArea* historyImageScroll_ = nullptr;
+    QPushButton* historyImageUse_ = nullptr;
     QString searchRequest_;
     bool indexedHistorySearch_ = false;
     QVector<WorkspaceSummary> workspaces_;
@@ -479,6 +518,9 @@ private:
         loom_ai::ports::WorkspaceSearchScope search;
         bool lockAttachmentApproval = false;
         QVector<WorkspaceDirectoryReference> directories;
+        std::optional<HistoryImageReference> historyImage;
+        quint64 historyImageChosenAt = 0;
+        bool historyImageApprovalRevoked = false;
     };
     QHash<QString, Submitted> submissions_;
     QVector<loom_ai::ports::AgentPreset> routingSkills_;
