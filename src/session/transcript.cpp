@@ -51,12 +51,15 @@ QString presetLabel(const QString& value)
 }
 
 QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const QVector<HistoryEvent>& events,
-                                      const QVector<HistoryDelegatedReview>& reviews)
+                                      const QVector<HistoryDelegatedReview>& reviews,
+                                      const QVector<HistoryTeamResultLink>& teamResults)
 {
     QHash<QString, QVector<const HistoryEvent*>> byRun;
     for (const auto& event : events) byRun[event.runId].append(&event);
     QHash<QString, QString> childByRun;
     for (const auto& review : reviews) childByRun.insert(review.runId, review.childId);
+    QHash<QString, QVector<ui::TeamResultLink>> teamByRun;
+    for (const auto& child : teamResults) teamByRun[child.runId].append({child.childId, child.role});
     QVector<ui::Message> result;
     for (const auto& turn : turns) {
         if (turn.presetId == workflowTemplatePreset) {
@@ -121,6 +124,7 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
             }
             answer.workspaceReview = workspaceReview;
             answer.delegatedReviewChildId = childByRun.value(turn.runId);
+            if (turn.presetId == teamTextPreset) answer.teamResults = teamByRun.value(turn.runId);
             result.append(std::move(answer));
         } else if (turn.status != "running" && turn.status != "cancelling" && turn.status != "awaiting_input") {
             const auto status = turn.status == "cancelled" ? QObject::tr("已停止") :
@@ -130,6 +134,7 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
                 turn.presetId == teamTextPreset;
             ui::Message end{ui::Message::Kind::System, reason, {}, {}, turn.runId, freshScope ? QString{} : turn.taskId};
             end.workspaceReview = workspaceReview;
+            if (turn.presetId == teamTextPreset) end.teamResults = teamByRun.value(turn.runId);
             result.append(std::move(end));
         }
     }

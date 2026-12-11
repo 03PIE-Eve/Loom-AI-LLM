@@ -7,7 +7,13 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QLabel>
+#include <QMenu>
+#include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QSaveFile>
 #include <QScrollArea>
@@ -27,6 +33,7 @@ const auto seedReply = QStringLiteral("Team seed private acknowledgement.");
 const auto completeText = QStringLiteral("TEAM-COMPLETE-2601. The Bluebird archive opens on Monday at 10. Rosa will check the labels.");
 const auto failureText = QStringLiteral("TEAM-FAILURE-2601. The Lantern archive opens on Thursday. Jules will check the labels.");
 const auto cancelText = QStringLiteral("TEAM-CANCEL-2601. The Willow archive opens on Friday. Robin will check the labels.");
+const auto partialText = QStringLiteral("TEAM-PARTIAL-2601. The Orchard archive opens on Tuesday. Pat will check the labels.");
 const auto directText = QStringLiteral("TEAM-DIRECT-2601. Say the fixture's independent response.");
 const auto directReply = QStringLiteral("Team standalone fixture response.");
 
@@ -96,6 +103,7 @@ QByteArray previewReport(InstalledHost& host, const QString& marker, const QStri
 QString markerFor(const QString& caseId)
 {
     if (caseId == "team-failure") return QStringLiteral("TEAM-SUMMARY-SURVIVED-2601");
+    if (caseId == "team-partial") return QStringLiteral("TEAM-SUMMARY-BEFORE-STOP-2601");
     if (qEnvironmentVariable("LOOM_AI_TEAM_TEXT_LIVE") == "1") return QStringLiteral("审阅");
     return QStringLiteral("TEAM-REVIEW-COMPLETED-2601");
 }
@@ -122,13 +130,138 @@ void checkCancelled(InstalledHost& host)
     }, "cancelled team Run was not visible in its original conversation");
     verify(!reportForAnswer(host, QStringLiteral("TEAM-CANCEL-REPLY-2601")), "cancelled team Run produced a model report");
 }
+
+QString roleTitle(const QJsonObject& role)
+{
+    return role.value("role").toString() == QStringLiteral("reviewer") ? QStringLiteral("文字审阅") : QStringLiteral("结构化摘要");
+}
+
+void openRoleFromCatalog(InstalledHost& host, const char* anchor, const QString& title)
+{
+    auto* button = control<QPushButton>(host, anchor);
+    verify(button->isVisible() && button->isEnabled(), "the parent or child catalog was unavailable");
+    button->click();
+    auto* menu = control<QMenu>(host, "loomAiDelegatedReviewCatalog");
+    verify(menu->isVisible() && menu->actions().size() == 2, "the active conversation catalog must list its two roles");
+    for (auto* action : menu->actions()) {
+        if (!action->text().contains(title)) continue;
+        action->trigger();
+        return;
+    }
+    verify(false, "the selected role was missing from the conversation catalog");
+}
+
+QWidget* verifyTeamRole(InstalledHost& host, const QJsonObject& expected, const QJsonObject& role)
+{
+    const auto title = roleTitle(role);
+    QWidget* page = nullptr;
+    until([&] {
+        page = host.chat()->findChild<QWidget*>("loomAiTeamResult");
+        if (!page || !page->isVisible()) return false;
+        const auto* heading = page->findChild<QLabel*>("loomAiDelegatedReviewTitle");
+        return heading && heading->text().contains(title);
+    }, "the role did not open in the parent conversation pane");
+    verify(!page->isWindow() && !control<QPlainTextEdit>(host, "loomAiPrompt")->isVisible(),
+           "the result was not a same-page read-only child view");
+    const auto* prompt = page->findChild<QPlainTextEdit*>("loomAiTeamResultPrompt");
+    verify(prompt && prompt->isReadOnly() && prompt->toPlainText() == expected.value("prompt").toString(),
+           "the saved role result showed a different parent prompt");
+    const auto* statusLabel = page->findChild<QLabel*>("loomAiTeamResultStatus");
+    const auto status = role.value("status").toString();
+    const auto expectedStatus = status == "completed" ? QStringLiteral("已完成") :
+        status == "failed" ? QStringLiteral("失败") : QStringLiteral("已取消");
+    verify(statusLabel && statusLabel->text().contains(expectedStatus), "the role did not show its recorded terminal state");
+    const auto* report = page->findChild<QTextBrowser*>("loomAiTeamResultReport");
+    const auto text = role.value("text").toString();
+    if (status == "completed") {
+        verify(!text.isEmpty() && report && report->isReadOnly() && report->toPlainText() == text,
+               "the saved role text was changed, combined, or misattributed");
+    } else {
+        verify(text.isEmpty() && (!report || report->toPlainText().isEmpty()), "an unsuccessful role exposed report text");
+        if (status == "failed") {
+            const auto* error = page->findChild<QLabel*>("loomAiTeamResultError");
+            verify(error && error->text().contains(QStringLiteral("模型调用失败")) && !error->text().contains("Synthetic private"),
+                   "the role did not expose its public failure disposition");
+        }
+    }
+    return page;
+}
+
+void verifySavedTeamResults(InstalledHost& host, const QDir& trial, const QDir& evidence, const QString& phase)
+{
+    QFile expectedFile(trial.filePath("team-results-expected.json"));
+    verify(expectedFile.open(QIODevice::ReadOnly), "the original saved team projection fixture is absent");
+    const auto results = QJsonDocument::fromJson(expectedFile.readAll()).array();
+    verify(results.size() == 3, "the original completed, failed and stopped Runs were not captured");
+    auto* composer = control<QPlainTextEdit>(host, "loomAiPrompt");
+    for (const auto& run : results) {
+        const auto expected = run.toObject();
+        const auto session = expected.value("conversation").toString();
+        const auto runId = expected.value("run").toString();
+        const auto roles = expected.value("roles").toArray();
+        verify(roles.size() == 2 && !session.isEmpty() && !runId.isEmpty(), "invalid saved team expectation");
+        const auto review = roles.at(0).toObject();
+        const auto summary = roles.at(1).toObject();
+
+        selectSession(host, session);
+        // Wait for the identity-bearing transcript rather than accepting a stale
+        // catalog or answer while a different conversation is still loading.
+        until([&] { return composer->isVisible() && reportForAnswer(host, markerFor(session)); },
+              "the new parent transcript was not loaded after selecting its conversation");
+        control<QPushButton>(host, "loomAiFindToggle")->setChecked(true);
+        auto* outline = control<QComboBox>(host, "loomAiOutline");
+        if (session == "team-completed") {
+            const int competingAnchor = outline->findData("question-" + runId);
+            verify(competingAnchor >= 0 && QMetaObject::invokeMethod(outline, "activated", Q_ARG(int, competingAnchor)) &&
+                   outline->currentData().toString() != runId, "the competing original question could not be selected");
+            auto* scroll = control<QScrollArea>(host, "loomAiTranscriptScroll");
+            QPushButton* action = nullptr;
+            for (auto* button : scroll->findChildren<QPushButton*>("loomAiOpenTeamResult")) {
+                if (button->text().contains(roleTitle(review))) action = button;
+            }
+            verify(action && action->isVisible() && action->isEnabled(), "the original parent answer had no review navigation");
+            action->click();
+        } else {
+            openRoleFromCatalog(host, "loomAiDelegatedReviews", roleTitle(review));
+        }
+        verifyTeamRole(host, expected, review);
+        openRoleFromCatalog(host, "loomAiChildSessionCatalogButton", roleTitle(summary));
+        const QPointer<QWidget> child = verifyTeamRole(host, expected, summary);
+        verify(child->grab().save(evidence.filePath(phase + "-" + session + ".png")), "could not capture the saved role view");
+        auto* back = child->findChild<QPushButton*>("loomAiReturnFromDelegatedReview");
+        verify(back, "the role page did not offer a return to the original Run");
+        back->click();
+        until([&] { return (!child || !child->isVisible()) && composer->isVisible() && outline->currentData().toString() == runId; },
+              "return did not navigate to the exact original parent answer");
+    }
+
+    openRoleFromCatalog(host, "loomAiDelegatedReviews", QStringLiteral("结构化摘要"));
+    const QPointer<QWidget> old = verifyTeamRole(host, results.at(2).toObject(), results.at(2).toObject().value("roles").toArray().at(1).toObject());
+    selectSession(host, "team-direct");
+    until([&] {
+        return (!old || !old->isVisible()) && composer->isVisible() && !control<QPushButton>(host, "loomAiDelegatedReviews")->isVisible();
+    }, "switching to a different conversation left the original role page or catalog visible");
+}
 }
 
 void exerciseInstalledTeamText(InstalledHost& host, const QString& phase, const QString& root, const QString& screenshots)
 {
     const QDir trial(root);
     const QDir evidence(screenshots);
-    if (phase == "team-text-standalone") {
+    if (phase == "team-text-results-legacy-agent" || phase == "team-text-results-standalone") {
+        auto* presets = control<QComboBox>(host, "loomAiAgentPreset");
+        const auto teamAvailable = [presets] {
+            const auto index = presets->findData(presetId);
+            return index >= 0 && presets->itemData(index, Qt::UserRole + 1).toBool();
+        };
+        if (phase == "team-text-results-legacy-agent") {
+            until(teamAvailable, "the older installed Agent was not available");
+        } else {
+            verify(!teamAvailable() && !control<QComboBox>(host, "loomAiMode")->isEnabled(),
+                   "the removed Agent still advertised an executable team option");
+        }
+        verifySavedTeamResults(host, trial, evidence, phase);
+    } else if (phase == "team-text-standalone") {
         selectSession(host, "team-direct");
         auto* preset = control<QComboBox>(host, "loomAiAgentPreset");
         verify(preset->findData(presetId) < 0 && !control<QComboBox>(host, "loomAiMode")->isEnabled(),
@@ -176,6 +309,15 @@ void exerciseInstalledTeamText(InstalledHost& host, const QString& phase, const 
         stop->click();
         checkCancelled(host);
         host.capture(evidence.filePath("team-cancelled.png"));
+    } else if (phase == "team-text-partial") {
+        selectSession(host, "team-partial");
+        activateTeam(host);
+        submit(host, partialText, true);
+        auto* stop = control<QPushButton>(host, "loomAiStop");
+        until([&] { return stop->isVisible() && QFileInfo::exists(trial.filePath("team-text-partial-held")); },
+              "the partial team case did not persist the earlier role with its sibling still held", 25000);
+        stop->click();
+        recordReport(trial, evidence, host, "team-partial");
     } else {
         verify(false, "unknown team-text installed phase");
     }

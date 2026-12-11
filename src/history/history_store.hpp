@@ -177,6 +177,16 @@ struct HistoryDelegatedReview {
     bool copied = false;
 };
 
+struct HistoryTeamResultLink {
+    QString runId, childId;
+    ports::TeamTextRole role;
+};
+
+struct HistoryTeamRoleResult {
+    QString prompt, report, model, status, error;
+    ports::TeamTextRole role;
+};
+
 enum class HistoryOutcome { Completed, Cancelled, Failed };
 enum class HistoryTeamStop { Cancelled, Interrupted };
 enum class HistoryTurnScope { Transcript, OrdinaryContext };
@@ -467,6 +477,11 @@ public:
     QVector<HistoryTurn> turns(const QString& conversationId, HistoryTurnScope scope = HistoryTurnScope::Transcript) const;
     QVector<HistoryEvent> eventsAfter(const QString& conversationId, qint64 cursor) const;
     QVector<HistoryDelegatedReview> delegatedReviews(const QString& conversationId) const;
+    QVector<HistoryTeamResultLink> teamResultLinks(const QString& conversationId, bool archived,
+                                                   const QString& workspaceId) const;
+    std::optional<HistoryTeamRoleResult> teamRoleResult(const QString& conversationId, const QString& runId,
+                                                        const QString& childId, bool archived,
+                                                        const QString& workspaceId) const;
     std::optional<HistoryWorkspaceSearchRecord> workspaceSearchRecord(const QString& conversationId, const QString& runId) const;
     std::optional<HistoryWorkspaceReadReference> workspaceReadArtifact(
         const QString& conversationId, const QString& runId, bool archived, const QString& workspaceId) const;

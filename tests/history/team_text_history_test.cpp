@@ -102,6 +102,8 @@ void checkApprovalAndSettlement(const QString& directory)
 
         const auto reviewer = child(identity, Role::Reviewer);
         const auto summarizer = child(identity, Role::Summarizer);
+        CHECK(store.teamResultLinks(conversation, false, workspace).isEmpty());
+        CHECK(!store.teamRoleResult(conversation, approved.admission.runId, reviewer.childId, false, workspace));
         auto spoofed = reviewer;
         spoofed.childId = summarizer.childId;
         auto foreign = identity;
@@ -133,11 +135,43 @@ void checkApprovalAndSettlement(const QString& directory)
         const auto totals = store.statistics(conversation).usage;
         CHECK(totals.completedCalls == 1 && totals.reportedCalls == 1 && totals.totalTokens == 18);
 
+        const auto checkLinks = [&](bool archived) {
+            const auto links = store.teamResultLinks(conversation, archived, workspace);
+            CHECK(links.size() == 2);
+            CHECK(links[0].runId == approved.admission.runId && links[0].childId == reviewer.childId &&
+                  links[0].role == Role::Reviewer);
+            CHECK(links[1].runId == approved.admission.runId && links[1].childId == summarizer.childId &&
+                  links[1].role == Role::Summarizer);
+            const auto summaryRole = store.teamRoleResult(conversation, links[1].runId, links[1].childId, archived, workspace);
+            CHECK(summaryRole && summaryRole->role == Role::Summarizer && summaryRole->status == "completed" &&
+                  summaryRole->report == summaryText && summaryRole->prompt == source && summaryRole->model == model &&
+                  summaryRole->error.isEmpty());
+            const auto reviewRole = store.teamRoleResult(conversation, links[0].runId, links[0].childId, archived, workspace);
+            CHECK(reviewRole && reviewRole->role == Role::Reviewer && reviewRole->status == "failed" &&
+                  reviewRole->report.isEmpty() && reviewRole->error == "refused");
+        };
+        checkLinks(false);
+        CHECK(store.teamResultLinks(conversation, true, workspace).isEmpty());
+        CHECK(!store.teamRoleResult(conversation, approved.admission.runId, "unknown-child", false, workspace));
+
         const auto branch = store.branchFrom(approved.admission.runId);
         const auto copied = store.turns(branch);
         CHECK(copied.size() == 1 && copied.first().text == turns.first().text && store.statistics(branch).usage.completedCalls == 0);
         CHECK(store.conversation(branch)->preferredPreset.isEmpty());
         denied([&] { store.retry(copied.first().taskId, "branch-retry"); });
+        CHECK(store.teamResultLinks(branch, false, workspace).isEmpty());
+        CHECK(!store.teamRoleResult(branch, copied.first().runId, summarizer.childId, false, workspace));
+        CHECK(!store.teamRoleResult(branch, approved.admission.runId, summarizer.childId, false, workspace));
+
+        store.setArchived(conversation, true);
+        CHECK(store.teamResultLinks(conversation, false, workspace).isEmpty());
+        CHECK(!store.teamRoleResult(conversation, approved.admission.runId, summarizer.childId, false, workspace));
+        checkLinks(true);
+        const auto other = store.createWorkspace("Another workspace");
+        store.moveConversation(conversation, other);
+        CHECK(store.teamResultLinks(conversation, true, other).isEmpty());
+        CHECK(!store.teamRoleResult(conversation, approved.admission.runId, summarizer.childId, true, other));
+        CHECK(!store.teamRoleResult(conversation, approved.admission.runId, summarizer.childId, true, workspace));
     }
     // A downgraded reader cannot create another attempt on the original Team task.
     readDatabase(directory, [&](sqlite3* db) {
@@ -168,6 +202,14 @@ void checkCancellation(const QString& directory)
     const auto kept = store.turns(first.admission.conversationId);
     CHECK(kept.size() == 1 && kept.first().status == "completed" &&
           kept.first().text == report(reviewText, QStringLiteral("已取消。")));
+    const auto partialLinks = store.teamResultLinks(first.admission.conversationId, false, {});
+    CHECK(partialLinks.size() == 2);
+    const auto partialReview = store.teamRoleResult(first.admission.conversationId, partialLinks[0].runId,
+                                                    partialLinks[0].childId, false, {});
+    const auto partialSummary = store.teamRoleResult(first.admission.conversationId, partialLinks[1].runId,
+                                                     partialLinks[1].childId, false, {});
+    CHECK(partialReview && partialReview->status == "completed" && partialReview->report == reviewText);
+    CHECK(partialSummary && partialSummary->status == "cancelled" && partialSummary->report.isEmpty());
 
     const auto second = submit(store, {}, "cancel-both");
     const auto& cancelled = second.identity;
@@ -309,6 +351,9 @@ void checkColdAndRevoked(const QString& directory)
         HistoryStore clone(copied.path());
         CHECK(!clone.teamTextCurrent(first.identity) && !clone.claimTeamTextRole(child(first.identity, Role::Reviewer)) &&
               !clone.interruptTeamText(first.identity));
+        CHECK(clone.teamResultLinks(first.admission.conversationId, false, {}).isEmpty());
+        CHECK(!clone.teamRoleResult(first.admission.conversationId, first.admission.runId,
+                                    child(first.identity, Role::Summarizer).childId, false, {}));
         denied([&] { submit(clone, {}, "exit-after-role"); });
     }
     // An older history has no scoped stop table and already recorded startup interruption.
@@ -323,6 +368,14 @@ void checkColdAndRevoked(const QString& directory)
         const auto unused = reopened.turns(vacant.admission.conversationId);
         CHECK(original.size() == 1 && original.first().runId == first.admission.runId && original.first().status == "completed");
         CHECK(original.first().text == report(QStringLiteral("已中断。"), summaryText));
+        const auto links = reopened.teamResultLinks(first.admission.conversationId, false, {});
+        CHECK(links.size() == 2);
+        const auto interruptedRole = reopened.teamRoleResult(first.admission.conversationId, links[0].runId,
+                                                              links[0].childId, false, {});
+        const auto completedRole = reopened.teamRoleResult(first.admission.conversationId, links[1].runId,
+                                                            links[1].childId, false, {});
+        CHECK(interruptedRole && interruptedRole->status == "interrupted" && interruptedRole->report.isEmpty());
+        CHECK(completedRole && completedRole->status == "completed" && completedRole->report == summaryText);
         CHECK(unused.size() == 1 && unused.first().status == "interrupted");
         const auto failed = reopened.turns(failedBeforeExit.admission.conversationId);
         const auto cancelled = reopened.turns(cancelledBeforeExit.admission.conversationId);
@@ -350,6 +403,18 @@ void checkColdAndRevoked(const QString& directory)
         CHECK(retained.size() == 1 && retained.first().text == report(reviewText, QStringLiteral("已中断。")));
         CHECK(reopened.statistics(moved.admission.conversationId).usage.completedCalls == 1);
     }
+
+    readDatabase(directory, [](sqlite3* db) {
+        CHECK(sqlite3_exec(db, "UPDATE team_text_roles_v1 SET text='tampered' "
+                              "WHERE role='summarizer' AND status='completed'",
+                           nullptr, nullptr, nullptr) == SQLITE_OK);
+        CHECK(sqlite3_changes(db) == 1);
+    });
+    HistoryStore reopened(directory);
+    const auto links = reopened.teamResultLinks(first.admission.conversationId, false, {});
+    CHECK(links.size() == 2);
+    CHECK(reopened.teamRoleResult(first.admission.conversationId, links[0].runId, links[0].childId, false, {}));
+    CHECK(!reopened.teamRoleResult(first.admission.conversationId, links[1].runId, links[1].childId, false, {}));
 }
 
 } // namespace

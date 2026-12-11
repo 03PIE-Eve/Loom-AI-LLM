@@ -1472,7 +1472,9 @@ int main(int argc, char** argv)
                 "workflow-template-cancel", "workflow-template-reopen", "workflow-template-standalone", "workflow-template-schedule-init",
                 "workflow-template-schedule-create", "workflow-template-schedule-deliver", "workflow-template-schedule-reopen"};
             const QStringList teamTextPhases{"team-text-init", "team-text-completed", "team-text-failure", "team-text-cancel",
-                                             "team-text-reopen", "team-text-standalone"};
+                                             "team-text-reopen", "team-text-standalone", "team-text-partial",
+                                             "team-text-results-upgrade", "team-text-results-legacy-agent",
+                                             "team-text-results-remove-agent", "team-text-results-standalone"};
 #ifdef LOOM_AI_TEST_TEAM_RETIREMENT
             const QStringList teamRetirementPhases{"team-retirement-init", "team-retirement-stop", "team-retirement-agent",
                                                    "team-retirement-llm", "team-retirement-reopen"};
@@ -2097,10 +2099,29 @@ int main(int argc, char** argv)
                 install(host, input.llmPackage, llm);
                 host.configureHistory(prepareHistory(trial, "vllm"));
                 host.configureEntry("loom.ai.agent", {{"workflowDir", trial.filePath("agent-workflows")}});
+            } else if (phase == "team-text-results-upgrade") {
+                const auto prior = host.installed(llm);
+                install(host, input.llmPackage, llm);
+                const auto current = host.installed(llm);
+                verify(prior.version == QStringLiteral("0.46.0") && prior.packageHash != current.packageHash &&
+                       QVersionNumber::fromString(current.version) > QVersionNumber::fromString(prior.version),
+                       "the reviewed installation did not upgrade the released LLM in its original workspace");
+            } else if (phase == "team-text-results-remove-agent") {
+                host.setEnabled(agent, false);
+                host.remove(agent, true);
+                until([&] { return !host.hasExtension(agent) && !host.published<ports::AgentPort>(ports::agentKey); },
+                      "Agent uninstall did not remove its package, workspace reference and service");
             }
             if (phase == "team-text-reopen") host.setEnabled(agent, false);
-            host.showChat();
-            if (phase != "team-text-init") exerciseInstalledTeamText(host, phase, root, input.evidence);
+            if (phase != "team-text-results-upgrade" && phase != "team-text-results-remove-agent") {
+                host.showChat();
+                if (phase == "team-text-results-standalone" || phase == "team-text-standalone") {
+                    if (phase == "team-text-results-standalone")
+                        verify(!host.hasExtension(agent), "the Agent package or workspace reference returned after cold start");
+                    waitForDirectOnly(host);
+                }
+                if (phase != "team-text-init") exerciseInstalledTeamText(host, phase, root, input.evidence);
+            }
             host.close();
         }
 #ifdef LOOM_AI_TEST_TEAM_RETIREMENT

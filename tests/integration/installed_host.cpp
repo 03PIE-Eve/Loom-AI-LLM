@@ -172,6 +172,13 @@ pr::ui::ExtensionItem InstalledHost::installed(const QString& moduleId) const
     return *item;
 }
 
+bool InstalledHost::hasExtension(const QString& moduleId) const
+{
+    const auto inventory = checked(controls_->list());
+    return std::any_of(inventory.cbegin(), inventory.cend(),
+        [&](const auto& entry) { return entry.id == moduleId || entry.moduleId == moduleId; });
+}
+
 void InstalledHost::setEnabled(const QString& moduleId, bool enabled)
 {
     const auto current = installed(moduleId);
@@ -179,10 +186,11 @@ void InstalledHost::setEnabled(const QString& moduleId, bool enabled)
         moduleId, {}, current.packageHash));
 }
 
-void InstalledHost::remove(const QString& moduleId)
+void InstalledHost::remove(const QString& moduleId, bool removeWorkspaceConfiguration)
 {
     const auto current = installed(moduleId);
-    settled(controls_->apply(ExtensionAction::Uninstall, moduleId, {}, current.packageHash));
+    const auto action = removeWorkspaceConfiguration ? ExtensionAction::UninstallAndRemoveWorkspaceConfig : ExtensionAction::Uninstall;
+    settled(controls_->apply(action, moduleId, {}, current.packageHash));
 }
 
 void InstalledHost::configureHistory(const QString& directory)

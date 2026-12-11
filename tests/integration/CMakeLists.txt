@@ -28,6 +28,8 @@ option(LOOM_AI_TEST_DIAGNOSTIC_CODES "Verify run diagnostic codes and the instal
 option(LOOM_AI_TEST_PLAN_REVIEW "Verify installed LLM and Agent plan review across cold starts" OFF)
 option(LOOM_AI_TEST_USER_QUESTION "Verify installed LLM and released Agent user questions across cold starts" OFF)
 option(LOOM_AI_TEST_TEAM_TEXT "Verify installed LLM text team admission and released parallel Agent" OFF)
+set(LOOM_AI_TEST_TEAM_RESULTS_PRIOR_LLM "" CACHE FILEPATH "Released LLM 0.46.0 package for cold team result upgrade tests")
+set(LOOM_AI_TEST_TEAM_RESULTS_PRIOR_AGENT "" CACHE FILEPATH "Released Agent 0.17.0 package without the live team state service")
 option(LOOM_AI_TEST_WORKFLOW_TEMPLATE "Verify a manual workflow with the installed LLM and released Agent" OFF)
 option(LOOM_AI_TEST_WORKFLOW_TEMPLATE_SCHEDULE "Verify scheduled workflows with the installed LLM and released Agent and Harness" OFF)
 option(LOOM_AI_TEST_DIRECTORY_REFERENCE "Verify composer directory references with installed LLM and Files packages" OFF)
@@ -122,7 +124,8 @@ if(BUILD_TESTING)
        LOOM_AI_TEST_INDEXED_HISTORY_SEARCH OR LOOM_AI_TEST_SESSION_CATALOG OR LOOM_AI_TEST_SESSION_ORDER OR
        LOOM_AI_TEST_DIRECTORY_REFERENCE OR LOOM_AI_TEST_AGENT_CONTEXT OR LOOM_AI_TEST_READ_ARTIFACT_REUSE OR
         LOOM_AI_TEST_REPORT_PDF OR LOOM_AI_TEST_DIAGNOSTIC_CODES OR LOOM_AI_TEST_PLAN_REVIEW OR LOOM_AI_TEST_USER_QUESTION OR
-        LOOM_AI_TEST_WORKFLOW_TEMPLATE OR LOOM_AI_TEST_TEAM_TEXT OR LOOM_AI_TEST_TEAM_RETIREMENT)
+        LOOM_AI_TEST_WORKFLOW_TEMPLATE OR LOOM_AI_TEST_TEAM_TEXT OR LOOM_AI_TEST_TEAM_RETIREMENT OR
+        LOOM_AI_TEST_TEAM_RESULTS_PRIOR_LLM)
         find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     endif()
     if(LOOM_AI_TEST_AUTO_COMPACTION)
@@ -205,6 +208,16 @@ if(BUILD_TESTING)
             "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "${LOOM_AI_TEST_AGENT}" "" "" "${CMAKE_BINARY_DIR}/artifacts")
         set_tests_properties(ai.installed_team_retirement PROPERTIES TIMEOUT 240 ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
             RESOURCE_LOCK loom_ai_local_model)
+    endif()
+    if(LOOM_AI_TEST_TEAM_RESULTS_PRIOR_LLM)
+        if(NOT EXISTS "${LOOM_AI_TEST_TEAM_RESULTS_PRIOR_LLM}" OR NOT EXISTS "${LOOM_AI_TEST_TEAM_RESULTS_PRIOR_AGENT}")
+            message(FATAL_ERROR "Team result upgrade acceptance requires released LLM 0.46.0 and Agent 0.17.0 packages")
+        endif()
+        add_test(NAME ai.installed_team_results_upgrade COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/team_text_wire.py" $<TARGET_FILE:loom_ai_installed_test>
+            "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "${LOOM_AI_TEST_TEAM_RESULTS_PRIOR_AGENT}" "" ""
+            "${CMAKE_BINARY_DIR}/artifacts" "${LOOM_AI_TEST_TEAM_RESULTS_PRIOR_LLM}")
+        set_tests_properties(ai.installed_team_results_upgrade PROPERTIES TIMEOUT 270 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endif()
     if(LOOM_AI_TEST_WORKFLOW_TEMPLATE)
         if(NOT EXISTS "${LOOM_AI_TEST_AGENT}")

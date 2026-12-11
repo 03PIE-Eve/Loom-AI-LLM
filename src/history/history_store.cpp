@@ -2360,10 +2360,16 @@ bool validTeamOutcome(const ports::TeamTextRoleResult& outcome)
 
 struct StoredTeamRun {
     ports::TeamTextIdentity identity;
-    QString attempt, publicStatus;
-    bool finalized, revoked, workspaceCurrent;
+    QString attempt, publicStatus, workspace, prompt, model;
+    bool finalized, revoked, archived;
     std::optional<HistoryTeamStop> stop;
 };
+
+ports::TeamTextIdentity teamIdentityFromRow(const Statement& row)
+{
+    return {{row.string(0), row.string(1), row.string(2), row.string(3), row.string(4)},
+        row.string(5), row.string(6), row.bytes(7), row.bytes(8)};
+}
 
 std::optional<StoredTeamRun> readTeamRun(sqlite3* db, const QString& run)
 {
@@ -2375,18 +2381,19 @@ std::optional<StoredTeamRun> readTeamRun(sqlite3* db, const QString& run)
         WHERE x.run=? AND t.mode='agent' AND t.preset='team-text')sql");
     row.bind(1, run);
     if (!row.next()) return {};
-    ports::TeamTextIdentity identity{{row.string(0), row.string(1), row.string(2), row.string(3), row.string(4)},
-        row.string(5), row.string(6), row.bytes(7), row.bytes(8)};
-    if (!ports::validTeamTextIdentity(identity) || ports::teamTextInputDigest(row.string(15)) != identity.inputSha256 ||
-        ports::teamTextModelBindingDigest(identity, row.string(16), row.string(17), row.string(18)) != identity.modelBindingSha256)
+    auto identity = teamIdentityFromRow(row);
+    const auto prompt = row.string(15);
+    const auto model = row.string(17);
+    if (!ports::validTeamTextIdentity(identity) || ports::teamTextInputDigest(prompt) != identity.inputSha256 ||
+        ports::teamTextModelBindingDigest(identity, row.string(16), model, row.string(18)) != identity.modelBindingSha256)
         return {};
-    const bool scopeCurrent = row.number(13) == 0 && row.string(14) == identity.owner.workspaceId;
     std::optional<HistoryTeamStop> stop;
     const auto reason = row.string(19);
     if (reason == "cancelled") stop = HistoryTeamStop::Cancelled;
     else if (reason == "interrupted") stop = HistoryTeamStop::Interrupted;
     else if (!reason.isEmpty()) return {};
-    return StoredTeamRun{std::move(identity), row.string(9), row.string(10), row.number(11) != 0, row.number(12) != 0, scopeCurrent, stop};
+    return StoredTeamRun{std::move(identity), row.string(9), row.string(10), row.string(14), prompt, model,
+        row.number(11) != 0, row.number(12) != 0, row.number(13) != 0, stop};
 }
 
 bool ownsTeamRun(const StoredTeamRun& saved, const ports::TeamTextIdentity& expected, const QString& history)
@@ -2396,7 +2403,7 @@ bool ownsTeamRun(const StoredTeamRun& saved, const ports::TeamTextIdentity& expe
 
 bool liveTeamScope(const StoredTeamRun& saved)
 {
-    return !saved.revoked && saved.workspaceCurrent;
+    return !saved.revoked && !saved.archived && saved.workspace == saved.identity.owner.workspaceId;
 }
 
 struct StoredTeamRole {
@@ -2416,6 +2423,17 @@ QByteArray teamRoleOutcomeDigest(const StoredTeamRole& role)
         role.status, role.error, role.text}).toJson(QJsonDocument::Compact));
 }
 
+std::optional<StoredTeamRole> readStoredTeamRole(const Statement& row, const ports::TeamTextIdentity& identity,
+                                                 TeamRole expectedRole)
+{
+    if (row.string(0) != ports::teamTextRoleId(expectedRole) ||
+        row.string(1) != ports::teamTextChildId(identity, expectedRole)) return {};
+    StoredTeamRole role{row.string(1), row.string(2), row.string(3), row.string(4)};
+    const auto savedDigest = row.bytes(5);
+    if (settledTeamRole(role) ? savedDigest != teamRoleOutcomeDigest(role) : !savedDigest.isEmpty()) return {};
+    return role;
+}
+
 std::optional<TeamRoles> readTeamRoles(sqlite3* db, const ports::TeamTextIdentity& identity)
 {
     Statement list(db, R"sql(SELECT role,child,status,error,text,outcome_digest FROM team_text_roles_v1
@@ -2423,12 +2441,10 @@ std::optional<TeamRoles> readTeamRoles(sqlite3* db, const ports::TeamTextIdentit
     list.bind(1, identity.owner.runId);
     TeamRoles result;
     for (std::size_t i = 0; i < teamRoles.size(); ++i) {
-        if (!list.next() || list.string(0) != ports::teamTextRoleId(teamRoles[i]) ||
-            list.string(1) != ports::teamTextChildId(identity, teamRoles[i])) return {};
-        StoredTeamRole role{list.string(1), list.string(2), list.string(3), list.string(4)};
-        const auto savedDigest = list.bytes(5);
-        if (settledTeamRole(role) ? savedDigest != teamRoleOutcomeDigest(role) : !savedDigest.isEmpty()) return {};
-        result[i] = std::move(role);
+        if (!list.next()) return {};
+        auto role = readStoredTeamRole(list, identity, teamRoles[i]);
+        if (!role) return {};
+        result[i] = std::move(*role);
     }
     return result;
 }
@@ -4629,6 +4645,65 @@ QVector<HistoryDelegatedReview> HistoryStore::delegatedReviews(const QString& co
         }
     }
     return result;
+}
+
+QVector<HistoryTeamResultLink> HistoryStore::teamResultLinks(const QString& conversationId, bool archived,
+                                                           const QString& workspaceId) const
+{
+    const auto history = reminderScope();
+    if (history.isEmpty()) return {};
+
+    // The catalog needs only stable identity and terminal state. Validate the route and body when a role is opened.
+    Statement links(database_->handle, R"sql(SELECT x.history_id,r.conversation,x.workspace,r.task,r.id,x.definition,
+        x.summary_token,x.input_digest,x.binding_digest,role.role,role.child
+        FROM runs r JOIN conversations c ON c.id=r.conversation
+        JOIN tasks t ON t.id=r.task AND t.conversation=r.conversation
+        JOIN team_text_runs_v1 x ON x.run=r.id JOIN team_text_roles_v1 role ON role.run=r.id
+        WHERE r.conversation=? AND c.archived=? AND ifnull(c.workspace,'')=? AND x.workspace=? AND x.history_id=?
+            AND t.mode='agent' AND t.preset='team-text' AND x.finalized=1
+            AND r.status IN ('completed','failed','cancelled','interrupted')
+            AND role.status IN ('completed','failed','cancelled','interrupted') AND length(role.outcome_digest)=64
+            AND role.role IN ('reviewer','summarizer')
+        ORDER BY r.rowid,CASE role.role WHEN 'reviewer' THEN 0 ELSE 1 END)sql");
+    links.bind(1, conversationId);
+    links.bind(2, qint64(archived));
+    links.bind(3, workspaceId);
+    links.bind(4, workspaceId);
+    links.bind(5, history);
+    QVector<HistoryTeamResultLink> result;
+    while (links.next()) {
+        const auto identity = teamIdentityFromRow(links);
+        const auto role = links.string(9) == "reviewer" ? TeamRole::Reviewer : TeamRole::Summarizer;
+        const auto child = links.string(10);
+        if (!child.isEmpty() && child == ports::teamTextChildId(identity, role))
+            result.append({identity.owner.runId, child, role});
+    }
+    return result;
+}
+
+std::optional<HistoryTeamRoleResult> HistoryStore::teamRoleResult(const QString& conversationId, const QString& runId,
+                                                                const QString& childId, bool archived,
+                                                                const QString& workspaceId) const
+{
+    auto* db = database_->handle;
+    const auto saved = readTeamRun(db, runId);
+    if (!saved || !saved->finalized || saved->archived != archived || saved->workspace != workspaceId ||
+        (saved->publicStatus != "completed" && saved->publicStatus != "failed" &&
+         saved->publicStatus != "cancelled" && saved->publicStatus != "interrupted")) return {};
+    const auto& identity = saved->identity;
+    if (identity.owner.historyId != reminderScope() || identity.owner.conversationId != conversationId ||
+        identity.owner.workspaceId != workspaceId) return {};
+
+    Statement result(db, R"sql(SELECT role,child,status,error,text,outcome_digest FROM team_text_roles_v1
+        WHERE run=? AND child=? AND role IN ('reviewer','summarizer')
+            AND status IN ('completed','failed','cancelled','interrupted'))sql");
+    result.bind(1, runId);
+    result.bind(2, childId);
+    if (!result.next()) return {};
+    const auto role = result.string(0) == "reviewer" ? TeamRole::Reviewer : TeamRole::Summarizer;
+    const auto outcome = readStoredTeamRole(result, identity, role);
+    if (!outcome) return {};
+    return HistoryTeamRoleResult{saved->prompt, outcome->text, saved->model, outcome->status, outcome->error, role};
 }
 
 std::optional<HistoryWorkspaceSearchRecord> HistoryStore::workspaceSearchRecord(

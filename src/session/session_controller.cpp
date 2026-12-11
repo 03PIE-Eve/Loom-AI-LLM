@@ -319,7 +319,10 @@ std::unique_ptr<QWidget> SessionController::createPage()
     });
     connect(page_, &View::workspaceSearchArtifactRequested, this, &SessionController::openWorkspaceSearchArtifact);
     connect(page_, &View::workspaceReadArtifactRequested, this, &SessionController::openWorkspaceReadArtifact);
-    connect(page_, &View::delegatedReviewRequested, this, &SessionController::openDelegatedReview);
+    connect(view.get(), &View::delegatedReviewRequested, this,
+        [this, owner = view.get()](const QString& conversation, const QString& run, const QString& child) {
+            if (page_ == owner) openDelegatedReview(conversation, run, child);
+        });
     connect(page_, &View::historyImageRequested, this, &SessionController::openHistoryImage);
     connect(view.get(), &View::historyImageSendRequested, this,
         [this, owner = view.get()](const QString& prompt, bool approved, const QString& submissionId) {
@@ -457,12 +460,32 @@ void SessionController::openWorkspaceReadArtifact(const QString& conversation, c
 void SessionController::openDelegatedReview(const QString& conversation, const QString& run, const QString& child)
 {
     if (!page_ || stopping_ || !historyReady_ || conversation.isEmpty() || conversation != selected_) return;
+    const auto request = ++teamResultRequest_;
     const auto review = std::find_if(delegatedReviews_.cbegin(), delegatedReviews_.cend(), [&](const auto& current) {
         return current.runId == run && current.childId == child;
     });
-    if (review == delegatedReviews_.cend()) return;
-    page_->showDelegatedReview(conversation, review->runId, review->childId, review->prompt,
-                              review->report, review->model, review->copied);
+    if (review != delegatedReviews_.cend()) {
+        page_->showDelegatedReview(conversation, review->runId, review->childId, review->prompt,
+                                  review->report, review->model, review->copied);
+        return;
+    }
+
+    const auto workspace = selectedWorkspaceId_;
+    const bool archived = filter_.archived;
+    auto current = [this, view = page_, request, generation = refresh_] {
+        return view && view == page_ && !stopping_ && historyReady_ && generation == refresh_ && request == teamResultRequest_;
+    };
+    lane_.post([this, conversation, run, child, workspace, archived, current](HistoryLane::Storage& db) {
+        const auto result = db ? db->teamRoleResult(conversation, run, child, archived, workspace) : std::nullopt;
+        return [this, conversation, run, child, current, result] {
+            if (!current()) return;
+            if (!result) return page_->rejectTeamResult(conversation, run, child);
+            page_->showTeamResult(conversation, run, child, result->role, result->prompt, result->report, result->model,
+                                  result->status, result->error);
+        };
+    }, [this, conversation, run, child, current](const QString&) {
+        if (current()) page_->rejectTeamResult(conversation, run, child);
+    });
 }
 
 void SessionController::cancelDirectoryCandidates()
@@ -787,7 +810,9 @@ void SessionController::load(const QString& id)
         auto questions = !visible ? QVector<HistoryUserQuestion>{} : db->userQuestions(id, filter.archived, active->workspaceId);
         auto workflows = !visible ? QVector<HistoryWorkflow>{} : db->workflows(id, filter.archived, active->workspaceId);
         auto delegatedReviews = !visible ? QVector<HistoryDelegatedReview>{} : db->delegatedReviews(id);
-        auto transcript = projectTranscript(turns, !visible ? QVector<HistoryEvent>{} : db->eventsAfter(id, 0), delegatedReviews);
+        auto teamResults = !visible ? QVector<HistoryTeamResultLink>{} : db->teamResultLinks(id, filter.archived, active->workspaceId);
+        auto transcript = projectTranscript(turns, !visible ? QVector<HistoryEvent>{} : db->eventsAfter(id, 0),
+                                            delegatedReviews, teamResults);
         auto stats = !visible ? ConversationStatistics{} : db->statistics(id);
         auto summary = !visible ? std::optional<HistorySummary>{} : db->activeSummary(id);
         return [this, generation, conversations, catalog, turns, delegatedReviews, transcript, stats, summary, goal, planReview, questions, workflows, id,
