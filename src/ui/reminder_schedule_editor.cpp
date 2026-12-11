@@ -31,9 +31,10 @@ CalendarLabel calendarLabel(const loom_ai::ports::ReminderCalendarRule& rule)
 
 ReminderScheduleEditor::ReminderScheduleEditor(QWidget* parent, Mode mode) : QWidget(parent), mode_(mode)
 {
-    const bool workflow = mode_ == Mode::Workflow;
-    const auto name = [workflow](const QString& suffix) {
-        return (workflow ? QStringLiteral("loomAiScheduledWorkflow") : QStringLiteral("loomAiReminder")) + suffix;
+    const bool workflow = mode_ != Mode::Reminder;
+    const auto name = [mode](const QString& suffix) {
+        if (mode == Mode::TemplateWorkflow) return QStringLiteral("loomAiWorkflowSchedule") + suffix;
+        return (mode == Mode::Workflow ? QStringLiteral("loomAiScheduledWorkflow") : QStringLiteral("loomAiReminder")) + suffix;
     };
     fields_ = new QFormLayout(this);
     fields_->setContentsMargins(0, 0, 0, 0);
@@ -146,7 +147,7 @@ void ReminderScheduleEditor::showFields()
 {
     const auto mode = kind_->currentData().toString();
     const bool fixed = isFixed();
-    const bool workflow = mode_ == Mode::Workflow;
+    const bool workflow = mode_ != Mode::Reminder;
     showRow(kind_, workflow || calendarAvailable_ || !fixed);
     showRow(first_, fixed);
     showRow(interval_, fixed && !workflow);

@@ -2,12 +2,19 @@
 #include "installed_chat.hpp"
 
 #include <QComboBox>
+#include <QDateTime>
+#include <QDateTimeEdit>
 #include <QDialog>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoop>
+#include <QFile>
+#include <QFileInfo>
 #include <QLabel>
+#include <QListWidget>
 #include <QPixmap>
 #include <QPlainTextEdit>
+#include <QPointer>
 #include <QPushButton>
 #include <QSaveFile>
 #include <QTextBrowser>
@@ -92,7 +99,7 @@ QString awaitRun(const InstalledHost& host, const QString& expectedRun, const QS
     return run;
 }
 
-void startWorkflow(InstalledHost& host, const QString& session, const QString& requirements, const QString& proposal)
+QDialog* openWorkflowForm(InstalledHost& host, const QString& session, const QString& requirements, const QString& proposal)
 {
     selectSession(host, session);
     auto* launch = control<QPushButton>(host, "loomAiWorkflowTemplates");
@@ -110,7 +117,12 @@ void startWorkflow(InstalledHost& host, const QString& session, const QString& r
     verify(!submit->isEnabled(), "workflow form accepted requirements without a plan");
     plan->setPlainText(proposal);
     until([&] { return submit->isEnabled(); }, "the workflow form rejected both sources");
-    submit->click();
+    return dialog;
+}
+
+void startWorkflow(InstalledHost& host, const QString& session, const QString& requirements, const QString& proposal)
+{
+    openWorkflowForm(host, session, requirements, proposal)->findChild<QPushButton*>("loomAiWorkflowStart")->click();
 }
 
 void capture(const InstalledHost& host, const QDir& evidence, const char* fileName)
@@ -161,6 +173,132 @@ void waitForCrashHarness()
     QTimer::singleShot(20000, &hold, &QEventLoop::quit);
     hold.exec();
     verify(false, "the crash harness did not stop the process while reviewing");
+}
+
+QDialog* awaitDialog(const InstalledHost& host, const char* objectName)
+{
+    QDialog* value = nullptr;
+    until([&] { return (value = visibleControl<QDialog>(host, objectName)) != nullptr; }, objectName);
+    return value;
+}
+
+void checkDraft(const InstalledHost& host, const QString& requirements, const QString& proposal)
+{
+    if (!visibleControl<QDialog>(host, "loomAiWorkflowForm")) {
+        auto* launch = control<QPushButton>(host, "loomAiWorkflowTemplates");
+        until([&] { return launch->isVisible() && launch->isEnabled(); }, "the workflow draft could not be reopened");
+        launch->click();
+    }
+    auto* form = awaitDialog(host, "loomAiWorkflowForm");
+    verify(form->findChild<QPlainTextEdit*>("loomAiWorkflowInput_requirements")->toPlainText() == requirements &&
+           form->findChild<QPlainTextEdit*>("loomAiWorkflowInput_proposal")->toPlainText() == proposal,
+           "the workbench lost the original workflow text when reviewing a schedule");
+}
+
+QDialog* reviewSchedule(const InstalledHost& host, qint64 due, qint64 expires, const QString& requirements,
+                        const QString& proposal, const QString& conversation, const QString& workspace)
+{
+    auto* appointment = control<QPushButton>(host, "loomAiWorkflowScheduleOpen");
+    until([&] { return appointment->isVisible() && appointment->isEnabled(); }, "the workflow form did not offer appointment");
+    appointment->click();
+    auto* editor = awaitDialog(host, "loomAiWorkflowScheduleEditor");
+    auto* kind = editor->findChild<QComboBox*>("loomAiWorkflowScheduleKind");
+    verify(kind && kind->currentData() == "fixed", "the schedule editor did not choose a one-shot date");
+    control<QDateTimeEdit>(host, "loomAiWorkflowScheduleDue")->setDateTime(QDateTime::fromMSecsSinceEpoch(due));
+    control<QDateTimeEdit>(host, "loomAiWorkflowScheduleExpires")->setDateTime(QDateTime::fromMSecsSinceEpoch(expires));
+    auto* review = control<QPushButton>(host, "loomAiWorkflowScheduleReviewButton");
+    until([&] { return review->isVisible() && review->isEnabled(); }, "schedule review was not available");
+    review->click();
+    auto* approval = awaitDialog(host, "loomAiWorkflowScheduleReviewDialog");
+    const auto text = [&](const char* name) { return control<QLabel>(host, name)->text(); };
+    const auto utc = [](qint64 stamp) { return QDateTime::fromMSecsSinceEpoch(stamp, Qt::UTC).toString(Qt::ISODateWithMs); };
+    verify(text("loomAiWorkflowScheduleReviewTemplate").contains(QStringLiteral("requirements-coverage/v1")) &&
+           text("loomAiWorkflowScheduleReviewConversation") == conversation &&
+           text("loomAiWorkflowScheduleReviewWorkspace") == workspace &&
+           text("loomAiWorkflowScheduleReviewModel") == qEnvironmentVariable("LOOM_AI_VLLM_MODEL") &&
+           text("loomAiWorkflowScheduleReviewEndpoint") == qEnvironmentVariable("LOOM_AI_VLLM_ENDPOINT") &&
+           text("loomAiWorkflowScheduleReviewRule") == QStringLiteral("一次") &&
+           text("loomAiWorkflowScheduleReviewDue").contains(utc(due)) &&
+           text("loomAiWorkflowScheduleReviewExpires").contains(utc(expires)) &&
+           text("loomAiWorkflowScheduleReviewMaxRuns") == "1", "schedule approval did not display the frozen identity and time");
+    auto* acceptedRequirements = control<QPlainTextEdit>(host, "loomAiWorkflowScheduleReviewInput_requirements");
+    auto* acceptedProposal = control<QPlainTextEdit>(host, "loomAiWorkflowScheduleReviewInput_proposal");
+    verify(acceptedRequirements->isReadOnly() && acceptedProposal->isReadOnly() &&
+           acceptedRequirements->toPlainText() == requirements && acceptedProposal->toPlainText() == proposal,
+           "schedule approval did not display both exact readonly sources");
+    return approval;
+}
+
+QDialog* showScheduleList(const InstalledHost& host)
+{
+    auto* dialog = visibleControl<QDialog>(host, "loomAiWorkflowSchedulesDialog");
+    if (dialog) return dialog;
+    auto* launch = control<QPushButton>(host, "loomAiWorkflowSchedules");
+    until([&] { return launch->isVisible() && launch->isEnabled(); }, "the current workflow appointments list did not open");
+    launch->click();
+    return awaitDialog(host, "loomAiWorkflowSchedulesDialog");
+}
+
+QString awaitAppointment(const InstalledHost& host, const QString& status, bool canRevoke)
+{
+    auto* rows = control<QListWidget>(host, "loomAiWorkflowScheduleRows");
+    auto* revoke = control<QPushButton>(host, "loomAiWorkflowScheduleRevoke");
+    until([&] {
+        return rows->count() == 1 && rows->item(0)->text().contains(status) && revoke->isEnabled() == canRevoke &&
+            !rows->item(0)->data(Qt::UserRole).toString().isEmpty();
+    }, "the appointment did not show the expected durable status");
+    return rows->item(0)->data(Qt::UserRole).toString();
+}
+
+void createScheduledTemplates(InstalledHost& host, const QDir& evidence)
+{
+    bool valid = false;
+    const auto due = qEnvironmentVariable("LOOM_AI_WORKFLOW_TEMPLATE_SCHEDULE_DUE_MS").toLongLong(&valid);
+    verify(valid && due > QDateTime::currentMSecsSinceEpoch() && due % 1000 == 0,
+           "the schedule fixture did not receive a future whole-second due date");
+    const auto expires = due + 300000;
+    const auto requirements = QStringLiteral("The report must export Markdown.\nPrinting must retain the legend.");
+    const auto proposal = QStringLiteral("The report exports Markdown.\nLegend behavior is pending.");
+    openWorkflowForm(host, originalSession, requirements, proposal);
+    auto* review = reviewSchedule(host, due, expires, requirements, proposal, QStringLiteral("Workflow Resume"), QStringLiteral("Workflow Alpha"));
+    const QPointer<QPushButton> declined = review->findChild<QPushButton*>("loomAiWorkflowScheduleConfirm");
+    review->reject();
+    if (declined) QMetaObject::invokeMethod(declined.data(), "clicked", Qt::DirectConnection, Q_ARG(bool, false));
+    awaitDialog(host, "loomAiWorkflowScheduleEditor")->reject();
+    checkDraft(host, requirements, proposal);
+    auto* list = showScheduleList(host);
+    verify(control<QListWidget>(host, "loomAiWorkflowScheduleRows")->count() == 0, "declining confirmation created an appointment");
+    list->reject();
+
+    review = reviewSchedule(host, due, expires, requirements, proposal, QStringLiteral("Workflow Resume"), QStringLiteral("Workflow Alpha"));
+    const QPointer<QPushButton> obsolete = review->findChild<QPushButton*>("loomAiWorkflowScheduleConfirm");
+    selectSession(host, cancelSession);
+    until([&] { return !visibleControl<QDialog>(host, "loomAiWorkflowScheduleReviewDialog"); },
+          "switching workspace and session left an active workflow approval");
+    selectSession(host, originalSession);
+    if (obsolete) QMetaObject::invokeMethod(obsolete.data(), "clicked", Qt::DirectConnection, Q_ARG(bool, false));
+    checkDraft(host, requirements, proposal);
+
+    review = reviewSchedule(host, due, expires, requirements, proposal, QStringLiteral("Workflow Resume"), QStringLiteral("Workflow Alpha"));
+    if (evidence.isAbsolute() && evidence.exists())
+        verify(review->grab().save(evidence.filePath(QStringLiteral("workflow-template-schedule-approval.png"))),
+               "failed to capture the appointment consent");
+    control<QPushButton>(host, "loomAiWorkflowScheduleConfirm")->click();
+    list = showScheduleList(host);
+    awaitAppointment(host, QStringLiteral("等待到期"), true);
+    list->reject();
+    checkDraft(host, requirements, proposal);
+
+    const auto otherRequirements = QStringLiteral("The alternate report must export CSV.");
+    const auto otherProposal = QStringLiteral("The alternate report exports CSV.");
+    openWorkflowForm(host, cancelSession, otherRequirements, otherProposal);
+    reviewSchedule(host, due, expires, otherRequirements, otherProposal, QStringLiteral("Workflow Cancel"), QStringLiteral("Workflow Beta"));
+    control<QPushButton>(host, "loomAiWorkflowScheduleConfirm")->click();
+    showScheduleList(host);
+    const auto before = awaitAppointment(host, QStringLiteral("等待到期"), true);
+    control<QPushButton>(host, "loomAiWorkflowScheduleRevoke")->click();
+    verify(awaitAppointment(host, QStringLiteral("已撤销"), false) == before, "revocation replaced the original appointment");
+    verify(QDateTime::currentMSecsSinceEpoch() < due, "the host did not revoke the second appointment before its occurrence");
 }
 } // namespace
 
@@ -219,4 +357,47 @@ void exerciseInstalledWorkflowTemplate(InstalledHost& host, const QString& phase
         until([&] { return answersWith(host, QStringLiteral("Workflow standalone fixture response.")) == 1; },
               "LLM alone did not answer the direct question");
     }
+}
+
+void exerciseInstalledWorkflowSchedule(InstalledHost& host, const QString& phase, const QString& evidence)
+{
+    const QDir captures(evidence);
+    const QDir trial(qEnvironmentVariable("LOOM_AI_WORKFLOW_TEMPLATE_TRIAL"));
+    verify(!host.chat(), "scheduled workflow opened the AI view before the fixture requested it");
+    if (phase == "workflow-template-schedule-create") {
+        host.showChat();
+        createScheduledTemplates(host, captures);
+        return;
+    }
+    const bool due = phase == "workflow-template-schedule-deliver";
+    verify(due || phase == "workflow-template-schedule-reopen", "unexpected scheduled template fixture phase");
+    if (due) {
+        until([&] { return QFileInfo::exists(trial.filePath(QStringLiteral("scheduled-template-model-replied"))); },
+              "the due template did not finish both model calls with its view closed", 80000);
+    } else {
+        QElapsedTimer quiet;
+        quiet.start();
+        until([&] { return quiet.elapsed() >= 2100; }, "the terminal scheduled workflow did not stay open through polling");
+    }
+    verify(!host.chat(), "settling a scheduled workflow requested an AI view");
+    host.showChat();
+    selectSession(host, originalSession);
+    const auto run = awaitRun(host, completed, completed);
+    const auto savedRun = trial.filePath(QStringLiteral("scheduled-template-original-run"));
+    if (due) {
+        QSaveFile persisted(savedRun);
+        const auto bytes = run.toUtf8();
+        verify(persisted.open(QIODevice::WriteOnly) && persisted.write(bytes) == bytes.size() && persisted.commit(),
+               "could not preserve the original scheduled Run identity");
+    } else {
+        QFile persisted(savedRun);
+        verify(persisted.open(QIODevice::ReadOnly) && persisted.readAll() == run.toUtf8(),
+               "cold reopen replaced the scheduled workflow Run");
+    }
+    checkReport(host, captures, due ? "workflow-template-schedule-report.png" : "workflow-template-schedule-reopened.png");
+    auto* list = showScheduleList(host);
+    awaitAppointment(host, QStringLiteral("已达执行次数上限"), false);
+    list->reject();
+    selectSession(host, cancelSession);
+    until([&] { return !row(host, "loomAiWorkflowRun"); }, "revocation before due left a workflow Run in the second workspace");
 }

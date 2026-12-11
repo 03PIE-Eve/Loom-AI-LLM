@@ -18,6 +18,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <variant>
 
 namespace loom_ai {
 
@@ -128,12 +129,24 @@ struct HistoryUserQuestion {
     HistoryUserQuestionState state = HistoryUserQuestionState::Running;
 };
 
+struct TemplateScheduleOccurrence {
+    QString scope, scheduleId;
+    qint64 dueAtUtcMs = 0;
+};
+
+struct HistoryWorkflowSchedule {
+    TemplateScheduleOccurrence occurrence;
+    qint64 expiresAtUtcMs = 0;
+    bool dispatchStarted = false;
+};
+
 struct HistoryWorkflow {
     HistoryAdmission admission;
     ports::WorkflowRunRequest request;
     ports::WorkflowRunSnapshot snapshot;
     QString provider, model, endpoint;
     bool revoked = false;
+    std::optional<HistoryWorkflowSchedule> schedule;
 };
 
 struct HistoryWorkflowStageAdmission {
@@ -221,6 +234,46 @@ struct HistoryReminder {
 
 struct HistoryScheduledRoute {
     QString provider, model, endpoint;
+};
+
+struct HistoryWorkflowExecution {
+    HistoryScheduledRoute route;
+    qint64 nowUtcMs = 0;
+};
+
+using TemplateScheduleDefinition = std::variant<ports::ScheduledWorkflowDefinition, ports::RecurringWorkflowDefinition>;
+using TemplateScheduleEntry = std::variant<ports::ScheduledWorkflowEntry, ports::RecurringWorkflowEntry>;
+
+enum class HistoryTemplateScheduleState { Arming, Armed, Cancelled, Expired, Exhausted, RouteChanged, ScopeChanged, InvalidRule, Missed };
+
+struct HistoryTemplateScheduleGrant {
+    TemplateScheduleDefinition definition;
+    QString workspaceId, title, templateId;
+    QVector<ports::WorkflowTextField> fields;
+    HistoryScheduledRoute route;
+    qint64 expiresAtUtcMs = 0;
+    int maxAdmitted = 1;
+};
+
+struct HistoryTemplateSchedule {
+    TemplateScheduleDefinition definition;
+    QString workspaceId, title, templateId;
+    HistoryScheduledRoute route;
+    qint64 expiresAtUtcMs = 0;
+    int maxAdmitted = 1, admittedCount = 0;
+    HistoryTemplateScheduleState state = HistoryTemplateScheduleState::Arming;
+    bool unsettledRun = false;
+};
+
+struct TemplateScheduleResolution {
+    enum class Decision { Wait, AckSkipped, AckExisting, AckAdmitted };
+    Decision decision = Decision::Wait;
+    TemplateScheduleOccurrence occurrence;
+};
+
+struct PendingTemplateScheduleDispatch {
+    TemplateScheduleOccurrence occurrence;
+    bool acknowledged = false;
 };
 
 enum class HistoryScheduledWorkflowState { Arming, Armed, Due, Admitted, Cancelled, Missed, Expired, RouteChanged };
@@ -368,15 +421,33 @@ public:
     bool finishUserQuestion(const ports::UserQuestionScope&, HistoryOutcome, const QString& text, const ModelUsage&);
     std::optional<HistoryWorkflow> startWorkflow(HistorySubmission, QString templateId, QVector<ports::WorkflowTextField>);
     QVector<HistoryWorkflow> workflows(const QString& conversation, bool archived, const QString& actualWorkspace) const;
-    std::optional<HistoryWorkflow> claimWorkflow(const ports::WorkflowRunIdentity&);
+    std::optional<HistoryWorkflow> claimWorkflow(const ports::WorkflowRunIdentity&, const std::optional<HistoryWorkflowExecution>& = {});
+    bool canExecuteWorkflow(const ports::WorkflowRunIdentity&, const HistoryWorkflowExecution&) const;
     bool saveWorkflowSnapshot(const ports::WorkflowRunSnapshot&, bool inspectedTerminal = false);
     bool cancelWorkflow(const ports::WorkflowRunIdentity&);
     std::optional<QJsonObject> workflowExtraction(const ports::WorkflowRunIdentity&) const;
     bool workflowHasAttempts(const ports::WorkflowRunIdentity&) const;
     std::optional<HistoryWorkflowStageAdmission> reserveWorkflowStage(
-        const ports::WorkflowRunIdentity&, const QString& stageId, int attempt, const QByteArray& payloadDigest);
+        const ports::WorkflowRunIdentity&, const QString& stageId, int attempt, const QByteArray& payloadDigest,
+        const std::optional<HistoryWorkflowExecution>& = {});
     bool finishWorkflowStage(const ports::WorkflowRunIdentity&, const QString& stageId, int attempt,
-                             const QByteArray& payloadDigest, QJsonObject, const ModelUsage&);
+                             const QByteArray& payloadDigest, QJsonObject, const ModelUsage&,
+                             const std::optional<HistoryWorkflowExecution>& = {});
+    QString templateScheduleScope(bool recurring = false) const;
+    std::optional<HistoryTemplateSchedule> saveTemplateSchedule(const HistoryTemplateScheduleGrant&, qint64 nowUtcMs);
+    QVector<HistoryTemplateSchedule> templateSchedules(const QString& conversation = {}) const;
+    bool markTemplateScheduleArmed(const TemplateScheduleDefinition&);
+    bool markTemplateScheduleUnavailable(const TemplateScheduleDefinition&, HistoryTemplateScheduleState);
+    TemplateScheduleResolution resolveTemplateSchedule(const TemplateScheduleEntry&, const HistoryScheduledRoute&,
+                                                       bool mayAdmit, qint64 nowUtcMs);
+    QVector<PendingTemplateScheduleDispatch> pendingTemplateScheduleDispatches() const;
+    bool confirmTemplateScheduleAck(const TemplateScheduleOccurrence&);
+    std::optional<HistoryWorkflow> claimTemplateScheduleDispatch(const TemplateScheduleOccurrence&,
+                                                                 const HistoryScheduledRoute&, qint64 nowUtcMs);
+    std::optional<QVector<ports::WorkflowRunIdentity>> revokeTemplateSchedule(
+        const QString& conversation, const QString& actualWorkspace, const QString& id);
+    QVector<ports::WorkflowRunIdentity> expireTemplateSchedules(qint64 nowUtcMs);
+    QVector<ports::WorkflowRunIdentity> invalidateTemplateScheduleRoutes(const std::optional<HistoryScheduledRoute>& current = {});
     std::optional<HistorySummary> activeSummary(const QString& conversationId) const;
     void applySummary(const HistorySummary& summary);
     void restoreFullHistory(const QString& conversationId);

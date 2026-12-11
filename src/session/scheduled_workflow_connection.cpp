@@ -56,6 +56,51 @@ bool recurringTerminal(RecurringState state)
 {
     return state != RecurringState::Arming && state != RecurringState::Armed;
 }
+
+using TemplateState = HistoryTemplateScheduleState;
+using TemplateEntries = QHash<QString, TemplateScheduleEntry>;
+
+bool templateArmed(TemplateState state)
+{
+    return state == TemplateState::Arming || state == TemplateState::Armed;
+}
+
+bool templateGrantMayBeLive(TemplateState state)
+{
+    return templateArmed(state) || state == TemplateState::Exhausted;
+}
+
+bool templateIsRecurring(const TemplateScheduleDefinition& definition)
+{
+    return std::holds_alternative<ports::RecurringWorkflowDefinition>(definition);
+}
+
+template<class Entry, class Service>
+std::optional<TemplateEntries> listTemplateEntries(const pr::ServiceRef<Service>& service, const QString& scope)
+{
+    const auto result = access<QVector<Entry>>(service, [&](Service& port) { return port.list(scope); });
+    if (!result.hasValue()) return {};
+    TemplateEntries entries;
+    for (const auto& entry : result.value()) {
+        if (entry.definition.scope == scope) entries.insert(entry.definition.id, entry);
+    }
+    return entries;
+}
+
+bool sameTemplateTiming(const TemplateScheduleDefinition& definition, const TemplateScheduleEntry& entry)
+{
+    if (const auto* once = std::get_if<ports::ScheduledWorkflowDefinition>(&definition)) {
+        const auto* actual = std::get_if<ports::ScheduledWorkflowEntry>(&entry);
+        return actual && sameTiming(*once, actual->definition);
+    }
+    const auto* actual = std::get_if<ports::RecurringWorkflowEntry>(&entry);
+    return actual && sameCalendar(std::get<ports::RecurringWorkflowDefinition>(definition), actual->definition);
+}
+
+QString templateScheduleKey(const QString& scope, const QString& id)
+{
+    return scope + QLatin1Char('/') + id;
+}
 }
 
 ScheduledWorkflowConnection::ScheduledWorkflowConnection(SessionController& owner) : owner_(owner)
@@ -99,7 +144,7 @@ void ScheduledWorkflowConnection::detach()
 {
     ++binding_;
     service_.reset();
-    if (!serviceAvailable(true)) timer_.stop();
+    if (!serviceAvailable(true) && templateOnceScope_.isEmpty() && templateCalendarScope_.isEmpty()) timer_.stop();
     review_.reset();
     abandonStaged(false);
     render();
@@ -109,7 +154,7 @@ void ScheduledWorkflowConnection::detachCalendar()
 {
     ++calendarBinding_;
     calendar_.reset();
-    if (!serviceAvailable()) timer_.stop();
+    if (!serviceAvailable() && templateOnceScope_.isEmpty() && templateCalendarScope_.isEmpty()) timer_.stop();
     calendarEntries_.clear();
     recurringReview_.reset();
     abandonStaged(true);
@@ -118,6 +163,7 @@ void ScheduledWorkflowConnection::detachCalendar()
 
 void ScheduledWorkflowConnection::stop()
 {
+    timer_.stop();
     detach();
     detachCalendar();
 }
@@ -128,6 +174,93 @@ void ScheduledWorkflowConnection::setScope(QString scope, QString recurringScope
     recurringScope_ = std::move(recurringScope);
     if (serviceAvailable() || serviceAvailable(true)) timer_.start();
     render();
+}
+
+void ScheduledWorkflowConnection::setTemplateScopes(QString once, QString recurring)
+{
+    if (once == templateOnceScope_ && recurring == templateCalendarScope_) return;
+    ++templateRouteRevision_;
+    templateOnceScope_ = std::move(once);
+    templateCalendarScope_ = std::move(recurring);
+    if (!owner_.stopping_ && (!templateOnceScope_.isEmpty() || !templateCalendarScope_.isEmpty())) timer_.start();
+}
+
+void ScheduledWorkflowConnection::setTemplateCallbacks(TemplateCallbacks callbacks)
+{
+    templateCallbacks_ = std::move(callbacks);
+}
+
+QString ScheduledWorkflowConnection::templateScope(bool recurring) const
+{
+    return recurring ? templateCalendarScope_ : templateOnceScope_;
+}
+
+bool ScheduledWorkflowConnection::templateTimingAvailable(bool recurring) const
+{
+    return owner_.open_ && !owner_.stopping_ && !templateScope(recurring).isEmpty() &&
+           (recurring ? calendar_ && !calendarLifetime_.isCancellationRequested() : service_ && !lifetime_.isCancellationRequested());
+}
+
+bool ScheduledWorkflowConnection::templateProviderAvailable(const QString& templateId) const
+{
+    const auto current = route();
+    return owner_.open_ && !owner_.stopping_ && current.provider == "vllm" && !current.model.trimmed().isEmpty() &&
+           isLocalModelEndpoint(QUrl(current.endpoint)) && templateCallbacks_.available && templateCallbacks_.dispatch &&
+           templateCallbacks_.available(templateId);
+}
+
+bool ScheduledWorkflowConnection::templateAvailable(const QString& templateId, bool recurring) const
+{
+    return templateTimingAvailable(recurring) && templateProviderAvailable(templateId);
+}
+
+void ScheduledWorkflowConnection::saveTemplate(HistoryTemplateScheduleGrant grant)
+{
+    const bool recurring = templateIsRecurring(grant.definition);
+    const auto scope = std::visit([](const auto& definition) { return definition.scope; }, grant.definition);
+    const auto conversation = std::visit([](const auto& definition) { return definition.conversationId; }, grant.definition);
+    if (!templateAvailable(grant.templateId, recurring) || scope != templateScope(recurring) ||
+        !sameRoute(grant.route, route()) || conversation.isEmpty() || conversation != owner_.selected_ ||
+        grant.workspaceId != owner_.selectedWorkspaceId_ || !owner_.historyReady_ || owner_.filter_.archived) return;
+    post([this, grant = std::move(grant)](HistoryLane::Storage& db) {
+        const bool saved = db->saveTemplateSchedule(grant, QDateTime::currentMSecsSinceEpoch()).has_value();
+        return [this, saved] {
+            if (owner_.stopping_) return;
+            if (!saved) owner_.showError(tr("预约许可已经失效，请重新确认。"));
+            poll();
+        };
+    });
+}
+
+void ScheduledWorkflowConnection::cancelTemplate(const QString& conversation, const QString& workspace, const QString& id)
+{
+    if (!owner_.open_ || owner_.stopping_ || !owner_.historyReady_ || owner_.filter_.archived || id.isEmpty() ||
+        conversation != owner_.selected_ || workspace != owner_.selectedWorkspaceId_ || cancellingTemplates_.contains(id)) return;
+    cancellingTemplates_.insert(id);
+    ++operations_;
+    owner_.lane_.post([this, conversation, workspace, id](HistoryLane::Storage& db) {
+        const auto revoked = db->revokeTemplateSchedule(conversation, workspace, id);
+        return [this, id, revoked] {
+            --operations_;
+            cancellingTemplates_.remove(id);
+            if (revoked) notifyTemplateRevocation(*revoked);
+            if (!owner_.stopping_) poll();
+        };
+    }, [this, id](const QString& error) {
+        --operations_;
+        cancellingTemplates_.remove(id);
+        if (!owner_.stopping_) owner_.showError(error);
+    });
+}
+
+void ScheduledWorkflowConnection::invalidateTemplateRoute()
+{
+    ++templateRouteRevision_;
+    if (!owner_.open_ || owner_.stopping_) return;
+    post([this](HistoryLane::Storage& db) {
+        const auto revoked = db->invalidateTemplateScheduleRoutes();
+        return [this, revoked] { notifyTemplateRevocation(revoked); poll(); };
+    });
 }
 
 void ScheduledWorkflowConnection::bind(View& view)
@@ -196,6 +329,11 @@ void ScheduledWorkflowConnection::render()
     if (!view_) return;
     const bool manage = owner_.open_ && !owner_.stopping_ && !scope_.isEmpty() && !owner_.selected_.isEmpty();
     view_->setScheduledWorkflowAccess(manage, manage && available(), manage && available(true));
+    const bool manageTemplates = owner_.workflowScheduleViewCurrent(owner_.selected_, owner_.selectedWorkspaceId_);
+    const auto templates = owner_.workflows_.templates();
+    const auto id = templates.isEmpty() ? QString{} : templates.front().id;
+    view_->setWorkflowScheduleAccess(manageTemplates, manageTemplates && templateAvailable(id),
+                                    manageTemplates && templateAvailable(id, true));
 }
 
 void ScheduledWorkflowConnection::post(HistoryLane::Work work, const QString& claimingConversation)
@@ -225,7 +363,10 @@ void ScheduledWorkflowConnection::post(HistoryLane::Work work, const QString& cl
 
 void ScheduledWorkflowConnection::poll()
 {
-    if ((!serviceAvailable() && !serviceAvailable(true)) || busy()) return;
+    const bool legacyAvailable = serviceAvailable() || serviceAvailable(true);
+    const bool templatesConfigured = owner_.open_ && !owner_.stopping_ &&
+        (!templateOnceScope_.isEmpty() || !templateCalendarScope_.isEmpty());
+    if ((!legacyAvailable && !templatesConfigured) || busy()) return;
     render();
     const auto now = QDateTime::currentMSecsSinceEpoch();
     for (const auto& id : staged_.keys()) {
@@ -233,9 +374,12 @@ void ScheduledWorkflowConnection::poll()
     }
     const auto onceBinding = binding_;
     const auto calendarBinding = calendarBinding_;
-    post([this, onceBinding, calendarBinding](HistoryLane::Storage& db) {
-        auto rows = db->scheduledWorkflows();
-        auto recurring = db->recurringWorkflows();
+    const auto current = route();
+    const auto routeRevision = templateRouteRevision_;
+    post([this, onceBinding, calendarBinding, legacyAvailable, templatesConfigured, current, routeRevision](HistoryLane::Storage& db) {
+        auto rows = legacyAvailable ? db->scheduledWorkflows() : QVector<HistoryScheduledWorkflow>{};
+        auto recurring = legacyAvailable ? db->recurringWorkflows() : QVector<HistoryRecurringWorkflow>{};
+        auto templates = templatesConfigured ? db->templateSchedules() : QVector<HistoryTemplateSchedule>{};
         const auto now = QDateTime::currentMSecsSinceEpoch();
         if (std::any_of(rows.cbegin(), rows.cend(), [now](const auto& row) {
                 return !terminal(row.state) && row.state != State::Admitted && row.expiresAtUtcMs <= now;
@@ -249,10 +393,28 @@ void ScheduledWorkflowConnection::poll()
             db->expireRecurringWorkflows(now);
             recurring = db->recurringWorkflows();
         }
-        return [this, rows = std::move(rows), recurring = std::move(recurring), onceBinding, calendarBinding] {
+        QVector<ports::WorkflowRunIdentity> revoked;
+        const bool expired = std::any_of(templates.cbegin(), templates.cend(), [now](const auto& row) {
+            return templateGrantMayBeLive(row.state) && row.expiresAtUtcMs <= now;
+        });
+        const bool routeChanged = std::any_of(templates.cbegin(), templates.cend(), [&current](const auto& row) {
+            return templateGrantMayBeLive(row.state) && !sameRoute(row.route, current);
+        });
+        if (expired) revoked = db->expireTemplateSchedules(now);
+        if (routeChanged) revoked += db->invalidateTemplateScheduleRoutes(current);
+        if (expired || routeChanged) templates = db->templateSchedules();
+        auto pending = templates.isEmpty() ? QVector<PendingTemplateScheduleDispatch>{} : db->pendingTemplateScheduleDispatches();
+        return [this, rows = std::move(rows), recurring = std::move(recurring), templates = std::move(templates),
+                pending = std::move(pending), revoked = std::move(revoked), onceBinding, calendarBinding, legacyAvailable,
+                templatesConfigured, routeRevision] {
+            notifyTemplateRevocation(revoked);
             if (onceBinding == binding_ && serviceAvailable() && !rows.isEmpty()) reconcile(rows);
             if (calendarBinding == calendarBinding_ && serviceAvailable(true) && !recurring.isEmpty()) reconcileCalendar(recurring);
-            if (!owner_.stopping_ && !owner_.selected_.isEmpty()) present(owner_.selected_, rows, recurring);
+            if (!owner_.stopping_ && templatesConfigured && routeRevision == templateRouteRevision_) {
+                if (!templates.isEmpty()) reconcileTemplates(templates, pending);
+                if (templateCallbacks_.changed) templateCallbacks_.changed(templates);
+            }
+            if (legacyAvailable && !owner_.stopping_ && !owner_.selected_.isEmpty()) present(owner_.selected_, rows, recurring);
         };
     });
 }
@@ -390,6 +552,191 @@ void ScheduledWorkflowConnection::applyRecurringDue(const HistoryRecurringWorkfl
             if (connected) acknowledgeRecurring(row.definition.id, entry.pendingAtUtcMs);
         }};
     }, ready ? row.definition.conversationId : QString{});
+}
+
+void ScheduledWorkflowConnection::reconcileTemplates(const QVector<HistoryTemplateSchedule>& rows,
+                                                      const QVector<PendingTemplateScheduleDispatch>& pending)
+{
+    const bool anyOnce = std::any_of(rows.cbegin(), rows.cend(), [](const auto& row) {
+        return !templateIsRecurring(row.definition);
+    });
+    const bool anyRecurring = std::any_of(rows.cbegin(), rows.cend(), [](const auto& row) {
+        return templateIsRecurring(row.definition);
+    });
+    const auto onceEntries = anyOnce && templateTimingAvailable(false) ?
+        listTemplateEntries<ports::ScheduledWorkflowEntry>(*service_, templateOnceScope_) : std::nullopt;
+    const auto calendarEntries = anyRecurring && templateTimingAvailable(true) ?
+        listTemplateEntries<ports::RecurringWorkflowEntry>(*calendar_, templateCalendarScope_) : std::nullopt;
+
+    QHash<QString, PendingTemplateScheduleDispatch> pendingBySchedule;
+    for (const auto& dispatch : pending) {
+        const auto& key = dispatch.occurrence;
+        const auto lookup = templateScheduleKey(key.scope, key.scheduleId);
+        if (!pendingBySchedule.contains(lookup)) pendingBySchedule.insert(lookup, dispatch);
+    }
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    for (const auto& row : rows) {
+        const auto id = std::visit([](const auto& definition) { return definition.id; }, row.definition);
+        const auto scope = std::visit([](const auto& definition) { return definition.scope; }, row.definition);
+        const bool recurring = templateIsRecurring(row.definition);
+        if (cancellingTemplates_.contains(id) || scope != templateScope(recurring)) continue;
+
+        const auto queued = pendingBySchedule.constFind(templateScheduleKey(scope, id));
+        const bool waitingDispatch = queued != pendingBySchedule.cend();
+        if (waitingDispatch && queued->acknowledged) {
+            dispatchTemplate(row, queued->occurrence);
+            continue;
+        }
+        const auto& entries = recurring ? calendarEntries : onceEntries;
+        if (!entries) continue;
+        const auto timing = entries->constFind(id);
+        if (timing == entries->cend()) {
+            if (!waitingDispatch && templateArmed(row.state)) registerTemplate(row, now);
+            continue;
+        }
+        if (!sameTemplateTiming(row.definition, *timing)) continue;
+        const auto due = std::visit([](const auto& entry) { return entry.pendingAtUtcMs; }, *timing);
+        const auto acknowledged = std::visit([](const auto& entry) { return entry.lastAcknowledgedAtUtcMs; }, *timing);
+        const bool cancelled = std::visit([](const auto& entry) { return entry.cancelled; }, *timing);
+        if (waitingDispatch) {
+            const auto expected = queued->occurrence.dueAtUtcMs;
+            // Cancelling future calendar timing retains its exact previous ACK.
+            if (acknowledged == expected || (!cancelled && due == expected))
+                acknowledgeTemplate(row, queued->occurrence, binding(recurring), acknowledged == expected, true);
+            continue;
+        }
+        if (cancelled) {
+            if (templateArmed(row.state)) {
+                post([definition = row.definition](HistoryLane::Storage& db) {
+                    db->markTemplateScheduleUnavailable(definition, TemplateState::Missed);
+                    return HistoryLane::Delivered{};
+                });
+            }
+        } else if (due && templateGrantMayBeLive(row.state)) {
+            resolveTemplate(row, *timing);
+        } else if (!templateArmed(row.state) && (recurring || !acknowledged)) {
+            cancelTemplateTiming(row.definition);
+        } else if (row.state == TemplateState::Arming) {
+            post([definition = row.definition](HistoryLane::Storage& db) {
+                db->markTemplateScheduleArmed(definition);
+                return HistoryLane::Delivered{};
+            });
+        }
+    }
+}
+
+void ScheduledWorkflowConnection::registerTemplate(const HistoryTemplateSchedule& row, qint64 nowUtcMs)
+{
+    const bool recurring = templateIsRecurring(row.definition);
+    if (!templateTimingAvailable(recurring)) return;
+    bool created = false;
+    std::optional<TemplateState> unavailable;
+    if (recurring) {
+        const auto& definition = std::get<ports::RecurringWorkflowDefinition>(row.definition);
+        const auto result = access<void>(*calendar_, [&](CalendarPort& port) { return port.create(definition); });
+        created = result.hasValue();
+        if (!created && result.error().code == pr::ErrorCode::InvalidArgument) unavailable = TemplateState::InvalidRule;
+    } else {
+        const auto& definition = std::get<ports::ScheduledWorkflowDefinition>(row.definition);
+        if (nowUtcMs >= definition.dueAtUtcMs) unavailable = TemplateState::Missed;
+        else created = access<void>(*service_, [&](Port& port) { return port.create(definition); }).hasValue();
+    }
+    if (!created && !unavailable) return;
+    post([definition = row.definition, unavailable](HistoryLane::Storage& db) {
+        if (unavailable) db->markTemplateScheduleUnavailable(definition, *unavailable);
+        else db->markTemplateScheduleArmed(definition);
+        return HistoryLane::Delivered{};
+    });
+}
+
+void ScheduledWorkflowConnection::resolveTemplate(const HistoryTemplateSchedule& row, const TemplateScheduleEntry& entry)
+{
+    using Decision = TemplateScheduleResolution::Decision;
+    const auto conversation = std::visit([](const auto& definition) { return definition.conversationId; }, row.definition);
+    const bool recurring = templateIsRecurring(row.definition);
+    const auto current = route();
+    const bool ready = templateArmed(row.state) && templateAvailable(row.templateId, recurring) && !conversationBusy(conversation);
+    const auto generation = binding(recurring);
+    const auto routeRevision = templateRouteRevision_;
+    post([this, row, entry, current, ready, generation, routeRevision](HistoryLane::Storage& db) {
+        const auto resolved = db->resolveTemplateSchedule(entry, current, ready, QDateTime::currentMSecsSinceEpoch());
+        if (resolved.decision == Decision::Wait) return HistoryLane::Delivered{};
+        return HistoryLane::Delivered{[this, row, resolved, generation, routeRevision] {
+            if (routeRevision != templateRouteRevision_) return;
+            acknowledgeTemplate(row, resolved.occurrence, generation, false, resolved.decision != Decision::AckSkipped);
+        }};
+    }, ready ? conversation : QString{});
+}
+
+void ScheduledWorkflowConnection::acknowledgeTemplate(const HistoryTemplateSchedule& row, const TemplateScheduleOccurrence& key,
+                                                       quint64 generation, bool alreadyAcknowledged, bool mayDispatch)
+{
+    const bool recurring = templateIsRecurring(row.definition);
+    if (generation != binding(recurring) || !templateTimingAvailable(recurring) || key.scope != templateScope(recurring) ||
+        key.dueAtUtcMs <= 0 || cancellingTemplates_.contains(key.scheduleId)) return;
+    const bool acknowledged = alreadyAcknowledged || (recurring ?
+        access<void>(*calendar_, [&](CalendarPort& port) { return port.acknowledge(key.scope, key.scheduleId, key.dueAtUtcMs); }).hasValue() :
+        access<void>(*service_, [&](Port& port) { return port.acknowledge(key.scope, key.scheduleId, key.dueAtUtcMs); }).hasValue());
+    if (acknowledged && mayDispatch) dispatchTemplate(row, key, true);
+}
+
+void ScheduledWorkflowConnection::dispatchTemplate(const HistoryTemplateSchedule& row, const TemplateScheduleOccurrence& key,
+                                                    bool confirmAcknowledgement)
+{
+    const auto conversation = std::visit([](const auto& definition) { return definition.conversationId; }, row.definition);
+    const auto current = route();
+    const auto routeRevision = templateRouteRevision_;
+    const bool ready = row.expiresAtUtcMs > QDateTime::currentMSecsSinceEpoch() && sameRoute(row.route, current) &&
+        templateProviderAvailable(row.templateId) && !conversationBusy(conversation) && !cancellingTemplates_.contains(key.scheduleId);
+    if (!ready && !confirmAcknowledgement) return;
+    post([this, key, current, ready, row, conversation, confirmAcknowledgement, routeRevision](HistoryLane::Storage& db) {
+        if (confirmAcknowledgement && !db->confirmTemplateScheduleAck(key)) return HistoryLane::Delivered{};
+        if (!ready) return HistoryLane::Delivered{};
+        const auto workflow = db->claimTemplateScheduleDispatch(key, current, QDateTime::currentMSecsSinceEpoch());
+        if (!workflow) return HistoryLane::Delivered{};
+        return HistoryLane::Delivered{[this, key, row, conversation, current, routeRevision, workflow] {
+            const auto& owner = workflow->request.identity.owner;
+            if (routeRevision == templateRouteRevision_ && !cancellingTemplates_.contains(key.scheduleId) &&
+                owner.conversationId == conversation && owner.conversationId == workflow->admission.conversationId &&
+                owner.workspaceId == row.workspaceId && owner.runId == workflow->admission.runId &&
+                workflow->request.identity.templateId == row.templateId &&
+                row.expiresAtUtcMs > QDateTime::currentMSecsSinceEpoch() && sameRoute(current, route()) &&
+                templateProviderAvailable(row.templateId) && !conversationBusy(owner.conversationId) &&
+                templateCallbacks_.dispatch(*workflow)) return;
+            interruptTemplate(*workflow);
+        }};
+    }, ready ? conversation : QString{});
+}
+
+void ScheduledWorkflowConnection::interruptTemplate(const HistoryWorkflow& workflow)
+{
+    auto snapshot = workflow.snapshot;
+    snapshot.status = ports::WorkflowStatus::Interrupted;
+    post([this, snapshot = std::move(snapshot), admission = workflow.admission](HistoryLane::Storage& db) {
+        const bool committed = db->saveWorkflowSnapshot(snapshot);
+        return [this, admission, committed] {
+            if (committed && !owner_.stopping_ && owner_.selected_ == admission.conversationId) owner_.load(admission.conversationId);
+        };
+    });
+}
+
+void ScheduledWorkflowConnection::notifyTemplateRevocation(const QVector<ports::WorkflowRunIdentity>& revoked)
+{
+    if (templateCallbacks_.revoke) {
+        for (const auto& identity : revoked) templateCallbacks_.revoke(identity);
+    }
+}
+
+void ScheduledWorkflowConnection::cancelTemplateTiming(const TemplateScheduleDefinition& definition)
+{
+    const bool recurring = templateIsRecurring(definition);
+    if (!templateTimingAvailable(recurring)) return;
+    if (const auto* once = std::get_if<ports::ScheduledWorkflowDefinition>(&definition)) {
+        access<void>(*service_, [&](Port& port) { return port.cancel(once->scope, once->id); });
+    } else {
+        const auto& calendar = std::get<ports::RecurringWorkflowDefinition>(definition);
+        access<void>(*calendar_, [&](CalendarPort& port) { return port.cancel(calendar.scope, calendar.id); });
+    }
 }
 
 void ScheduledWorkflowConnection::acknowledge(const QString& id, const ports::ScheduledWorkflowDefinition& definition)

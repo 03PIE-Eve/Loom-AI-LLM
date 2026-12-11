@@ -3,6 +3,7 @@
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QDir>
+#include <QFile>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QProcess>
@@ -815,6 +816,209 @@ void checkTemplateWorkflows(const QString& directory)
                "Restoring the conversation renewed revoked authority");
     }
 }
+
+void checkTemplateSchedules(const QString& directory)
+{
+    using Status = ports::WorkflowStatus;
+    using State = HistoryTemplateScheduleState;
+    using Decision = TemplateScheduleResolution::Decision;
+    const HistoryScheduledRoute route{"vllm", "scheduled-review", "http://127.0.0.1:8000/v1/chat/completions"};
+    auto changedRoute = route;
+    changedRoute.model = "other-model";
+    const QVector<ports::WorkflowTextField> fields{{"requirements", "Private approved requirements"},
+                                                   {"proposal", "Private approved proposal"}};
+    const QVector<ports::WorkflowStageState> done{{"extract-requirements", "Extract", Status::Completed, {}},
+        {"review-coverage", "Review", Status::Completed, {}}, {"publish-report", "Publish", Status::Completed, {}}};
+    const QByteArray digest(64, 'a');
+    const QJsonObject response{{"requirements", QJsonArray{"Title"}}};
+    const ModelUsage usage{{10, 2, 12}, 1, 1};
+    HistoryTemplateScheduleGrant grant;
+    TemplateScheduleOccurrence occurrence;
+    ports::WorkflowRunIdentity identity;
+    QString workspace, alternate, conversation;
+    const auto databaseName = QStringLiteral("history.sqlite3");
+    const auto fileName = QDir(directory).filePath(databaseName).toUtf8();
+    const auto userVersion = [&] {
+        sqlite3* raw = nullptr;
+        const auto opened = sqlite3_open_v2(fileName.constData(), &raw, SQLITE_OPEN_READONLY, nullptr);
+        const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+        verify(opened == SQLITE_OK, "Could not read history schema version");
+        sqlite3_stmt* query = nullptr;
+        const auto prepared = sqlite3_prepare_v2(raw, "PRAGMA user_version", -1, &query, nullptr);
+        const std::unique_ptr<sqlite3_stmt, decltype(&sqlite3_finalize)> statement(query, sqlite3_finalize);
+        verify(prepared == SQLITE_OK && sqlite3_step(query) == SQLITE_ROW, "History schema version is missing");
+        return sqlite3_column_int(query, 0);
+    };
+    {
+        HistoryStore store(directory);
+        workspace = store.createWorkspace("Scheduled owner");
+        alternate = store.createWorkspace("Other workspace");
+        conversation = store.createConversation("Template schedule", workspace);
+    }
+    verify(userVersion() == 10, "History with no template schedule lost older compatibility");
+    {
+        HistoryStore store(directory);
+        const auto once = ports::ScheduledWorkflowDefinition{"once-1", store.templateScheduleScope(), conversation, 2000};
+        verify(once.scope != store.scheduledWorkflowScope() && once.scope != store.templateScheduleScope(true) &&
+               store.templateScheduleScope(true) != store.recurringWorkflowScope(), "Template timing scopes overlapped another scheduler");
+        grant = {once, workspace, "Review template", "requirements-coverage/v1", fields, route, 3000, 1};
+        verify(store.saveTemplateSchedule(grant, 1000).has_value() && store.saveTemplateSchedule(grant, 1000).has_value() &&
+               store.markTemplateScheduleArmed(once), "Template grant registration was not exact and durable");
+        auto changed = grant;
+        changed.fields[0].text += " altered";
+        verify(!store.saveTemplateSchedule(changed, 1000), "Template grant silently authorized different inputs");
+        auto wrongOwner = once;
+        wrongOwner.scope = store.scheduledWorkflowScope();
+        verify(store.resolveTemplateSchedule(ports::ScheduledWorkflowEntry{wrongOwner, 2000}, route, true, 2000).decision == Decision::Wait &&
+               store.resolveTemplateSchedule(ports::ScheduledWorkflowEntry{once, 2000}, route, true, 1999).decision == Decision::Wait &&
+               store.resolveTemplateSchedule(ports::ScheduledWorkflowEntry{once, 2000}, route, false, 2000).decision == Decision::Wait,
+               "Foreign, early or unavailable occurrence acquired an admission");
+        const auto accepted = store.resolveTemplateSchedule(ports::ScheduledWorkflowEntry{once, 2000}, route, true, 2000);
+        verify(accepted.decision == Decision::AckAdmitted, "Valid due occurrence was not admitted");
+        occurrence = accepted.occurrence;
+        const auto runs = store.workflows(conversation, false, workspace);
+        verify(runs.size() == 1 && runs.first().schedule && !runs.first().schedule->dispatchStarted &&
+               store.templateSchedules(conversation).first().unsettledRun &&
+               store.searchMessages(fields.first().text).isEmpty(), "Private schedule inputs leaked or the original Run was missing");
+        identity = runs.first().request.identity;
+        verify(!store.claimTemplateScheduleDispatch(occurrence, route, 2000) &&
+               !store.reserveWorkflowStage(identity, "extract-requirements", 1, digest, HistoryWorkflowExecution{route, 2000}),
+               "Run dispatched before timing acknowledgement");
+    }
+    verify(userVersion() == 11, "Template approval did not fence older LLM history access");
+    {
+        HistoryStore store(directory);
+        const auto once = std::get<ports::ScheduledWorkflowDefinition>(grant.definition);
+        auto pending = store.pendingTemplateScheduleDispatches();
+        verify(pending.size() == 1 && !pending.first().acknowledged &&
+               !store.claimWorkflow(identity, HistoryWorkflowExecution{route, 2050}) &&
+               store.resolveTemplateSchedule(ports::ScheduledWorkflowEntry{once, 2000}, route, true, 2050).decision == Decision::AckExisting &&
+               store.templateSchedules(conversation).first().admittedCount == 1, "Restart lost the receipt or spent a second admission");
+        auto wrong = occurrence;
+        ++wrong.dueAtUtcMs;
+        verify(!store.confirmTemplateScheduleAck(wrong) && store.confirmTemplateScheduleAck(occurrence) &&
+               store.confirmTemplateScheduleAck(occurrence) && !store.claimTemplateScheduleDispatch(occurrence, changedRoute, 2050),
+               "Wrong timing or route could acknowledge or claim a Run");
+        pending = store.pendingTemplateScheduleDispatches();
+        verify(pending.size() == 1 && pending.first().acknowledged &&
+               !store.claimWorkflow(identity, HistoryWorkflowExecution{route, 2050}), "Explicit resume bypassed first dispatch claim");
+        const auto claimed = store.claimTemplateScheduleDispatch(occurrence, route, 2050);
+        verify(claimed && claimed->schedule->dispatchStarted && claimed->snapshot.status == Status::Running &&
+               ports::sameWorkflowIdentity(claimed->request.identity, identity) &&
+               !store.claimTemplateScheduleDispatch(occurrence, route, 2050) && store.pendingTemplateScheduleDispatches().isEmpty(),
+               "First dispatch was not an exclusive claim of the original Run");
+        verify(!store.reserveWorkflowStage(identity, "extract-requirements", 1, digest) &&
+               store.reserveWorkflowStage(identity, "extract-requirements", 1, digest, HistoryWorkflowExecution{route, 2050}).has_value() &&
+               store.finishWorkflowStage(identity, "extract-requirements", 1, digest, response, usage, HistoryWorkflowExecution{route, 2050}),
+               "Stage reservation failed to enforce the scheduled execution grant");
+    }
+    {
+        HistoryStore store(directory);
+        const auto execution = HistoryWorkflowExecution{route, 2100};
+        verify(!store.claimTemplateScheduleDispatch(occurrence, route, 2100) && store.claimWorkflow(identity, execution).has_value(),
+               "A possibly dispatched Run was automatically replayed or explicitly lost");
+        const auto cached = store.reserveWorkflowStage(identity, "extract-requirements", 2, digest, execution);
+        verify(cached && cached->cached == std::optional<QJsonObject>{response} &&
+               store.saveWorkflowSnapshot({identity, Status::Completed, done, "Original scheduled report"}) &&
+               !store.templateSchedules(conversation).first().unsettledRun &&
+               store.statistics(conversation).usage.completedCalls == 1, "Explicit resume duplicated a committed model response");
+        const auto branch = store.branchFrom(identity.owner.runId);
+        verify(store.templateSchedules(branch).isEmpty() && store.workflows(branch, false, workspace).isEmpty() &&
+               store.turns(branch).first().text == "Original scheduled report" &&
+               store.turns(conversation, HistoryTurnScope::OrdinaryContext).isEmpty(),
+               "Workflow branch or ordinary history inherited private schedule authority");
+
+        const ports::RecurringWorkflowDefinition recurring{"series", store.templateScheduleScope(true), conversation,
+            {ports::ReminderCalendarKind::Daily, "UTC", 9, 0, 0, {}}};
+        grant.definition = recurring;
+        grant.expiresAtUtcMs = 9000;
+        grant.maxAdmitted = 2;
+        verify(store.saveTemplateSchedule(grant, 3000).has_value(), "Recurring template grant failed");
+        const auto slot = [&](qint64 due, qint64 next, qint64 lastAck, qint64 now) {
+            return store.resolveTemplateSchedule(ports::RecurringWorkflowEntry{recurring, 4000, next, due, lastAck}, route, true, now);
+        };
+        verify(slot(4000, 5000, 0, 5000).decision == Decision::AckSkipped, "Stale recurring slot was dispatched");
+        for (qint64 due : {5000, 6000}) {
+            const auto admitted = slot(due, due + 1000, due - 1000, due);
+            verify(admitted.decision == Decision::AckAdmitted && store.confirmTemplateScheduleAck(admitted.occurrence),
+                   "Fresh recurring slot was not admitted");
+            const auto run = store.claimTemplateScheduleDispatch(admitted.occurrence, route, due);
+            verify(run && store.canExecuteWorkflow(run->request.identity, {route, due}), "Valid last allowed Run lost its lease");
+            if (due == 5000) {
+                verify(store.cancelWorkflow(run->request.identity), "First recurring Run could not settle");
+            } else {
+                const auto final = run->request.identity;
+                verify(slot(7000, 8000, 6000, 7000).decision == Decision::AckSkipped &&
+                       store.reserveWorkflowStage(final, "extract-requirements", 1, digest, HistoryWorkflowExecution{route, 7000}).has_value() &&
+                       !store.canExecuteWorkflow(final, {route, 9000}) &&
+                       !store.finishWorkflowStage(final, "extract-requirements", 1, digest, response, usage,
+                                                  HistoryWorkflowExecution{route, 9000}) &&
+                       store.expireTemplateSchedules(9000).size() == 1 &&
+                       !store.finishWorkflowStage(final, "extract-requirements", 1, digest, response, usage,
+                                                  HistoryWorkflowExecution{route, 8999}) &&
+                       !store.claimWorkflow(final, HistoryWorkflowExecution{route, 8999}), "Cap or expiry did not fence an occurrence");
+            }
+        }
+        for (const auto& row : store.templateSchedules(conversation)) {
+            if (std::holds_alternative<ports::RecurringWorkflowDefinition>(row.definition))
+                verify(row.admittedCount == 2 && row.state == State::Expired, "Skipped slots spent the cap or expiration did not persist");
+        }
+        auto once = std::get<ports::ScheduledWorkflowDefinition>(store.templateSchedules(conversation).last().definition);
+        once.id = "revoke";
+        once.dueAtUtcMs = 11000;
+        grant.definition = once;
+        grant.expiresAtUtcMs = 12000;
+        grant.maxAdmitted = 1;
+        verify(store.saveTemplateSchedule(grant, 10000).has_value(), "Cancellation fixture could not register");
+        const auto accepted = store.resolveTemplateSchedule(ports::ScheduledWorkflowEntry{once, 11000}, route, true, 11000);
+        const auto run = store.claimTemplateScheduleDispatch(accepted.occurrence, route, 11000);
+        verify(accepted.decision == Decision::AckAdmitted && !run && !store.revokeTemplateSchedule(conversation, alternate, once.id),
+               "Wrong workspace or missing ACK acquired Run authority");
+        const auto stopped = store.revokeTemplateSchedule(conversation, workspace, once.id);
+        verify(stopped && stopped->size() == 1 && store.confirmTemplateScheduleAck(accepted.occurrence) &&
+               !store.claimTemplateScheduleDispatch(accepted.occurrence, route, 11000), "Cancellation did not settle before later ACK");
+
+        once.id = "move";
+        grant.definition = once;
+        verify(store.saveTemplateSchedule(grant, 10000).has_value(), "Scope fixture could not register");
+        store.moveConversation(conversation, alternate);
+        store.moveConversation(conversation, workspace);
+        verify(store.resolveTemplateSchedule(ports::ScheduledWorkflowEntry{once, 11000}, route, true, 11000).decision == Decision::AckSkipped,
+               "Moving away and back reactivated schedule authority");
+        once.id = "archive";
+        grant.definition = once;
+        verify(store.saveTemplateSchedule(grant, 10000).has_value(), "Archive fixture could not register");
+        store.setArchived(conversation, true);
+        store.setArchived(conversation, false);
+        verify(store.resolveTemplateSchedule(ports::ScheduledWorkflowEntry{once, 11000}, route, true, 11000).decision == Decision::AckSkipped,
+               "Archiving and restoring reactivated schedule authority");
+        once.id = "route";
+        grant.definition = once;
+        verify(store.saveTemplateSchedule(grant, 10000).has_value(), "Route fixture could not register");
+        store.invalidateTemplateScheduleRoutes(changedRoute);
+        verify(store.resolveTemplateSchedule(ports::ScheduledWorkflowEntry{once, 11000}, route, true, 11000).decision == Decision::AckSkipped,
+               "Returning to a previous route revived an invalidated grant");
+    }
+    QTemporaryDir copy;
+    verify(copy.isValid() && QFile::copy(QDir(directory).filePath(databaseName), copy.filePath(databaseName)),
+           "Could not copy the closed history database");
+    {
+        HistoryStore cloned(copy.path());
+        verify(cloned.templateSchedules(conversation).isEmpty() && cloned.templateScheduleScope() != occurrence.scope &&
+               !cloned.confirmTemplateScheduleAck(occurrence) && !cloned.claimWorkflow(identity, HistoryWorkflowExecution{route, 2100}),
+               "A copied database inherited the original history's schedule authority");
+    }
+    {
+        sqlite3* raw = nullptr;
+        const auto opened = sqlite3_open_v2(fileName.constData(), &raw, SQLITE_OPEN_READWRITE, nullptr);
+        const std::unique_ptr<sqlite3, decltype(&sqlite3_close)> db(raw, sqlite3_close);
+        verify(opened == SQLITE_OK && sqlite3_exec(raw, "DELETE FROM template_schedule_occurrences_v1 WHERE schedule='once-1'",
+                                                    nullptr, nullptr, nullptr) == SQLITE_OK, "Could not simulate a missing receipt");
+    }
+    HistoryStore store(directory);
+    verify(!store.canExecuteWorkflow(identity, {route, 2100}) && !store.claimWorkflow(identity, HistoryWorkflowExecution{route, 2100}),
+           "A scheduled Run without its receipt reverted to manual authority");
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -833,9 +1037,11 @@ int main(int argc, char** argv)
         QTemporaryDir legacyDiagnostics;
         QTemporaryDir userQuestions;
         QTemporaryDir templateWorkflows;
+        QTemporaryDir templateSchedules;
         verify(history.isValid() && crash.isValid() && images.isValid() && legacyDiagnostics.isValid(), "Could not create test directories");
         verify(userQuestions.isValid(), "Could not create question history directory");
         verify(templateWorkflows.isValid(), "Could not create workflow history directory");
+        verify(templateSchedules.isValid(), "Could not create template schedule directory");
         checkHistory(history.path());
         checkUsage(history.path());
         checkDiagnostics(history.path());
@@ -845,6 +1051,7 @@ int main(int argc, char** argv)
         checkImages(images.path());
         checkUserQuestions(userQuestions.path());
         checkTemplateWorkflows(templateWorkflows.path());
+        checkTemplateSchedules(templateSchedules.path());
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

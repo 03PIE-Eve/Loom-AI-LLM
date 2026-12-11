@@ -24,7 +24,7 @@ CalendarLabel calendarLabel(const loom_ai::ports::ReminderCalendarRule& rule);
 class ReminderScheduleEditor final : public QWidget {
     Q_OBJECT
 public:
-    enum class Mode { Reminder, Workflow };
+    enum class Mode { Reminder, Workflow, TemplateWorkflow };
     explicit ReminderScheduleEditor(QWidget* parent, Mode mode = Mode::Reminder);
     void setCalendarAvailable(bool available);
     void setFixedAvailable(bool available);

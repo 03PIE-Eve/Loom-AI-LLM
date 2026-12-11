@@ -24,8 +24,13 @@ public:
     void selectRecords(QVector<HistoryWorkflow>);
     void decorate(QVector<loom::ai::ui::Message>&) const;
     QVector<ports::WorkflowTemplateDefinition> templates() const;
-    bool busy() const { return !active_.isEmpty() || !inspecting_.isEmpty(); }
+    bool busy() const { return !active_.isEmpty() || !inspecting_.isEmpty() || cancellingScheduled_ != 0; }
     bool busyFor(const QString& conversation) const { return active_.contains(conversation); }
+    bool offersSchedule(const QString& templateId) const;
+    bool startScheduled(HistoryWorkflow);
+    void pollExpiry();
+    void interruptSchedule(const QString& conversation, const QString& workspace, const QString& scheduleId);
+    void revokeScheduled(const ports::WorkflowRunIdentity&);
 
     void start(const QString& templateId, const QVector<ports::WorkflowTextField>&);
     void resume(const ports::WorkflowRunIdentity&);
@@ -42,11 +47,15 @@ private:
     using StageCallPtr = std::shared_ptr<StageCall>;
 
     ModelConfig modelConfig() const;
+    HistoryScheduledRoute executionRoute() const;
     bool available() const;
     bool canStartHere() const;
+    bool conversationIdle(const QString&) const;
     bool current(const OperationPtr&) const;
     bool canSend(const OperationPtr&) const;
+    bool canContinue(const OperationPtr&) const;
     bool sameRoute(const HistoryWorkflow&) const;
+    bool scheduleAvailable(const HistoryWorkflow&) const;
     bool inView(const HistoryWorkflow&) const;
     const HistoryWorkflow* find(const ports::WorkflowRunIdentity&) const;
     void reconcile();
@@ -64,6 +73,7 @@ private:
     std::optional<plugin_runtime::ServiceRef<ports::WorkflowTemplatePort>> service_;
     plugin_runtime::CancellationToken binding_;
     quint64 generation_ = 0;
+    int cancellingScheduled_ = 0;
     QVector<ports::WorkflowTemplateDefinition> definitions_;
     QVector<HistoryWorkflow> records_;
     QHash<QString, OperationPtr> active_;

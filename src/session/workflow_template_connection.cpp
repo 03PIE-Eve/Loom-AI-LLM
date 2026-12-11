@@ -1,6 +1,7 @@
 #include "workflow_template_connection.hpp"
 
 #include "session_controller.hpp"
+#include <QDateTime>
 #include <QUuid>
 #include <algorithm>
 
@@ -124,9 +125,20 @@ ModelConfig WorkflowTemplateConnection::modelConfig() const
     return {settings.provider == "vllm" ? ModelProvider::Vllm : ModelProvider::Replay, settings.model, QUrl(settings.endpoint)};
 }
 
+HistoryScheduledRoute WorkflowTemplateConnection::executionRoute() const
+{
+    const auto& settings = owner_.settings_;
+    return {settings.provider, settings.model, QUrl(settings.endpoint).toString()};
+}
+
 bool WorkflowTemplateConnection::available() const
 {
     return service_ && !binding_.isCancellationRequested() && !owner_.stopping_ && !definitions_.isEmpty();
+}
+
+bool WorkflowTemplateConnection::offersSchedule(const QString& templateId) const
+{
+    return available() && supportsWorkflowStages(modelConfig()) && definitions_.front().id == templateId;
 }
 
 QVector<WorkflowTemplateDefinition> WorkflowTemplateConnection::templates() const
@@ -137,9 +149,13 @@ QVector<WorkflowTemplateDefinition> WorkflowTemplateConnection::templates() cons
 
 bool WorkflowTemplateConnection::canStartHere() const
 {
-    const auto& id = owner_.selected_;
     return owner_.open_ && owner_.page_ && owner_.historyReady_ && !owner_.stopping_ && !owner_.filter_.archived &&
-        !active_.contains(id) && !owner_.runs_.contains(id) && !owner_.admitting_.contains(id) &&
+        conversationIdle(owner_.selected_);
+}
+
+bool WorkflowTemplateConnection::conversationIdle(const QString& id) const
+{
+    return !active_.contains(id) && !owner_.runs_.contains(id) && !owner_.admitting_.contains(id) &&
         !owner_.goalAgent_.busyFor(id) && !owner_.planReviews_.busyFor(id) && !owner_.userQuestions_.busyFor(id) &&
         !owner_.userQuestions_.waitingFor(id) && !owner_.schedules_.busyFor(id);
 }
@@ -152,7 +168,21 @@ bool WorkflowTemplateConnection::current(const OperationPtr& operation) const
 bool WorkflowTemplateConnection::canSend(const OperationPtr& operation) const
 {
     return current(operation) && operation->record && !operation->cancelling && !operation->stop.token().isCancellationRequested() &&
-        operation->generation == generation_ && available() && sameRoute(*operation->record);
+        operation->generation == generation_ && available() && sameRoute(*operation->record) && scheduleAvailable(*operation->record);
+}
+
+bool WorkflowTemplateConnection::canContinue(const OperationPtr& operation) const
+{
+    return canSend(operation) && (operation->record->schedule || inView(*operation->record));
+}
+
+bool WorkflowTemplateConnection::scheduleAvailable(const HistoryWorkflow& record) const
+{
+    if (!record.schedule) return true;
+    const auto& schedule = *record.schedule;
+    const auto& scope = schedule.occurrence.scope;
+    return schedule.dispatchStarted && QDateTime::currentMSecsSinceEpoch() < schedule.expiresAtUtcMs &&
+        !scope.isEmpty() && (scope == owner_.schedules_.templateScope() || scope == owner_.schedules_.templateScope(true));
 }
 
 bool WorkflowTemplateConnection::sameRoute(const HistoryWorkflow& record) const
@@ -196,7 +226,7 @@ void WorkflowTemplateConnection::decorate(QVector<ui::Message>& transcript) cons
             sameWorkflowIdentity(active->record->request.identity, identity);
         const bool idle = inView(record) && canStartHere() && !inspecting_.contains(inspectionKey(identity));
         const bool pending = resumable(record.snapshot.status);
-        entry->workflow = ui::WorkflowRunView{record.snapshot, idle && pending && available() && sameRoute(record),
+        entry->workflow = ui::WorkflowRunView{record.snapshot, idle && pending && available() && sameRoute(record) && scheduleAvailable(record),
                                              inView(record) && ((idle && pending) || ownsActive)};
     }
 }
@@ -242,10 +272,64 @@ void WorkflowTemplateConnection::start(const QString& templateId, const QVector<
     }, [this, operation](const QString& error) { finish(operation, error); });
 }
 
+bool WorkflowTemplateConnection::startScheduled(HistoryWorkflow record)
+{
+    const auto& identity = record.request.identity;
+    const auto conversation = identity.owner.conversationId;
+    if (!owner_.open_ || !record.schedule || conversation.isEmpty() || !conversationIdle(conversation) ||
+        !offersSchedule(identity.templateId) || !sameRoute(record) || !scheduleAvailable(record)) return false;
+
+    auto operation = std::make_shared<Operation>();
+    operation->conversation = conversation;
+    operation->generation = generation_;
+    operation->record = std::move(record);
+    active_.insert(conversation, operation);
+    owner_.publishRunDiagnostic(operation->record->admission);
+    if (owner_.selected_ == conversation) owner_.load(conversation);
+    else owner_.render();
+    drive(operation, true);
+    return true;
+}
+
+void WorkflowTemplateConnection::pollExpiry()
+{
+    const auto now = QDateTime::currentMSecsSinceEpoch();
+    for (const auto& operation : active_)
+        if (operation->record && operation->record->schedule && operation->record->schedule->expiresAtUtcMs <= now)
+            operation->stop.requestCancel();
+}
+
+void WorkflowTemplateConnection::interruptSchedule(const QString& conversation, const QString& workspace,
+                                                   const QString& scheduleId)
+{
+    const auto operation = active_.value(conversation);
+    if (!operation || !operation->record || !operation->record->schedule) return;
+    const auto& record = *operation->record;
+    if (record.request.identity.owner.workspaceId == workspace && record.schedule->occurrence.scheduleId == scheduleId)
+        operation->stop.requestCancel();
+}
+
+void WorkflowTemplateConnection::revokeScheduled(const WorkflowRunIdentity& identity)
+{
+    const auto operation = active_.value(identity.owner.conversationId);
+    if (operation && operation->record && operation->record->schedule &&
+        sameWorkflowIdentity(operation->record->request.identity, identity)) {
+        operation->stop.requestCancel();
+        cancelFor(operation->conversation);
+        return;
+    }
+    if (available()) {
+        auto snapshot = std::make_shared<WorkflowRunSnapshot>();
+        ++cancellingScheduled_;
+        service_->invoke([identity, snapshot](WorkflowTemplatePort& port) { return port.cancel(identity, snapshot); })
+            .thenOn(owner_.scheduler_, [this](const pr::Result<void>&) { --cancellingScheduled_; });
+    }
+}
+
 void WorkflowTemplateConnection::resume(const WorkflowRunIdentity& identity)
 {
     const auto* record = find(identity);
-    if (!record || !inView(*record) || !canStartHere() || !available() || !sameRoute(*record) ||
+    if (!record || !inView(*record) || !canStartHere() || !available() || !sameRoute(*record) || !scheduleAvailable(*record) ||
         !resumable(record->snapshot.status) || inspecting_.contains(inspectionKey(identity))) return;
     auto operation = std::make_shared<Operation>();
     operation->conversation = identity.owner.conversationId;
@@ -265,7 +349,7 @@ void WorkflowTemplateConnection::resumeFromCheckpoint(const OperationPtr& operat
         .thenOn(owner_.scheduler_, [this, operation, result, identity](const pr::Result<void>& inspected) {
             agentCallSettled(operation);
             if (operation->cancelling || !current(operation)) return;
-            if (!canSend(operation) || !inView(*operation->record)) { finish(operation); return; }
+            if (!canContinue(operation)) { finish(operation); return; }
             if (inspected.hasValue() && sameWorkflowIdentity(result->identity, identity)) {
                 if (terminal(result->status)) { update(operation, *result, true, {}, true); return; }
                 if (resumable(result->status)) { claim(operation, false); return; }
@@ -275,7 +359,7 @@ void WorkflowTemplateConnection::resumeFromCheckpoint(const OperationPtr& operat
                     const bool unused = !db->workflowHasAttempts(identity);
                     return [this, operation, unused] {
                         if (operation->cancelling || !current(operation)) return;
-                        if (unused && canSend(operation) && inView(*operation->record)) claim(operation, true);
+                        if (unused && canContinue(operation)) claim(operation, true);
                         else finish(operation, QObject::tr("无法核对原工作流检查点。"));
                     };
                 }, [this, operation](const QString& error) { finish(operation, error); });
@@ -288,13 +372,15 @@ void WorkflowTemplateConnection::resumeFromCheckpoint(const OperationPtr& operat
 void WorkflowTemplateConnection::claim(const OperationPtr& operation, bool starting)
 {
     const auto identity = operation->record->request.identity;
-    owner_.lane_.post([this, operation, identity, starting](HistoryLane::Storage& db) {
-        auto record = operation->stop.token().isCancellationRequested() ? std::nullopt : db->claimWorkflow(identity);
+    const auto route = executionRoute();
+    owner_.lane_.post([this, operation, identity, starting, route](HistoryLane::Storage& db) {
+        auto record = operation->stop.token().isCancellationRequested() ? std::nullopt :
+            db->claimWorkflow(identity, HistoryWorkflowExecution{route, QDateTime::currentMSecsSinceEpoch()});
         return [this, operation, record = std::move(record), starting] {
             if (operation->cancelling || !current(operation)) return;
             if (!record) { finish(operation, QObject::tr("原工作流已经结算或失去当前会话范围。")); return; }
             operation->record = std::move(*record);
-            if (!inView(*operation->record)) operation->stop.requestCancel();
+            if (!canContinue(operation)) operation->stop.requestCancel();
             drive(operation, starting);
         };
     }, [this, operation](const QString& error) { finish(operation, error); });
@@ -337,8 +423,14 @@ void WorkflowTemplateConnection::update(const OperationPtr& operation, const Wor
                                         const QString& error, bool inspectedTerminal)
 {
     if (!current(operation) || operation->cancelling || !sameWorkflowIdentity(state.identity, operation->record->request.identity)) return;
-    owner_.lane_.post([this, operation, state, final, error, inspectedTerminal](HistoryLane::Storage& db) {
-        const bool stored = db->saveWorkflowSnapshot(state, inspectedTerminal);
+    const auto route = executionRoute();
+    const bool needsGrant = operation->record->schedule &&
+        (state.status == WorkflowStatus::Running || state.status == WorkflowStatus::Completed || state.status == WorkflowStatus::Failed);
+    const auto token = operation->stop.token();
+    owner_.lane_.post([this, operation, state, final, error, inspectedTerminal, route, needsGrant, token](HistoryLane::Storage& db) {
+        const bool authorised = !needsGrant || (!token.isCancellationRequested() &&
+            db->canExecuteWorkflow(state.identity, {route, QDateTime::currentMSecsSinceEpoch()}));
+        const bool stored = authorised && db->saveWorkflowSnapshot(state, inspectedTerminal);
         return [this, operation, state, final, error, stored] {
             if (!current(operation) || operation->cancelling) return;
             if (stored) {
@@ -424,15 +516,20 @@ void WorkflowTemplateConnection::reconcile()
         const auto generation = generation_;
         auto output = std::make_shared<WorkflowRunSnapshot>();
         service_->invoke([identity, output](WorkflowTemplatePort& port) { return port.inspect(identity, output); })
-            .thenOn(owner_.scheduler_, [this, key, identity, generation, output](const pr::Result<void>& result) {
+            .thenOn(owner_.scheduler_, [this, key, identity, generation, output, isScheduled = record.schedule.has_value()](const pr::Result<void>& result) {
                 if (generation != generation_ || !result.hasValue() || !sameWorkflowIdentity(output->identity, identity) ||
                     !terminal(output->status) || owner_.stopping_) {
                     inspecting_.remove(key);
                     owner_.render();
                     return;
                 }
-                owner_.lane_.post([this, key, output](HistoryLane::Storage& db) {
-                    const auto stored = db->saveWorkflowSnapshot(*output, true);
+                const auto route = executionRoute();
+                owner_.lane_.post([this, key, output, isScheduled, route](HistoryLane::Storage& db) {
+                    const bool requiresGrant = isScheduled &&
+                        (output->status == WorkflowStatus::Completed || output->status == WorkflowStatus::Failed);
+                    const bool authorised = !requiresGrant ||
+                        db->canExecuteWorkflow(output->identity, {route, QDateTime::currentMSecsSinceEpoch()});
+                    const auto stored = authorised && db->saveWorkflowSnapshot(*output, true);
                     return [this, key, output, stored] {
                         inspecting_.remove(key);
                         if (stored && !owner_.stopping_ && owner_.selected_ == output->identity.owner.conversationId)
@@ -478,15 +575,17 @@ Task WorkflowTemplateConnection::generate(WorkflowStagePrompt prompt, pr::Cancel
     call->token = std::move(token);
     call->output = std::move(output);
     const auto config = modelConfig();
+    const auto route = executionRoute();
     const auto request = operation->record->request;
-    owner_.lane_.post([this, operation, call, config, request](HistoryLane::Storage& db) {
+    owner_.lane_.post([this, operation, call, config, route, request](HistoryLane::Storage& db) {
         const auto extracted = call->prompt.stageId == "review-coverage" ? db->workflowExtraction(call->prompt.identity) : std::nullopt;
         auto wire = workflowStageRequest(config, request, call->prompt, extracted);
         QByteArray digest;
         std::optional<HistoryWorkflowStageAdmission> admission;
         if (wire && !operation->stop.token().isCancellationRequested() && !call->token.isCancellationRequested()) {
             digest = workflowStageDigest(*wire);
-            if (!digest.isEmpty()) admission = db->reserveWorkflowStage(call->prompt.identity, call->prompt.stageId, call->prompt.attempt, digest);
+            if (!digest.isEmpty()) admission = db->reserveWorkflowStage(call->prompt.identity, call->prompt.stageId,
+                call->prompt.attempt, digest, HistoryWorkflowExecution{route, QDateTime::currentMSecsSinceEpoch()});
         }
         return [this, operation, call, wire = std::move(wire), admission = std::move(admission), digest = std::move(digest)]() mutable {
             if (!wire || !admission || !canSend(operation) || call->token.isCancellationRequested()) { call->done.reject(inactiveStage()); return; }
@@ -507,11 +606,17 @@ void WorkflowTemplateConnection::runStage(const OperationPtr& operation, const S
         .thenOn(owner_.scheduler_, [this, operation, call, result, digest = std::move(digest), run](const pr::Result<void>& reply) {
             const auto usage = owner_.model_->usage(run);
             owner_.model_->release(run);
-            if (!canSend(operation) || call->token.isCancellationRequested()) { call->done.reject(inactiveStage()); return; }
+            if (!canSend(operation) || call->token.isCancellationRequested()) {
+                operation->stop.requestCancel();
+                call->done.reject(inactiveStage());
+                return;
+            }
             if (!reply.hasValue()) { call->done.reject(reply.error()); return; }
-            owner_.lane_.post([this, operation, call, result, digest, usage](HistoryLane::Storage& db) {
+            const auto route = executionRoute();
+            owner_.lane_.post([this, operation, call, result, digest, usage, route](HistoryLane::Storage& db) {
                 const bool saved = !operation->stop.token().isCancellationRequested() && !call->token.isCancellationRequested() &&
-                    db->finishWorkflowStage(call->prompt.identity, call->prompt.stageId, call->prompt.attempt, digest, *result, usage);
+                    db->finishWorkflowStage(call->prompt.identity, call->prompt.stageId, call->prompt.attempt, digest, *result, usage,
+                        HistoryWorkflowExecution{route, QDateTime::currentMSecsSinceEpoch()});
                 return [this, operation, call, result, saved] {
                     if (!saved || !canSend(operation) || call->token.isCancellationRequested()) call->done.reject(inactiveStage());
                     else { *call->output = std::move(*result); call->done.resolve(); }

@@ -86,6 +86,9 @@ private:
     void invalidateHistoryAttachmentApproval();
     void openConversationDiagnostics(const QString& conversation, const QString& request);
     void publishRunDiagnostic(const HistoryAdmission&, std::optional<HistoryOutcome> outcome = {});
+    void bindWorkflowSchedules(View*);
+    bool workflowScheduleViewCurrent(const QString& conversation, const QString& workspace) const;
+    void renderWorkflowSchedules(const QVector<HistoryTemplateSchedule>&);
     void requestDirectoryCandidates(quint64 request, const QString& workspace, const ports::WorkspaceRoot& root,
                                     const QString& relativeParent);
     void cancelDirectoryCandidates();

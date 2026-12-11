@@ -164,6 +164,8 @@ void WorkbenchView::openWorkflowForm(const ports::WorkflowTemplateDefinition& de
 {
     if (!canLaunchWorkflow() || workflowForm_ || definition.fields.isEmpty() || !hasWorkflowTemplate(definition.id)) return;
     const auto scope = *historyImageScope_;
+    const auto draftKey = scope.conversation + QChar::Null + scope.workspace + QChar::Null + definition.id;
+    const auto previous = workflowFormDrafts_.value(draftKey);
     auto* dialog = new QDialog(this);
     workflowForm_ = dialog;
     dialog->setAttribute(Qt::WA_DeleteOnClose);
@@ -187,6 +189,8 @@ void WorkbenchView::openWorkflowForm(const ports::WorkflowTemplateDefinition& de
         editor->setAccessibleName(field.label);
         editor->setMinimumHeight(72);
         editor->setTabChangesFocus(true);
+        const auto saved = std::find_if(previous.cbegin(), previous.cend(), [&](const auto& value) { return value.id == field.id; });
+        if (saved != previous.cend()) editor->setPlainText(saved->text);
         auto* label = workflowLabel(field.label, dialog);
         label->setBuddy(editor);
         form->addRow(label, editor);
@@ -195,25 +199,49 @@ void WorkbenchView::openWorkflowForm(const ports::WorkflowTemplateDefinition& de
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Cancel, dialog);
     auto* run = buttons->addButton(tr("运行工作流"), QDialogButtonBox::AcceptRole);
     run->setObjectName(QStringLiteral("loomAiWorkflowStart"));
+    auto* schedule = buttons->addButton(tr("预约…"), QDialogButtonBox::ActionRole);
+    schedule->setObjectName(QStringLiteral("loomAiWorkflowScheduleOpen"));
+    workflowScheduleAction_ = schedule;
     layout->addWidget(buttons);
     connect(buttons, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
-    const auto checkFields = [editors, run] {
-        run->setEnabled(std::all_of(editors.cbegin(), editors.cend(), [](const auto* editor) {
-            const auto text = editor->toPlainText();
-            return text.isValidUtf16() && !text.trimmed().isEmpty();
-        }));
+    const auto input = [editors, definition] {
+        QVector<ports::WorkflowTextField> values;
+        for (int i = 0; i < editors.size(); ++i) values.append({definition.fields.at(i).id, editors.at(i)->toPlainText()});
+        return values;
     };
-    for (auto* editor : editors) connect(editor, &QPlainTextEdit::textChanged, dialog, checkFields);
+    const auto checkFields = [this, run, schedule, input, draftKey] {
+        const auto fields = input();
+        if (std::any_of(fields.cbegin(), fields.cend(), [](const auto& field) { return !field.text.isEmpty(); }))
+            workflowFormDrafts_.insert(draftKey, fields);
+        else workflowFormDrafts_.remove(draftKey);
+        const bool ready = std::all_of(fields.cbegin(), fields.cend(), [](const auto& field) {
+            return field.text.isValidUtf16() && !field.text.trimmed().isEmpty();
+        });
+        run->setEnabled(ready);
+        schedule->setProperty("fieldsReady", ready);
+        updateWorkflowScheduleControls();
+    };
+    for (auto* editor : editors) connect(editor, &QPlainTextEdit::textChanged, dialog, [this, checkFields] {
+        closeWorkflowScheduleEditor();
+        checkFields();
+    });
     checkFields();
-    connect(run, &QPushButton::clicked, dialog, [this, dialog, run, definition, editors, scope] {
-        if (workflowForm_ != dialog || !dialog->isVisible() || !run->isEnabled() || !canLaunchWorkflow() ||
-            scope.conversation != historyImageScope_->conversation || scope.workspace != historyImageScope_->workspace ||
-            !hasWorkflowTemplate(definition.id)) return;
-        QVector<ports::WorkflowTextField> input;
-        for (int i = 0; i < editors.size(); ++i) input.append({definition.fields.at(i).id, editors.at(i)->toPlainText()});
+    const auto current = [this, dialog, scope, definition] {
+        return workflowForm_ == dialog && dialog->isVisible() && canLaunchWorkflow() &&
+            scope.conversation == historyImageScope_->conversation && scope.workspace == historyImageScope_->workspace &&
+            hasWorkflowTemplate(definition.id);
+    };
+    connect(run, &QPushButton::clicked, dialog, [this, dialog, run, definition, input, draftKey, current] {
+        if (!run->isEnabled() || !current()) return;
+        const auto accepted = input();
+        workflowFormDrafts_.remove(draftKey);
         workflowForm_.clear();
         dialog->accept();
-        Q_EMIT workflowRequested(definition.id, input);
+        Q_EMIT workflowRequested(definition.id, accepted);
+    });
+    connect(schedule, &QPushButton::clicked, dialog, [this, schedule, definition, input, current] {
+        if (schedule->isVisible() && schedule->isEnabled() && current() && canScheduleTemplate())
+            openWorkflowScheduleEditor(definition, input());
     });
     dialog->show();
     editors.constFirst()->setFocus();
@@ -221,6 +249,8 @@ void WorkbenchView::openWorkflowForm(const ports::WorkflowTemplateDefinition& de
 
 void WorkbenchView::closeWorkflowForm()
 {
+    closeWorkflowScheduleEditor();
+    workflowScheduleAction_.clear();
     if (auto* menu = workflowMenu_.data()) {
         workflowMenu_.clear();
         menu->close();
@@ -252,6 +282,7 @@ void WorkbenchView::updateWorkflowControls()
     workflowLauncher_->setVisible(!workflowTemplates_.isEmpty());
     workflowLauncher_->setEnabled(ready);
     if (!ready) closeWorkflowForm();
+    updateWorkflowScheduleControls();
     for (const auto& item : workflowControls_) {
         if (item.button) item.button->setEnabled(workflowActionCurrent(item.identity, item.resume));
     }
