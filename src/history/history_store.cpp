@@ -2406,6 +2406,20 @@ bool liveTeamScope(const StoredTeamRun& saved)
     return !saved.revoked && !saved.archived && saved.workspace == saved.identity.owner.workspaceId;
 }
 
+bool matchesTeamReadScope(const StoredTeamRun& saved, const QString& history, const QString& conversation,
+                          bool archived, const QString& workspace)
+{
+    const auto& owner = saved.identity.owner;
+    return owner.historyId == history && owner.conversationId == conversation && owner.workspaceId == workspace &&
+        saved.workspace == workspace && saved.archived == archived;
+}
+
+bool sealedTeamRun(const StoredTeamRun& saved)
+{
+    return saved.finalized && (saved.publicStatus == "completed" || saved.publicStatus == "failed" ||
+        saved.publicStatus == "cancelled" || saved.publicStatus == "interrupted");
+}
+
 struct StoredTeamRole {
     QString child, status, error, text;
 };
@@ -4681,18 +4695,27 @@ QVector<HistoryTeamResultLink> HistoryStore::teamResultLinks(const QString& conv
     return result;
 }
 
+std::optional<HistoryTeamBoardRun> HistoryStore::teamBoardRun(const QString& conversationId, const QString& runId,
+                                                             bool archived, const QString& workspaceId) const
+{
+    if (runId.isEmpty() || conversationId.isEmpty()) return {};
+    const auto saved = readTeamRun(database_->handle, runId);
+    if (!saved || !matchesTeamReadScope(*saved, reminderScope(), conversationId, archived, workspaceId)) return {};
+    const bool live = !saved->finalized && liveTeamScope(*saved) &&
+        (saved->publicStatus == "running" || saved->publicStatus == "cancelling");
+    if (!live && !sealedTeamRun(*saved)) return {};
+    return HistoryTeamBoardRun{saved->identity, saved->prompt, saved->model, live};
+}
+
 std::optional<HistoryTeamRoleResult> HistoryStore::teamRoleResult(const QString& conversationId, const QString& runId,
                                                                 const QString& childId, bool archived,
                                                                 const QString& workspaceId) const
 {
     auto* db = database_->handle;
     const auto saved = readTeamRun(db, runId);
-    if (!saved || !saved->finalized || saved->archived != archived || saved->workspace != workspaceId ||
-        (saved->publicStatus != "completed" && saved->publicStatus != "failed" &&
-         saved->publicStatus != "cancelled" && saved->publicStatus != "interrupted")) return {};
+    if (!saved || !sealedTeamRun(*saved) ||
+        !matchesTeamReadScope(*saved, reminderScope(), conversationId, archived, workspaceId)) return {};
     const auto& identity = saved->identity;
-    if (identity.owner.historyId != reminderScope() || identity.owner.conversationId != conversationId ||
-        identity.owner.workspaceId != workspaceId) return {};
 
     Statement result(db, R"sql(SELECT role,child,status,error,text,outcome_digest FROM team_text_roles_v1
         WHERE run=? AND child=? AND role IN ('reviewer','summarizer')

@@ -36,6 +36,10 @@ const auto cancelText = QStringLiteral("TEAM-CANCEL-2601. The Willow archive ope
 const auto partialText = QStringLiteral("TEAM-PARTIAL-2601. The Orchard archive opens on Tuesday. Pat will check the labels.");
 const auto directText = QStringLiteral("TEAM-DIRECT-2601. Say the fixture's independent response.");
 const auto directReply = QStringLiteral("Team standalone fixture response.");
+const auto reviewerTitle = QStringLiteral("文字审阅");
+const auto summaryTitle = QStringLiteral("结构化摘要");
+const auto reviewerMember = QStringLiteral("Text reviewer");
+const auto summaryMember = QStringLiteral("Text summarizer");
 
 void selectSession(const InstalledHost& host, const QString& id)
 {
@@ -242,6 +246,131 @@ void verifySavedTeamResults(InstalledHost& host, const QDir& trial, const QDir& 
         return (!old || !old->isVisible()) && composer->isVisible() && !control<QPushButton>(host, "loomAiDelegatedReviews")->isVisible();
     }, "switching to a different conversation left the original role page or catalog visible");
 }
+
+void startCompletedTeam(InstalledHost& host, const QDir& trial, const QDir& evidence)
+{
+    selectSession(host, "team-completed");
+    chooseMaterial(host, trial.filePath("parent-context.md"));
+    control<QCheckBox>(host, "loomAiAllowMaterialUpload")->click();
+    submit(host, seedText);
+    until([&] { return answersWith(host, seedReply) == 1 && control<QPushButton>(host, "loomAiStop")->isHidden(); },
+          "ordinary turn did not seed the original conversation");
+    chooseMaterial(host, trial.filePath("team-draft.md"));
+    control<QCheckBox>(host, "loomAiAllowMaterialUpload")->click();
+    activateTeam(host);
+    verify(control<QLabel>(host, "loomAiMaterial")->text().contains("team-draft.md") &&
+           !control<QCheckBox>(host, "loomAiAllowMaterialUpload")->isVisible(), "team selection lost the local draft or exposed upload");
+    host.capture(evidence.filePath("team-scope.png"));
+    submit(host, completeText, true);
+}
+
+QWidget* waitTeamProgress(InstalledHost& host, const QString& role, const QString& status, const QString& member,
+                          const QString& original)
+{
+    QWidget* page = nullptr;
+    until([&] {
+        page = host.chat()->findChild<QWidget*>("loomAiTeamResult");
+        if (!page || !page->isVisible()) return false;
+        const auto* heading = page->findChild<QLabel*>("loomAiDelegatedReviewTitle");
+        const auto* progress = page->findChild<QLabel*>("loomAiTeamResultStatus");
+        const auto* assigned = page->findChild<QLabel*>("loomAiTeamResultMember");
+        return heading && heading->text().contains(role) && progress && progress->isVisible() && progress->text().contains(status) &&
+               (member.isEmpty() ? (!assigned || !assigned->isVisible()) :
+                (assigned && assigned->isVisible() && assigned->text().contains(member)));
+    }, "the installed team child did not show its expected member and progress", 11000);
+    const auto* prompt = page->findChild<QPlainTextEdit*>("loomAiTeamResultPrompt");
+    verify(!page->isWindow() && prompt && prompt->isReadOnly() && prompt->toPlainText() == original,
+           "the role status appeared outside the original same-page child view");
+    return page;
+}
+
+void writeProgressProof(const QDir& trial, const QString& name, const QByteArray& bytes)
+{
+    QSaveFile file(trial.filePath(name));
+    verify(file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit(),
+           "could not commit a progress test checkpoint");
+}
+
+void returnToTeamEntry(InstalledHost& host, const QString& entry)
+{
+    auto* outline = control<QComboBox>(host, "loomAiOutline");
+    control<QPushButton>(host, "loomAiReturnFromDelegatedReview")->click();
+    until([&] { return control<QPlainTextEdit>(host, "loomAiPrompt")->isVisible() && outline->currentData().toString() == entry; },
+          "the child breadcrumb did not locate the exact original transcript entry");
+}
+
+void verifyLiveTeamProgress(InstalledHost& host, const QDir& trial, const QDir& evidence)
+{
+    until([&] {
+        return QFileInfo::exists(trial.filePath("team-text-progress-held")) &&
+               control<QPushButton>(host, "loomAiDelegatedReviews")->isVisible();
+    }, "both real role requests did not reach the held progress checkpoint", 18000);
+    control<QPushButton>(host, "loomAiFindToggle")->setChecked(true);
+    auto* outline = control<QComboBox>(host, "loomAiOutline");
+    const int original = outline->findText(QStringLiteral("TEAM-COMPLETE-2601"), Qt::MatchContains);
+    const int seed = outline->findText(QStringLiteral("TEAM-PRIVATE-HISTORY-2601"), Qt::MatchContains);
+    const QString question = outline->itemData(original).toString();
+    verify(original >= 0 && question.startsWith(QStringLiteral("question-")) && seed >= 0 &&
+           QMetaObject::invokeMethod(outline, "activated", Q_ARG(int, seed)), "the original or competing question anchor was absent");
+
+    openRoleFromCatalog(host, "loomAiDelegatedReviews", reviewerTitle);
+    waitTeamProgress(host, reviewerTitle, QStringLiteral("运行中"), reviewerMember, completeText);
+    returnToTeamEntry(host, question);
+    openRoleFromCatalog(host, "loomAiDelegatedReviews", summaryTitle);
+    const QPointer<QWidget> originalPage = waitTeamProgress(host, summaryTitle, QStringLiteral("运行中"), summaryMember, completeText);
+    verify(originalPage->grab().save(evidence.filePath("team-progress-both-running.png")), "could not capture running progress");
+
+    writeProgressProof(trial, QStringLiteral("team-text-progress-release-summarizer"), "continue\n");
+    auto* completed = waitTeamProgress(host, summaryTitle, QStringLiteral("已完成"), summaryMember, completeText);
+    verify(completed == originalPage, "a board refresh replaced the open child page");
+    verify(completed->grab().save(evidence.filePath("team-progress-summary-completed.png")), "could not capture mixed progress");
+    openRoleFromCatalog(host, "loomAiChildSessionCatalogButton", reviewerTitle);
+    const QPointer<QWidget> held = waitTeamProgress(host, reviewerTitle, QStringLiteral("运行中"), reviewerMember, completeText);
+
+    selectSession(host, "team-direct");
+    const auto unrelated = [&] {
+        return (!held || !held->isVisible()) && control<QPlainTextEdit>(host, "loomAiPrompt")->isVisible() &&
+               !control<QPushButton>(host, "loomAiDelegatedReviews")->isVisible();
+    };
+    until(unrelated, "switching conversations retained the original active role navigation");
+    writeProgressProof(trial, QStringLiteral("team-text-progress-release-reviewer"), "continue\n");
+    // Wait for the worker to settle while another conversation owns the view.
+    until([&] { return QFileInfo::exists(trial.filePath("team-text-progress-reviewer-returned")); },
+          "reviewer transport did not finish while the unrelated conversation was selected");
+    verify(unrelated(), "a late role update leaked into the unrelated conversation");
+
+    selectSession(host, "team-completed");
+    until([&] { return reportForAnswer(host, markerFor("team-completed")); }, "the original team report never settled");
+    control<QPushButton>(host, "loomAiFindToggle")->setChecked(true);
+    const auto run = question.mid(QStringLiteral("question-").size());
+    const int questionIndex = outline->findData(question);
+    verify(questionIndex >= 0 && QMetaObject::invokeMethod(outline, "activated", Q_ARG(int, questionIndex)),
+           "the original question was missing after the Run completed");
+    openRoleFromCatalog(host, "loomAiDelegatedReviews", reviewerTitle);
+    waitTeamProgress(host, reviewerTitle, QStringLiteral("已完成"), reviewerMember, completeText);
+    returnToTeamEntry(host, run);
+    writeProgressProof(trial, QStringLiteral("team-text-progress-original-run"), run.toLatin1());
+}
+
+void verifyTeamProgressRetirement(InstalledHost& host, const QDir& trial, const QDir& evidence)
+{
+    selectSession(host, "team-partial");
+    activateTeam(host);
+    submit(host, partialText, true);
+    until([&] { return QFileInfo::exists(trial.filePath("team-text-partial-held")) &&
+                       control<QPushButton>(host, "loomAiDelegatedReviews")->isVisible(); },
+          "partial retirement did not reach the held reviewer");
+    openRoleFromCatalog(host, "loomAiDelegatedReviews", reviewerTitle);
+    waitTeamProgress(host, reviewerTitle, QStringLiteral("运行中"), reviewerMember, partialText);
+    host.setEnabled(QStringLiteral("org.loom.ai.agent"), false);
+    waitTeamProgress(host, reviewerTitle, QStringLiteral("已中断"), {}, partialText);
+    openRoleFromCatalog(host, "loomAiChildSessionCatalogButton", summaryTitle);
+    auto* summary = waitTeamProgress(host, summaryTitle, QStringLiteral("已完成"), {}, partialText);
+    const auto* report = summary->findChild<QTextBrowser*>("loomAiTeamResultReport");
+    verify(report && report->toPlainText() == QStringLiteral("TEAM-SUMMARY-BEFORE-STOP-2601. Pat will check the labels."),
+           "retiring the progress provider discarded or replaced the locally saved summary");
+    verify(summary->grab().save(evidence.filePath("team-progress-after-agent-retirement.png")), "could not capture local fallback");
+}
 }
 
 void exerciseInstalledTeamText(InstalledHost& host, const QString& phase, const QString& root, const QString& screenshots)
@@ -279,36 +408,54 @@ void exerciseInstalledTeamText(InstalledHost& host, const QString& phase, const 
         }
         selectSession(host, "team-cancel");
         checkCancelled(host);
-    } else if (phase == "team-text-completed") {
-        selectSession(host, "team-completed");
-        chooseMaterial(host, trial.filePath("parent-context.md"));
-        control<QCheckBox>(host, "loomAiAllowMaterialUpload")->click();
-        submit(host, seedText);
-        until([&] { return answersWith(host, seedReply) == 1 && control<QPushButton>(host, "loomAiStop")->isHidden(); },
-              "ordinary turn did not seed the original conversation");
-        chooseMaterial(host, trial.filePath("team-draft.md"));
-        control<QCheckBox>(host, "loomAiAllowMaterialUpload")->click();
-        activateTeam(host);
-        verify(control<QLabel>(host, "loomAiMaterial")->text().contains("team-draft.md") &&
-               !control<QCheckBox>(host, "loomAiAllowMaterialUpload")->isVisible(), "team selection lost the local draft or exposed upload");
-        host.capture(evidence.filePath("team-scope.png"));
-        submit(host, completeText, true);
+    } else if (phase == "team-text-completed" || phase == "team-text-progress-complete") {
+        startCompletedTeam(host, trial, evidence);
+        if (phase == "team-text-progress-complete") verifyLiveTeamProgress(host, trial, evidence);
         recordReport(trial, evidence, host, "team-completed");
+    } else if (phase == "team-text-progress-retire") {
+        verifyTeamProgressRetirement(host, trial, evidence);
+    } else if (phase == "team-text-progress-reopen") {
+        selectSession(host, "team-completed");
+        until([&] { return reportForAnswer(host, markerFor("team-completed")); }, "cold start lost the original team report");
+        openRoleFromCatalog(host, "loomAiDelegatedReviews", reviewerTitle);
+        auto* reopened = waitTeamProgress(host, reviewerTitle, QStringLiteral("已完成"), reviewerMember, completeText);
+        verify(reopened->grab().save(evidence.filePath("team-progress-cold-receipt.png")), "could not capture cold receipt");
+        host.setEnabled(QStringLiteral("org.loom.ai.agent"), false);
+        auto* local = waitTeamProgress(host, reviewerTitle, QStringLiteral("已完成"), {}, completeText);
+        const auto* body = local->findChild<QTextBrowser*>("loomAiTeamResultReport");
+        verify(body && body->toPlainText() == QStringLiteral("TEAM-REVIEW-COMPLETED-2601. Confirm the archive time zone."),
+               "the cold receipt displaced the original saved role report");
     } else if (phase == "team-text-failure") {
         selectSession(host, "team-failure");
         activateTeam(host);
         submit(host, failureText, true);
         recordReport(trial, evidence, host, "team-failure");
-    } else if (phase == "team-text-cancel") {
+    } else if (phase == "team-text-cancel" || phase == "team-text-progress-cancel") {
         selectSession(host, "team-cancel");
         activateTeam(host);
         submit(host, cancelText, true);
         auto* stop = control<QPushButton>(host, "loomAiStop");
         until([&] { return stop->isVisible() && QFileInfo::exists(trial.filePath("team-text-cancel-held")); },
               "team cancellation never reached two concurrently held model requests", 20000);
+        const bool verifyProgress = phase == "team-text-progress-cancel";
+        if (verifyProgress) {
+            until([&] { return control<QPushButton>(host, "loomAiDelegatedReviews")->isVisible(); },
+                  "the cancellable team did not expose its live child navigation");
+            openRoleFromCatalog(host, "loomAiDelegatedReviews", reviewerTitle);
+            waitTeamProgress(host, reviewerTitle, QStringLiteral("运行中"), reviewerMember, cancelText);
+            control<QPushButton>(host, "loomAiReturnFromDelegatedReview")->click();
+            until([&] { return stop->isVisible() && stop->isEnabled(); }, "return did not reveal the running parent stop action");
+        }
         stop->click();
         checkCancelled(host);
         host.capture(evidence.filePath("team-cancelled.png"));
+        if (verifyProgress) {
+            until([&] { return control<QPushButton>(host, "loomAiDelegatedReviews")->isVisible(); },
+                  "the cancelled team lost its local child navigation");
+            openRoleFromCatalog(host, "loomAiDelegatedReviews", reviewerTitle);
+            auto* cancelled = waitTeamProgress(host, reviewerTitle, QStringLiteral("已取消"), reviewerMember, cancelText);
+            verify(!cancelled->findChild<QTextBrowser*>("loomAiTeamResultReport"), "a cancelled live role exposed a report");
+        }
     } else if (phase == "team-text-partial") {
         selectSession(host, "team-partial");
         activateTeam(host);

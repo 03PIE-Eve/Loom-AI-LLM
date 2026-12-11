@@ -1842,6 +1842,77 @@ void teamResultNavigation()
             "late team result remained accessible from another conversation");
 }
 
+void liveTeamResultNavigation()
+{
+    using Role = loom_ai::ports::TeamTextRole;
+    using Status = loom_ai::ports::WorkflowStatus;
+    WorkbenchView view;
+    view.resize(980, 660);
+    view.show();
+    const QVector<SessionSummary> sessions{{"parent", "Team parent"}, {"other", "Other conversation"}};
+    view.setSessions(sessions, "parent");
+    const QString run = "team-live";
+    Message prompt{Message::Kind::User, "Original team question"};
+    prompt.runId = run;
+    prompt.teamResults = {{"review", Role::Reviewer}, {"summary", Role::Summarizer}};
+    view.setTranscript({prompt});
+    const auto buttons = view.findChildren<QPushButton*>(QStringLiteral("loomAiOpenTeamResult"));
+    require(buttons.size() == 2, "the original running question did not expose both roles");
+    const QVector<TeamRoleProgress> running{{"review", "Reviewer A", Status::Running}, {"summary", "Summary B", Status::Pending}};
+    view.setTeamProgress("parent", run, running);
+    require(buttons.at(0)->text().contains(QStringLiteral("运行中")) && buttons.at(1)->text().contains(QStringLiteral("等待认领")),
+            "parent controls did not display separate role states");
+    buttons.at(0)->click();
+    view.showTeamProgress("parent", run, "review", Role::Reviewer, prompt.text, "fixture");
+    auto* child = item<QWidget>(view, "loomAiTeamResult");
+    auto* member = item<QLabel>(*child, "loomAiTeamResultMember");
+    auto* status = item<QLabel>(*child, "loomAiTeamResultStatus");
+    require(view.selectedTeamResult() && !view.selectedTeamResult()->saved && member->text().contains("Reviewer A") &&
+            status->text().contains(QStringLiteral("运行中")) && !child->findChild<QTextBrowser*>("loomAiTeamResultReport"),
+            "the live child did not separate member/progress from saved output");
+    view.setTeamProgress("other", run, {{"review", "Wrong reviewer", Status::Failed}, {"summary", "Wrong summary", Status::Failed}});
+    require(member->text().contains("Reviewer A") && status->text().contains(QStringLiteral("运行中")),
+            "a different conversation replaced the current team's progress");
+    view.setTeamProgress("parent", run, {{"review", "Reviewer A", Status::Completed}, {"foreign", "Wrong summary", Status::Failed}});
+    require(status->text().contains(QStringLiteral("运行中")), "a mismatched sibling changed the selected role's progress");
+    view.setTeamProgress("parent", run, {{"review", "Reviewer A", Status::Running}, {"summary", "Summary B", Status::Completed}});
+    require(view.findChild<QWidget*>("loomAiTeamResult") == child && buttons.at(1)->text().contains(QStringLiteral("已完成")),
+            "asymmetric progress did not update in place");
+    item<QPushButton>(*child, "loomAiReturnFromDelegatedReview")->click();
+    auto* outline = item<QComboBox>(view, "loomAiOutline");
+    require(outline->currentData().toString() == "question-" + run, "a live role did not return to its original question");
+
+    buttons.at(0)->click();
+    view.showTeamProgress("parent", run, "review", Role::Reviewer, prompt.text, "fixture");
+    child = item<QWidget>(view, "loomAiTeamResult");
+    Message answer{Message::Kind::Assistant, "Original team answer"};
+    answer.runId = run;
+    answer.teamResults = prompt.teamResults;
+    prompt.teamResults.clear();
+    view.setHistoryLoading(true);
+    view.setTranscript({prompt, answer});
+    view.setHistoryLoading(false);
+    view.showTeamResult("parent", run, "review", Role::Reviewer, prompt.text, {}, "fixture", "interrupted", {});
+    view.setTeamProgress("parent", run, {{"review", "Reviewer A", Status::Cancelled}, {"summary", "Summary B", Status::Completed}});
+    require(view.findChild<QWidget*>("loomAiTeamResult") == child && view.selectedTeamResult() && view.selectedTeamResult()->saved &&
+            item<QLabel>(*child, "loomAiTeamResultStatus")->text().contains(QStringLiteral("已中断")),
+            "the sealed role did not keep its page or its stored outcome after the receipt arrived");
+    item<QPushButton>(*child, "loomAiChildSessionCatalogButton")->click();
+    auto* catalog = item<QMenu>(view, "loomAiDelegatedReviewCatalog");
+    require(catalog->actions().size() == 2 && !catalog->actions().front()->text().contains(QStringLiteral("已取消")),
+            "the terminal catalog advertised a conflicting receipt outcome");
+    catalog->close();
+    view.setTeamProgress("parent", run, {});
+    require(item<QLabel>(*child, "loomAiTeamResultMember")->isHidden() &&
+            item<QLabel>(*child, "loomAiTeamResultStatus")->text().contains(QStringLiteral("已中断")),
+            "detachment erased a saved role state or retained its member");
+    item<QPushButton>(*child, "loomAiReturnFromDelegatedReview")->click();
+    require(outline->currentData().toString() == run, "return after settlement did not switch to the original answer");
+    const auto finalButtons = view.findChildren<QPushButton*>(QStringLiteral("loomAiOpenTeamResult"));
+    require(finalButtons.size() == 2 && finalButtons.front()->text() == QStringLiteral("文字审阅"),
+            "a terminal answer retained the active board badge");
+}
+
 void conversationDeliverablesFlow()
 {
     WorkbenchView view;
@@ -2450,6 +2521,7 @@ int main(int argc, char* argv[])
     delegatedReviewScope();
     delegatedReviewNavigation();
     teamResultNavigation();
+    liveTeamResultNavigation();
     conversationDeliverablesFlow();
     conversationStatisticsFlow();
     conversationDiagnosticsFlow();

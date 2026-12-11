@@ -126,6 +126,19 @@ struct TeamResultLink {
     bool operator==(const TeamResultLink& other) const { return childId == other.childId && role == other.role; }
 };
 
+struct TeamRoleProgress {
+    QString childId, member;
+    loom_ai::ports::WorkflowStatus status;
+    bool operator==(const TeamRoleProgress& other) const
+    { return childId == other.childId && member == other.member && status == other.status; }
+};
+
+struct TeamResultSelection {
+    QString run, childId;
+    loom_ai::ports::TeamTextRole role;
+    bool saved;
+};
+
 struct Message {
     enum class Kind { User, Assistant, Tool, System };
 
@@ -220,6 +233,10 @@ public:
     void showTeamResult(const QString& conversation, const QString& run, const QString& childId,
                         loom_ai::ports::TeamTextRole role, const QString& prompt, const QString& report,
                         const QString& model, const QString& status, const QString& error);
+    std::optional<TeamResultSelection> selectedTeamResult() const;
+    void showTeamProgress(const QString& conversation, const QString& run, const QString& childId,
+                          loom_ai::ports::TeamTextRole role, const QString& prompt, const QString& model);
+    void setTeamProgress(const QString& conversation, const QString& run, const QVector<TeamRoleProgress>& roles);
     void rejectTeamResult(const QString& conversation, const QString& run, const QString& childId);
     void closeDelegatedReview();
     void closeDeliverables();
@@ -504,6 +521,9 @@ private:
     void showChildSession(const QString& conversation, const QString& run, const QString& childId,
                           const QString& prompt, const QString& report, const QString& model, bool copied,
                           const std::optional<TeamResultState>& team);
+    void addChildReport(QWidget* page, QVBoxLayout& layout, const QString& report, const QString& run, bool team);
+    const TeamRoleProgress* teamRoleProgress(const QString& run, const QString& childId) const;
+    void updateTeamResultProgress();
     void retireDelegatedReviewPage(QWidget* page);
     void returnFromDelegatedReview();
     void removeWorkspaceBrowser();
@@ -610,6 +630,14 @@ private:
     QPointer<QWidget> delegatedReviewPage_;
     QPushButton* delegatedReviewParentButton_ = nullptr;
     QPushButton* delegatedReviewCatalogButton_ = nullptr;
+    std::optional<TeamResultState> teamResultState_;
+    QLabel* teamResultStatus_ = nullptr;
+    QLabel* teamResultMember_ = nullptr;
+    QLabel* teamResultError_ = nullptr;
+    QWidget* teamResultBody_ = nullptr;
+    QString teamProgressRun_;
+    QVector<TeamRoleProgress> teamProgress_;
+    QHash<QString, QPushButton*> teamProgressButtons_;
     QPushButton* summaryButton_ = nullptr;
     QPushButton* goalButton_ = nullptr;
     QPointer<QDialog> goalDialog_;
