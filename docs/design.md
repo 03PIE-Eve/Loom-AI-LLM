@@ -75,3 +75,13 @@ Contracts 1.26 增加独立头文件。Agent 可先用模型端口替身验收�
 会话输入提供独立的「制定计划并审核」预设，由已绑定的审核服务驱动。提交时为本轮保留预设和真实工作区，模型网关复用现有计划生成。历史提交草案和生成用量，并结算准备 Run。待审步骤从独立审核记录呈现，批准后才进入正式清单、报告和上下文。拒绝保留当次决定及草案的回看入口。分支保留普通历史，审核权归原会话及原 Run。
 
 用户点击时核对页面、会话、归档和实际工作区。历史事务固定同一份草案的决定，再交由当前 Agent 验证。确认到达后，历史事务完成同一码的结算。草案换代、移动工作区或归档使未结算的选择失效。中断恢复时，已有决定可以显式继续，生成和外部操作都由原授权边界约束。审核服务缺席时保留草案和结果的只读入口。
+
+## 用户询问契约
+
+用户询问沿用 DSH 的有序问题批次。每项有稳定 ID、问题原文、可选标题和选项。用户可单选、多选、输入文字或显式跳过。单选的自由答案替代选项，多选可同时提交所选项和补充文字。推荐选项仍需用户提交。批次摘要覆盖历史库、会话、实际工作区、Run、批次序号、原模型工具调用 ID 和完整选项。答复必须覆盖当前批次的每个问题。只读历史可重建原问题和已提交的答案。 [DSH 工具](https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/interaction/tool-ask-user/src/index.ts#L34-L112) · [DSH 会话卡片](https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/client/ui-user-questions/README.zh.md#L21-L47)
+
+Contracts 1.27 增加可选 `UserQuestionPort` 和 `UserQuestionModelPort`。Agent 接受一轮文字任务，通过 Wuwe 的持久化运行和本地 `ask_user_question` 工具在审批入口暂停。Wuwe 的运行状态、恢复令牌及框架日志由 Agent 私有存储持有。选项标识按原顺序校验，经共享函数将已选项投影为模型给出的原始标签，跳过投影为空选项。现有 `AgentPort::answer` 和 Harness 继续各自处理执行授权。询问模型端口接受已有的 `ModelStep` 表示，由 LLM 核对原 Run 和会话许可、工具定义及回执。首个接入只公布询问工具，工具结果允许完成本轮或创建序号递增的新问题。 [Wuwe Runner](https://github.com/lkimuk/Wuwe/blob/109c00f00e144bcff9ad38ab64b19502bec7fcd4/include/wuwe/agent/llm/llm_agent_runner.h#L247-L288)
+
+等待以已保存的批次表示，释放模型请求和运行线程。LLM 保存面向用户的问题与答复，并用事务固定当前批次的唯一答复。Agent 核对同一持久化检查点，再用 Wuwe 恢复原轮；LLM 核对原模型路线、实际工具调用 ID 及已提交的结构化答复后准入续调。关闭页面只解除会话订阅，重开恢复原问题。归档、移动工作区和显式取消会撤销旧操作。取消按原批次终止等待。停用服务时保留只读记录，重新绑定后须复核当前持久化检查点才能继续。派发状态不确定时保留已记录答复并结束旧尝试，避免进程自动重放模型请求。
+
+Agent 和 LLM 分别用测试替身验收任务、等待、提交、取消及恢复，再用固定公开包验收双包和单包问答。定时继续和由子 Agent 发起的问题沿各自的后续工作项推进。 [AI-05 分专项实施计划](https://github.com/03PIE-Eve/Loom/blob/main/docs/ai05-delivery-plan.md)
