@@ -1,9 +1,8 @@
 cmake_minimum_required(VERSION 3.21)
 project(LoomAiContractsConsumerTests LANGUAGES CXX)
 
-# This project consumes a package installation. It is independent of the
-# Contracts source build and can compile the earlier probes against 1.28 and 1.29 too.
-set(LOOM_AI_CONTRACTS_TEST_VERSION "1.30.0" CACHE STRING "Exact installed Contracts version to consume")
+# This project consumes an installed package and can also run legacy probes against older versions.
+set(LOOM_AI_CONTRACTS_TEST_VERSION "1.31.0" CACHE STRING "Exact installed Contracts version to consume")
 find_package(LoomAiContracts ${LOOM_AI_CONTRACTS_TEST_VERSION} EXACT CONFIG REQUIRED)
 enable_testing()
 
@@ -30,5 +29,12 @@ if(LOOM_AI_CONTRACTS_TEST_VERSION VERSION_GREATER_EQUAL "1.30")
     add_contract_consumer(team_text_board_consumer team_text_board_consumer.cpp)
     foreach(case IN ITEMS scope metadata read_only)
         add_test(NAME contracts.team_text_board_${case} COMMAND team_text_board_consumer ${case})
+    endforeach()
+endif()
+
+if(LOOM_AI_CONTRACTS_TEST_VERSION VERSION_GREATER_EQUAL "1.31")
+    add_contract_consumer(goal_control_consumer goal_control_consumer.cpp)
+    foreach(case IN ITEMS scope wire receipt sequence result fake_owner)
+        add_test(NAME contracts.goal_control_${case} COMMAND goal_control_consumer ${case})
     endforeach()
 endif()
