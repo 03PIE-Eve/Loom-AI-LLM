@@ -9,6 +9,7 @@
 #include "installed_session_order.hpp"
 #include "installed_report_pdf.hpp"
 #include "installed_diagnostic_codes.hpp"
+#include "installed_plan_review.hpp"
 #include "installed_skills.hpp"
 #include "installed_reminders.hpp"
 #include "installed_files.hpp"
@@ -98,6 +99,28 @@ void waitForDirectOnly(InstalledHost& host)
     until([&] { return !host.published<ports::AgentPort>(ports::agentKey) && !modeAvailable(host); },
         "agent availability remained visible after a required plugin was absent");
     verify(control<QComboBox>(host, "loomAiMode")->currentIndex() == 0, "composer did not fall back to direct Q&A");
+}
+
+void waitForAgentWithoutHarness(InstalledHost& host)
+{
+    const auto llmVersion = QVersionNumber::fromString(host.installed(llm).version);
+    const auto agentVersion = QVersionNumber::fromString(host.installed(agent).version);
+    if (llmVersion < QVersionNumber(0, 41, 0) || agentVersion < QVersionNumber(0, 11, 0)) {
+        waitForDirectOnly(host);
+        return;
+    }
+    auto* mode = control<QComboBox>(host, "loomAiMode");
+    until([&] { return !host.published<ports::AgentPort>(ports::agentKey) && mode->isEnabled(); },
+          "removing Harness did not retain just the independent plan review mode");
+    mode->setCurrentIndex(1);
+    auto* presets = control<QComboBox>(host, "loomAiAgentPreset");
+    until([&] {
+        QStringList enabled;
+        for (int i = 0; i < presets->count(); ++i)
+            if (presets->itemData(i, Qt::UserRole + 1).toBool()) enabled.append(presets->itemData(i).toString());
+        return presets->isVisible() && enabled == QStringList{QStringLiteral("plan-review")};
+    }, "the independent plan review mode showed an ordinary Agent preset without Harness");
+    mode->setCurrentIndex(0);
 }
 
 QString prepareHistory(const QDir& trial, const QString& provider = QStringLiteral("replay"))
@@ -216,9 +239,17 @@ void exerciseForward(const Inputs& input, const QString& root)
     until([&] { return answersWith(host, follow) == 1; }, "LLM-only conversation lost its follow-up");
 
     install(host, input.agentPackage, agent);
-    waitForDirectOnly(host);
+    waitForAgentWithoutHarness(host);
     install(host, input.harnessPackage, harness);
-    until([&] { return modeAvailable(host); }, "compatible Agent and Harness never enabled Agent mode");
+    until([&] { return host.published<ports::AgentPort>(ports::agentKey) && modeAvailable(host); },
+          "compatible Agent and Harness never enabled ordinary Agent mode");
+    control<QComboBox>(host, "loomAiMode")->setCurrentIndex(1);
+    auto* presets = control<QComboBox>(host, "loomAiAgentPreset");
+    until([&] {
+        const int materials = presets->findData(QStringLiteral("materials"));
+        return materials >= 0 && presets->itemData(materials, Qt::UserRole + 1).toBool();
+    }, "the ordinary material analysis preset did not load with Harness");
+    presets->setCurrentIndex(presets->findData(QStringLiteral("materials")));
     install(host, input.materialPackage, materials);
     until([&] { return host.published<ports::MaterialToolPort>(ports::materialsKey); },
         "material plugin did not publish its installed service");
@@ -241,10 +272,11 @@ void exerciseForward(const Inputs& input, const QString& root)
         return control<QFrame>(host, "loomAiApproval")->isHidden()
             && control<QPushButton>(host, "loomAiStop")->isHidden();
     }, "retiring Harness retained an in-flight approval or turn");
-    waitForDirectOnly(host);
+    waitForAgentWithoutHarness(host);
     verify(answersWith(host, marker) == 1, "retired Harness dispatched the unapproved read");
     host.setEnabled(harness, true);
-    until([&] { return modeAvailable(host); }, "reactivating Harness did not re-enable Agent mode");
+    until([&] { return host.published<ports::AgentPort>(ports::agentKey) && modeAvailable(host); },
+          "reactivating Harness did not re-enable ordinary Agent mode");
     host.setEnabled(agent, false);
     waitForDirectOnly(host);
     verify(host.published<ports::HarnessPort>(ports::harnessKey), "Harness vanished with Agent");
@@ -1421,6 +1453,7 @@ int main(int argc, char** argv)
             const QStringList pdfPhases{"report-pdf-init", "report-pdf-export", "report-pdf-reopen"};
             const QStringList diagnosticPhases{"diagnostic-codes-init", "diagnostic-codes-live", "diagnostic-codes-reopen",
                                                 "diagnostic-codes-no-output"};
+            const QStringList planReviewPhases{"plan-review-init", "plan-review-draft", "plan-review-decide", "plan-review-reopen"};
             const QStringList directoryReferencePhases{"directory-reference-init", "directory-reference-reopen",
                                                        "directory-reference-replaced-root"};
 #ifdef LOOM_AI_TEST_AGENT_CONTEXT
@@ -1439,7 +1472,7 @@ int main(int argc, char** argv)
             verify(live.isEmpty() || compactionPhases.contains(live) || titlePhases.contains(live) || indexedHistoryPhases.contains(live) ||
                 catalogPhases.contains(live) || orderPhases.contains(live) || directoryReferencePhases.contains(live) ||
                 agentContextPhases.contains(live) || imageReusePhases.contains(live) || pdfPhases.contains(live) ||
-                diagnosticPhases.contains(live) ||
+                diagnosticPhases.contains(live) || planReviewPhases.contains(live) ||
                 artifactPhases.contains(live) || workflowPhases.contains(live) || scheduledPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
@@ -1526,6 +1559,12 @@ int main(int argc, char** argv)
             if (diagnosticPhases.contains(live)) {
                 const auto shared = qEnvironmentVariable("LOOM_AI_DIAGNOSTIC_CODES_TRIAL");
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated diagnostic codes trial");
+                child(arguments, live, shared);
+                return 0;
+            }
+            if (planReviewPhases.contains(live)) {
+                const auto shared = qEnvironmentVariable("LOOM_AI_PLAN_REVIEW_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated plan review trial");
                 child(arguments, live, shared);
                 return 0;
             }
@@ -1977,6 +2016,18 @@ int main(int argc, char** argv)
             waitForDirectOnly(host);
             if (withoutOutput) exerciseInstalledDiagnosticCodesWithoutOutput(host);
             else if (!initialize) exerciseInstalledDiagnosticCodes(host, trial, phase == "diagnostic-codes-reopen");
+            host.close();
+        }
+        else if (phase.startsWith("plan-review-")) {
+            const QDir trial(root);
+            InstalledHost host(input.runtime, trial.filePath("workspace"));
+            if (phase == "plan-review-init") {
+                install(host, input.agentPackage, agent);
+                install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+            }
+            host.showChat();
+            if (phase != "plan-review-init") exerciseInstalledPlanReview(host, phase, input.evidence);
             host.close();
         }
         else if (phase.startsWith("directory-reference-")) {

@@ -44,6 +44,7 @@ QString presetLabel(const QString& value)
     // History from Contracts 1.1 stored the preset ID before labels were persisted.
     if (value == "analysis") return QObject::tr("只分析消息");
     if (value == "materials") return QObject::tr("读取所选资料");
+    if (value == "plan-review") return QObject::tr("制定计划并审核");
     return value;
 }
 }
@@ -98,9 +99,10 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
             }
         }
         if (completed) {
+            if (turn.presetId == "plan-review" && turn.text.isEmpty()) continue;
             answer.hasWorkspaceReadArtifact = turn.hasWorkspaceReadArtifact;
             if (turn.mode == "agent" && !turn.runId.isEmpty() && !turn.text.trimmed().isEmpty()) {
-                if (turn.presetId == "plan") answer.deliverable = ui::DeliverableKind::Plan;
+                if (turn.presetId == "plan" || turn.presetId == "plan-review") answer.deliverable = ui::DeliverableKind::Plan;
                 else if (turn.presetId == "material-workflow") answer.deliverable = ui::DeliverableKind::MaterialSummary;
             }
             answer.workspaceReview = workspaceReview;

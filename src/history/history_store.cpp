@@ -366,6 +366,32 @@ CREATE TABLE IF NOT EXISTS run_diagnostic_codes_v1(
     code TEXT NOT NULL UNIQUE CHECK(length(code)=36)) WITHOUT ROWID;
 )sql";
 
+constexpr const char* PlanReviewSchema = R"sql(
+CREATE TABLE IF NOT EXISTS plan_reviews_v1(
+    run TEXT PRIMARY KEY NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    history_id TEXT NOT NULL, workspace TEXT NOT NULL,
+    draft BLOB NOT NULL CHECK(typeof(draft)='blob' AND length(draft) BETWEEN 1 AND 16384),
+    digest BLOB NOT NULL CHECK(typeof(digest)='blob' AND length(digest)=64),
+    state TEXT NOT NULL CHECK(state IN ('pending','decided','approved','rejected','expired')),
+    choice TEXT CHECK(choice IN ('approve','reject')),
+    CHECK(CASE state WHEN 'pending' THEN choice IS NULL WHEN 'decided' THEN choice IS NOT NULL
+        WHEN 'approved' THEN choice IS 'approve' WHEN 'rejected' THEN choice IS 'reject' ELSE 1 END)) WITHOUT ROWID;
+CREATE TRIGGER IF NOT EXISTS expire_plan_review_on_conversation_scope_v1
+    AFTER UPDATE OF workspace,archived ON conversations
+    WHEN NEW.workspace IS NOT OLD.workspace OR NEW.archived IS NOT OLD.archived
+    BEGIN
+        UPDATE plan_reviews_v1 SET state='expired' WHERE state IN ('pending','decided')
+            AND run IN (SELECT id FROM runs WHERE conversation=NEW.id);
+    END;
+CREATE TRIGGER IF NOT EXISTS expire_plan_review_on_run_v1
+    AFTER INSERT ON runs
+    WHEN NEW.status='running' AND (SELECT preset FROM tasks WHERE id=NEW.task)='plan-review'
+    BEGIN
+        UPDATE plan_reviews_v1 SET state='expired' WHERE state IN ('pending','decided')
+            AND run IN (SELECT id FROM runs WHERE conversation=NEW.conversation);
+    END;
+)sql";
+
 // A title job is scoped to this open history and never restarts after reopening it.
 // Invalidate even an explicit rename to the unchanged fallback, and workspace removal via ON DELETE SET NULL.
 constexpr const char* PendingTitleSchema = R"sql(
@@ -761,6 +787,7 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
     execute(db, ImageSnapshotSchema);
     execute(db, WorkspaceReadArtifactSchema);
     execute(db, RunDiagnosticCodeSchema);
+    execute(db, PlanReviewSchema);
     execute(db, PendingTitleSchema);
     execute(db, "INSERT INTO events(run,kind,text) SELECT id,'interrupted','' FROM runs"
                 " WHERE status IN ('running','cancelling');"
@@ -1815,7 +1842,8 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
     auto* db = database_->handle;
     Transaction transaction(db);
     Statement source(db, R"sql(SELECT r.conversation,r.rowid,c.title,t.preset,c.workspace FROM runs r
-        JOIN conversations c ON c.id=r.conversation JOIN tasks t ON t.id=r.task WHERE r.id=? AND r.status='completed')sql");
+        JOIN conversations c ON c.id=r.conversation JOIN tasks t ON t.id=r.task WHERE r.id=? AND r.status='completed'
+        AND (t.preset<>'plan-review' OR r.text<>''))sql");
     source.bind(1, completedRunId);
     require(source.next(), "A branch requires a completed turn");
     const auto sourceId = source.string(0);
@@ -1828,7 +1856,9 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
     lineage.bind(3, branch);
     lineage.next();
 
-    Statement prefix(db, "SELECT id,task FROM runs WHERE conversation=? AND rowid<=? ORDER BY rowid");
+    Statement prefix(db, R"sql(SELECT r.id,r.task FROM runs r JOIN tasks t ON t.id=r.task
+        WHERE r.conversation=? AND r.rowid<=? AND (t.preset<>'plan-review' OR r.status<>'completed' OR r.text<>'')
+        ORDER BY r.rowid)sql");
     prefix.bind(1, sourceId);
     prefix.bind(2, through);
     QHash<QString, QString> copiedTasks;
@@ -1910,7 +1940,7 @@ std::optional<QVector<ContextSummaryTurn>> contextTextTurns(const QVector<Histor
     }
     QVector<ContextSummaryTurn> turns;
     for (const auto& turn : history) {
-        if (turn.status != "completed" || turn.mode == "goal") continue;
+        if (turn.status != "completed" || turn.mode == "goal" || (turn.presetId == "plan-review" && turn.text.isEmpty())) continue;
         if (turn.mode != "direct" || turn.provider != input.provider || turn.model != input.model ||
             turn.endpoint != input.endpoint ||
             (!allowAttachedHistoryText && (turn.image || !turn.materials.isEmpty())) ||
@@ -2065,20 +2095,22 @@ bool validModelUsage(const ModelUsage& usage)
 
 bool finishRun(sqlite3* db, bool goalRound, const QString& runId, const QString& attemptId, HistoryOutcome outcome,
                const QString& text, const QStringList& references, const ModelUsage& usage, const QString& reviewMetadata,
-               const QString& searchMetadata = {})
+               const QString& searchMetadata = {}, bool planReviewPreparation = false)
 {
     const bool cancelled = outcome == HistoryOutcome::Cancelled;
     const auto status = cancelled ? QStringLiteral("cancelled") :
                         outcome == HistoryOutcome::Completed ? QStringLiteral("completed") : QStringLiteral("failed");
-    Statement update(db, "UPDATE runs SET status=?,text=? WHERE id=? AND attempt=?"
-                         " AND (status='running' OR (status='cancelling' AND ?))"
-                         " AND ((SELECT mode FROM tasks WHERE id=runs.task)='goal')=?");
+    Statement update(db, "UPDATE runs SET status=?1,text=?2 WHERE id=?3 AND attempt=?4"
+                         " AND (status='running' OR (status='cancelling' AND ?5))"
+                         " AND ((SELECT mode FROM tasks WHERE id=runs.task)='goal')=?6"
+                         " AND (?1<>'completed' OR ((SELECT preset FROM tasks WHERE id=runs.task)='plan-review')=?7)");
     update.bind(1, status);
     update.bind(2, text);
     update.bind(3, runId);
     update.bind(4, attemptId);
     update.bind(5, qint64(cancelled));
     update.bind(6, qint64(goalRound));
+    update.bind(7, qint64(planReviewPreparation));
     update.next();
     if (sqlite3_changes(db) == 0) return false;
     Statement review(db, "SELECT 1 FROM events WHERE run=? AND update_id IS NULL AND kind='workspace_review_requested'");
@@ -2127,6 +2159,45 @@ bool finishRun(sqlite3* db, bool goalRound, const QString& runId, const QString&
     }
     storeEvent(db, runId, status, text);
     return true;
+}
+
+std::optional<HistoryPlanReview> readPlanReview(sqlite3* db, const QString& history, const QString& conversation,
+    bool archived, const QString& workspace, const std::optional<QString>& runId = {})
+{
+    if (history.isEmpty() || conversation.isEmpty()) return {};
+    Statement query(db, R"sql(SELECT r.id,p.state,p.choice,p.digest,
+        CASE WHEN length(p.draft) BETWEEN 1 AND 16384 THEN p.draft END
+        FROM runs r JOIN tasks t ON t.id=r.task AND t.conversation=r.conversation
+        JOIN conversations c ON c.id=r.conversation JOIN plan_reviews_v1 p ON p.run=r.id
+        WHERE c.id=?1 AND c.archived=?2 AND ifnull(c.workspace,'')=?3 AND p.workspace=?3 AND p.history_id=?4
+          AND (?5 IS NULL OR p.run=?5) AND r.status='completed' AND t.mode='agent' AND t.preset='plan-review'
+          AND NOT EXISTS(SELECT 1 FROM events origin WHERE origin.run=r.id AND origin.kind='branch_origin' AND origin.update_id IS NULL)
+        ORDER BY r.rowid DESC LIMIT 1)sql");
+    query.bind(1, conversation);
+    query.bind(2, qint64(archived));
+    query.bind(3, workspace);
+    query.bind(4, history);
+    if (runId) query.bind(5, *runId);
+    else query.bindNull(5);
+    if (!query.next()) return {};
+
+    using State = HistoryPlanReviewState;
+    using Choice = ports::PlanReviewChoice;
+    static const QHash<QString, State> states{{"pending", State::Pending}, {"decided", State::Decided},
+        {"approved", State::Approved}, {"rejected", State::Rejected}, {"expired", State::Expired}};
+    const auto state = states.constFind(query.string(1));
+    if (state == states.cend()) return {};
+    const auto choiceText = query.string(2);
+    const auto choice = choiceText == "approve" ? Choice::Approve : choiceText == "reject" ? Choice::Reject : Choice::Unspecified;
+    const auto encoded = query.bytes(4);
+    const auto document = QJsonDocument::fromJson(encoded);
+    if (!document.isArray() || document.toJson(QJsonDocument::Compact) != encoded) return {};
+
+    HistoryPlanReview result{{{history, conversation, workspace, query.string(0)}, {}}, query.bytes(3), *state, choice};
+    for (const auto& value : document.array()) result.draft.plan.steps.append({value.toString()});
+    const auto expected = ports::planReviewDigest(result.draft);
+    if (expected.isEmpty() || result.digest != expected) return {};
+    return result;
 }
 
 struct WorkspaceReadHistorySource {
@@ -2247,6 +2318,111 @@ bool HistoryStore::finish(const QString& runId, const QString& attemptId, Histor
         save.bind(9, key.projectionSha256);
         save.bind(10, key.fileSha256);
         save.next();
+    }
+    transaction.commit();
+    return true;
+}
+
+std::optional<HistoryPlanReview> HistoryStore::planReview(const QString& conversationId, bool archived,
+                                                          const QString& actualWorkspace) const
+{
+    return readPlanReview(database_->handle, reminderScope(), conversationId, archived, actualWorkspace);
+}
+
+bool HistoryStore::savePlanReviewDraft(const HistoryAdmission& admission, const ports::PlanReviewDraft& draft, const ModelUsage& usage)
+{
+    const auto& scope = draft.scope;
+    const auto digest = ports::planReviewDigest(draft);
+    if (admission.replayed || digest.isEmpty() || scope.historyId != reminderScope() ||
+        scope.runId != admission.runId || scope.conversationId != admission.conversationId) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    Statement owner(db, R"sql(SELECT 1 FROM runs r JOIN tasks t ON t.id=r.task AND t.conversation=r.conversation
+        JOIN conversations c ON c.id=r.conversation
+        WHERE r.id=? AND r.attempt=? AND r.task=? AND c.id=? AND ifnull(c.workspace,'')=? AND c.archived=0
+          AND r.status='running' AND t.mode='agent' AND t.preset='plan-review'
+          AND EXISTS(SELECT 1 FROM admissions a WHERE a.run=r.id AND a.conversation=r.conversation))sql");
+    owner.bind(1, admission.runId);
+    owner.bind(2, admission.attemptId);
+    owner.bind(3, admission.taskId);
+    owner.bind(4, admission.conversationId);
+    owner.bind(5, scope.workspaceId);
+    if (!owner.next() || !finishRun(db, false, admission.runId, admission.attemptId, HistoryOutcome::Completed,
+                                    {}, {}, usage, {}, {}, true)) return false;
+
+    QJsonArray steps;
+    for (const auto& item : draft.plan.steps) steps.append(item.text);
+    Statement add(db, "INSERT INTO plan_reviews_v1(run,history_id,workspace,draft,digest,state) VALUES(?,?,?,?,?,'pending')");
+    add.bind(1, admission.runId);
+    add.bind(2, scope.historyId);
+    add.bind(3, scope.workspaceId);
+    add.bind(4, QJsonDocument(steps).toJson(QJsonDocument::Compact));
+    add.bind(5, digest);
+    add.next();
+    transaction.commit();
+    return true;
+}
+
+std::optional<HistoryPlanReview> HistoryStore::recordPlanReviewDecision(const ports::PlanReviewScope& scope,
+                                                                        const ports::PlanReviewDecision& decision)
+{
+    using State = HistoryPlanReviewState;
+    if (!ports::validPlanReviewScope(scope) || scope.historyId != reminderScope()) return {};
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    auto review = readPlanReview(db, scope.historyId, scope.conversationId, false, scope.workspaceId, scope.runId);
+    if (!review || !ports::matchesPlanReviewDecision(review->draft, decision)) return {};
+    if (review->state == State::Decided && review->choice == decision.choice) {
+        transaction.commit();
+        return review;
+    }
+    if (review->state != State::Pending) return {};
+
+    Statement update(db, "UPDATE plan_reviews_v1 SET state='decided',choice=? WHERE run=? AND state='pending' AND digest=?");
+    update.bind(1, decision.choice == ports::PlanReviewChoice::Approve ? QStringLiteral("approve") : QStringLiteral("reject"));
+    update.bind(2, scope.runId);
+    update.bind(3, decision.draftSha256);
+    update.next();
+    if (sqlite3_changes(db) != 1) return {};
+    review->state = State::Decided;
+    review->choice = decision.choice;
+    transaction.commit();
+    return review;
+}
+
+bool HistoryStore::finishPlanReviewDecision(const ports::PlanReviewScope& scope, const ports::PlanReviewDecision& decision)
+{
+    using State = HistoryPlanReviewState;
+    if (!ports::validPlanReviewScope(scope) || scope.historyId != reminderScope()) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto review = readPlanReview(db, scope.historyId, scope.conversationId, false, scope.workspaceId, scope.runId);
+    if (!review || review->state != State::Decided || review->choice != decision.choice ||
+        !ports::matchesPlanReviewDecision(review->draft, decision)) return false;
+    const bool approved = decision.choice == ports::PlanReviewChoice::Approve;
+
+    Statement update(db, "UPDATE plan_reviews_v1 SET state=? WHERE run=? AND state='decided' AND digest=?");
+    update.bind(1, approved ? QStringLiteral("approved") : QStringLiteral("rejected"));
+    update.bind(2, scope.runId);
+    update.bind(3, decision.draftSha256);
+    update.next();
+    if (sqlite3_changes(db) != 1) return false;
+    if (approved) {
+        QStringList lines;
+        Statement step(db, "INSERT INTO events(run,update_id,kind,text) VALUES(?,?,'plan_step',?)");
+        for (const auto& item : review->draft.plan.steps) {
+            lines.append(QStringLiteral("- [ ] ") + item.text);
+            step.bind(1, scope.runId);
+            step.bind(2, QStringLiteral("plan.step.%1").arg(lines.size()));
+            step.bind(3, item.text);
+            step.next();
+            step.reset();
+        }
+        Statement result(db, "UPDATE runs SET text=? WHERE id=? AND status='completed' AND text=''");
+        result.bind(1, lines.join('\n'));
+        result.bind(2, scope.runId);
+        result.next();
+        if (sqlite3_changes(db) != 1) return false;
     }
     transaction.commit();
     return true;
@@ -2716,8 +2892,9 @@ bool HistoryStore::appendPublicEvent(const QString& runId, const QString& update
         require(existing.string(0) == kind && existing.string(1) == text, "Conflicting public event identity");
         return false;
     }
-    Statement add(db, "INSERT INTO events(run,update_id,kind,text) SELECT id,?,?,? FROM runs"
-                      " WHERE id=? AND status IN ('running','cancelling')");
+    Statement add(db, "INSERT INTO events(run,update_id,kind,text) SELECT id,?1,?2,?3 FROM runs"
+                      " WHERE id=?4 AND status IN ('running','cancelling')"
+                      " AND (?2<>'plan_step' OR (SELECT preset FROM tasks WHERE id=runs.task)<>'plan-review')");
     add.bind(1, updateId);
     add.bind(2, kind);
     add.bind(3, text);
@@ -2883,7 +3060,8 @@ void HistoryStore::writeSummary(const HistorySummary& summary)
             && !summary.model.trimmed().isEmpty(), "Incomplete conversation summary");
     auto* db = database_->handle;
     Statement rows(db, R"sql(SELECT r.id,t.prompt,r.text FROM runs r JOIN tasks t ON t.id=r.task
-        WHERE r.conversation=? AND r.status='completed' AND t.mode<>'goal' ORDER BY r.rowid)sql");
+        WHERE r.conversation=? AND r.status='completed' AND t.mode<>'goal' AND (t.preset<>'plan-review' OR r.text<>'')
+        ORDER BY r.rowid)sql");
     rows.bind(1, summary.conversationId);
     QVector<ContextSummaryTurn> prefix;
     while (rows.next()) {
@@ -2920,7 +3098,8 @@ QVector<HistoryTurn> HistoryStore::turns(const QString& conversationId, HistoryT
         (?1 AND EXISTS(SELECT 1 FROM workspace_read_artifact_refs_v1 artifact WHERE artifact.run=r.id)),c.archived,c.workspace
         FROM runs r JOIN tasks t ON r.task=t.id JOIN conversations c ON c.id=r.conversation
         LEFT JOIN task_image_snapshots_v1 i ON i.task=t.id AND ?1
-        WHERE r.conversation=?2 AND (?1 OR t.mode<>'goal') ORDER BY r.rowid)sql");
+        WHERE r.conversation=?2 AND (?1 OR (t.mode<>'goal' AND (t.preset<>'plan-review' OR (r.status='completed' AND r.text<>''))))
+        ORDER BY r.rowid)sql");
     const auto transcript = qint64(scope == HistoryTurnScope::Transcript);
     query.bind(1, transcript);
     query.bind(2, conversationId);

@@ -174,7 +174,7 @@ void WorkbenchView::buildPage()
         "QTreeWidget#loomAiSessions { background: transparent; border: 0; outline: 0; }"
         "QTreeWidget#loomAiSessions::item { padding: 7px 6px; }"
         "QLabel#loomAiTitle { font-weight: 600; }"
-        "QFrame#loomAiComposer, QFrame#loomAiApproval { border: 1px solid palette(mid);"
+        "QFrame#loomAiComposer, QFrame#loomAiApproval, QFrame#loomAiPlanReview { border: 1px solid palette(mid);"
         " border-radius: 10px; background: palette(base); }"
         "QPlainTextEdit#loomAiPrompt { border: 0; background: transparent; }"
         "QFrame#loomAiUserBubble { background: palette(alternate-base); border-radius: 9px; }"
@@ -211,6 +211,7 @@ void WorkbenchView::buildPage()
     };
     connect(search, &QLineEdit::textChanged, this, filter);
     connect(archived, &QCheckBox::toggled, this, [this, filter] {
+        setPlanReview(std::nullopt);
         closeReportPreview();
         closeHistorySearch();
         closeHistoryImage();
@@ -393,6 +394,12 @@ void WorkbenchView::buildApproval(QVBoxLayout& layout)
     };
     bindDecision(deny, false);
     bindDecision(allow, true);
+
+    planReviewHost_ = new QWidget(this);
+    auto* review = new QVBoxLayout(planReviewHost_);
+    review->setContentsMargins(0, 0, 0, 0);
+    layout.addWidget(planReviewHost_);
+    planReviewHost_->hide();
 }
 
 void WorkbenchView::buildComposer(QVBoxLayout& layout)
@@ -587,7 +594,10 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
 {
     const auto previous = activeId_;
     const bool changed = previous != activeId;
-    if (changed) closeReportPreview();
+    if (changed) {
+        setPlanReview(std::nullopt);
+        closeReportPreview();
+    }
     activeId_ = activeId;
     if (changed) revokeHistoryAttachmentApproval(previous);
     if (changed) invalidateWorkspaceBrowserSelection();
@@ -711,6 +721,7 @@ void WorkbenchView::setHistoryRequired(bool required, bool canChoose)
 {
     const bool changed = historyRequired_ != required;
     if (required) {
+        setPlanReview(std::nullopt);
         closeReportPreview();
         dismissWorkspaceSearchArtifact();
         dismissWorkspaceReadArtifact();
@@ -788,6 +799,98 @@ void WorkbenchView::setApproval(const Approval& approval)
     updateControls();
 }
 
+bool WorkbenchView::planReviewScopeCurrent() const
+{
+    return planReview_ && historyImageScope_ && !historyRequired_ && !historyLoading_ &&
+        !activeId_.isEmpty() && activeId_ == transcriptSession_ && activeId_ == planReview_->conversation &&
+        historyImageScope_->conversation == activeId_ && historyImageScope_->workspace == planReview_->workspace &&
+        historyImageScope_->archived == archivedSessions_->isChecked() &&
+        (allWorkspaces_ || selectedWorkspace_ == planReview_->workspace);
+}
+
+void WorkbenchView::setPlanReview(std::optional<PlanReviewView> review)
+{
+    if (historyRequired_ || historyLoading_) review.reset();
+    if (review == planReview_) {
+        planReviewHost_->setVisible(planReviewScopeCurrent());
+        return;
+    }
+    if (auto* old = planReviewPanel_.data()) {
+        planReviewPanel_.clear();
+        old->hide();
+        old->setObjectName({});
+        for (auto* child : old->findChildren<QWidget*>(QString{}, Qt::FindDirectChildrenOnly)) child->setObjectName({});
+        planReviewHost_->layout()->removeWidget(old);
+        old->deleteLater();
+    }
+    planReview_ = std::move(review);
+    planReviewHost_->setVisible(planReviewScopeCurrent());
+    if (!planReview_) return;
+
+    using loom_ai::ports::PlanReviewChoice;
+    const auto& snapshot = *planReview_;
+    auto* panel = new QFrame(planReviewHost_);
+    planReviewPanel_ = panel;
+    panel->setObjectName(QStringLiteral("loomAiPlanReview"));
+    auto* layout = new QVBoxLayout(panel);
+    layout->setContentsMargins(9, 6, 9, 6);
+    auto* header = new QHBoxLayout;
+    header->addWidget(plainLabel(tr("计划审核"), panel));
+    QString status;
+    switch (snapshot.state) {
+    case PlanReviewViewState::Pending: status = tr("等待审核"); break;
+    case PlanReviewViewState::Decided:
+        status = snapshot.choice == PlanReviewChoice::Approve ? tr("已记录批准，等待确认") : tr("已记录拒绝，等待确认");
+        break;
+    case PlanReviewViewState::Approved: status = tr("计划已批准"); break;
+    case PlanReviewViewState::Rejected: status = tr("计划已拒绝"); break;
+    case PlanReviewViewState::Expired: status = tr("审核已失效"); break;
+    }
+    auto* state = plainLabel(status, panel);
+    state->setObjectName(QStringLiteral("loomAiPlanReviewStatus"));
+    header->addWidget(state);
+    header->addStretch();
+    layout->addLayout(header);
+
+    QStringList lines;
+    for (int i = 0; i < snapshot.steps.size(); ++i)
+        lines.append(QString::number(i + 1) + QStringLiteral(". ") + snapshot.steps.at(i));
+    auto* steps = new QPlainTextEdit(lines.join('\n'), panel);
+    steps->setObjectName(QStringLiteral("loomAiPlanReviewSteps"));
+    steps->setAccessibleName(tr("计划步骤"));
+    steps->setReadOnly(true);
+    steps->setMaximumHeight(110);
+    layout->addWidget(steps);
+
+    if (snapshot.state == PlanReviewViewState::Pending || snapshot.state == PlanReviewViewState::Decided) {
+        auto* actions = new QHBoxLayout;
+        actions->addStretch();
+        const auto add = [&](const QString& title, const QString& name, PlanReviewChoice choice) {
+            auto* button = new QPushButton(title, panel);
+            button->setObjectName(name);
+            button->setEnabled(snapshot.canDecide && !archivedSessions_->isChecked() && !snapshot.draftSha256.isEmpty());
+            connect(button, &QPushButton::clicked, this, [this, button, panel, choice] {
+                if (planReviewPanel_ != panel || !button->isVisible() || !button->isEnabled() ||
+                    !planReviewScopeCurrent() || archivedSessions_->isChecked() || !planReview_->canDecide) return;
+                const auto run = planReview_->runId;
+                const auto digest = planReview_->draftSha256;
+                emit planReviewDecisionRequested(run, digest, choice);
+            });
+            actions->addWidget(button);
+        };
+        if (snapshot.state == PlanReviewViewState::Pending) {
+            add(tr("拒绝计划"), QStringLiteral("loomAiRejectPlanReview"), PlanReviewChoice::Reject);
+            add(tr("批准计划"), QStringLiteral("loomAiApprovePlanReview"), PlanReviewChoice::Approve);
+        } else if (snapshot.choice == PlanReviewChoice::Approve || snapshot.choice == PlanReviewChoice::Reject) {
+            add(snapshot.choice == PlanReviewChoice::Approve ? tr("继续确认批准") : tr("继续确认拒绝"),
+                QStringLiteral("loomAiContinuePlanReview"), snapshot.choice);
+        }
+        layout->addLayout(actions);
+    }
+    planReviewHost_->layout()->addWidget(panel);
+    panel->show();
+}
+
 void WorkbenchView::setPresets(const QVector<PresetChoice>& choices, const QString& selectedId)
 {
     routingSkills_.clear();
@@ -837,6 +940,7 @@ void WorkbenchView::setHistoryLoading(bool loading)
 {
     if (historyLoading_ == loading) return;
     if (loading) {
+        setPlanReview(std::nullopt);
         closeReportExportPicker();
         dismissWorkspaceSearchArtifact();
         dismissWorkspaceReadArtifact();
@@ -975,6 +1079,7 @@ bool WorkbenchView::canSendImage() const
 
 void WorkbenchView::updateControls()
 {
+    if (planReviewHost_) planReviewHost_->setVisible(planReviewScopeCurrent());
     const bool catalogReady = !historyRequired_ && !historyLoading_;
     sessionCatalogMode_->setEnabled(catalogReady);
     sessionOrderMode_->setEnabled(catalogReady);
@@ -1822,6 +1927,7 @@ void WorkbenchView::setHistoryImageScope(const QString& conversation, const QStr
     if (historyImageScope_ && historyImageScope_->conversation == conversation && historyImageScope_->workspace == workspace &&
         historyImageScope_->archived == archived) return;
     historyImageScope_ = HistoryImageScope{conversation, workspace, archived};
+    setPlanReview(std::nullopt);
     closeReportPreview();
     closeConversationDiagnostics();
     closeHistoryImage();

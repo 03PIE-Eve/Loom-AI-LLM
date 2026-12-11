@@ -1,6 +1,7 @@
 #pragma once
 #include "history_lane.hpp"
 #include "goal_connection.hpp"
+#include "plan_review_connection.hpp"
 #include "workspace_files_connection.hpp"
 #include "workspace_browser_connection.hpp"
 #include "workspace_review_connection.hpp"
@@ -40,6 +41,7 @@ public:
     WorkspaceBrowserConnection& fileBrowser() { return fileBrowser_; }
     WorkspaceMediaConnection& fileMedia() { return fileMedia_; }
     GoalConnection& goalAgent() { return goalAgent_; }
+    PlanReviewConnection& planReviews() { return planReviews_; }
     WorkspaceSearchConnection& fileSearch() { return fileSearch_; }
     std::shared_ptr<ModelDispatch> model() const { return model_; }
     std::shared_ptr<PresetConnection> presets() const { return presets_; }
@@ -47,6 +49,7 @@ public:
 
 private:
     friend class GoalConnection;
+    friend class PlanReviewConnection;
     friend class ScheduledWorkflowConnection;
     using View = loom::ai::ui::WorkbenchView;
     using Settings = loom::ai::ui::ModelSettings;
@@ -170,6 +173,7 @@ private:
     SummaryController summaries_;
     std::shared_ptr<ModelDispatch> model_;
     GoalConnection goalAgent_;
+    PlanReviewConnection planReviews_;
     std::shared_ptr<PresetConnection> presets_;
     std::shared_ptr<plugin_runtime::qt::QtScheduler> scheduler_;
     std::optional<plugin_runtime::ServiceRef<ports::AgentPort>> agent_;

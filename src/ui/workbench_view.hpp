@@ -4,6 +4,7 @@
 #include "goal_editor.hpp"
 #include "scheduled_workflow_dialog.hpp"
 #include <loom_ai/agent_presets.hpp>
+#include <loom_ai/plan_review.hpp>
 #include "workspace_browser.hpp"
 #include "workspace_directory_reference.hpp"
 #include "workspace_read_artifact_view.hpp"
@@ -134,6 +135,24 @@ struct Approval {
     bool canRetainReadArtifact = false;
 };
 
+enum class PlanReviewViewState { Pending, Decided, Approved, Rejected, Expired };
+
+struct PlanReviewView {
+    QString conversation, workspace, runId;
+    QByteArray draftSha256;
+    QStringList steps;
+    PlanReviewViewState state = PlanReviewViewState::Pending;
+    loom_ai::ports::PlanReviewChoice choice = loom_ai::ports::PlanReviewChoice::Unspecified;
+    bool canDecide = false;
+
+    bool operator==(const PlanReviewView& other) const
+    {
+        return conversation == other.conversation && workspace == other.workspace && runId == other.runId &&
+            draftSha256 == other.draftSha256 && steps == other.steps && state == other.state &&
+            choice == other.choice && canDecide == other.canDecide;
+    }
+};
+
 struct ModelSettings {
     QString provider = QStringLiteral("vllm");
     QString model = QStringLiteral("qwen35-4b");
@@ -191,6 +210,7 @@ public:
     void setAgentAvailable(bool available, const QString& reason = {});
     void setPresets(const QVector<PresetChoice>& choices, const QString& selectedId);
     void setApproval(const Approval& approval);
+    void setPlanReview(std::optional<PlanReviewView> review);
     void setHistoryRequired(bool required, bool canChoose = false);
     void setHistoryLoading(bool loading);
     void showStatus(const QString& text);
@@ -276,6 +296,7 @@ Q_SIGNALS:
                                 bool autoCompactContext, bool autoTitle);
     void approvalRequested(const QString& id, bool allow);
     void workspaceReadApprovalRequested(const QString& id, bool allow, bool retainOriginal);
+    void planReviewDecisionRequested(const QString& runId, const QByteArray& draftSha256, loom_ai::ports::PlanReviewChoice choice);
     void planStepCheckRequested(const QString& conversationId, const QString& runId, const QString& stepId, bool checked);
     void renameSessionRequested(const QString& id, const QString& title);
     void pinSessionRequested(const QString& id, bool pinned);
@@ -370,6 +391,7 @@ private:
     void openHistorySearch();
     void buildComposer(QVBoxLayout& layout);
     void buildApproval(QVBoxLayout& layout);
+    bool planReviewScopeCurrent() const;
     void chooseMaterial();
     void chooseImage();
     void clearComposerAttachment(const QString& origin);
@@ -547,6 +569,9 @@ private:
     QLabel* approvalTitle_ = nullptr;
     QLabel* approvalDetail_ = nullptr;
     QCheckBox* approvalRetainReadArtifact_ = nullptr;
+    QWidget* planReviewHost_ = nullptr;
+    QPointer<QFrame> planReviewPanel_;
+    std::optional<PlanReviewView> planReview_;
     QPlainTextEdit* prompt_ = nullptr;
     ComposerMenu* composerMenu_ = nullptr;
     QLabel* material_ = nullptr;
