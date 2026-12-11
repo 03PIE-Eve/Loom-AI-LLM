@@ -24,6 +24,7 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 
 namespace loom_ai {
 namespace {
@@ -883,6 +884,7 @@ bool cancelRun(sqlite3* db, const QString& runId)
 }
 
 void sealInterruptedTeamRuns(sqlite3* db, bool startup);
+void revokeMovedGoals(sqlite3* db, const std::optional<QString>& conversationId, const QString& workspaceId);
 
 } // namespace
 
@@ -1807,6 +1809,7 @@ void HistoryStore::removeWorkspace(const QString& id)
 {
     auto* db = database_->handle;
     Transaction transaction(db);
+    revokeMovedGoals(db, std::nullopt, id);
     Statement remove(db, "DELETE FROM workspaces WHERE id=?");
     remove.bind(1, id);
     remove.next();
@@ -1819,6 +1822,14 @@ void HistoryStore::moveConversation(const QString& id, const QString& workspaceI
 {
     auto* db = database_->handle;
     Transaction transaction(db);
+    Statement current(db, "SELECT ifnull(workspace,'') FROM conversations WHERE id=?");
+    current.bind(1, id);
+    require(current.next(), "Unknown conversation");
+    if (current.string(0) == workspaceId) {
+        transaction.commit();
+        return;
+    }
+    revokeMovedGoals(db, id, {});
     Statement update(db, "UPDATE conversations SET workspace=NULLIF(?, '') WHERE id=?");
     update.bind(1, workspaceId);
     update.bind(2, id);
@@ -2073,7 +2084,8 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
         // that exact identity addressable even after several nested branches.
         storeEvent(db, runId, QStringLiteral("branch_origin"), sourceRun);
         Statement events(db, R"sql(INSERT INTO events(run,update_id,kind,text)
-            SELECT ?,update_id,kind,text FROM events WHERE run=? AND kind NOT IN ('branch_origin','workspace_search_artifact')
+            SELECT ?,update_id,kind,text FROM events WHERE run=?
+            AND kind NOT IN ('branch_origin','workspace_search_artifact','goal_control_paused')
             AND (update_id IS NULL OR kind NOT IN ('workspace_review_requested','workspace_review'))
             AND (update_id IS NULL OR update_id<>'llm.decision/workflow-read'
                 OR NOT EXISTS(SELECT 1 FROM scheduled_workflow_run_authority_v1 s WHERE s.run=events.run)) ORDER BY seq)sql");
@@ -2621,6 +2633,31 @@ bool finishRun(sqlite3* db, bool goalRound, const QString& runId, const QString&
     }
     storeEvent(db, runId, status, text);
     return true;
+}
+
+void revokeMovedGoals(sqlite3* db, const std::optional<QString>& conversationId, const QString& workspaceId)
+{
+    Statement runs(db, R"sql(SELECT r.id,r.attempt FROM runs r JOIN goal_rounds g ON g.run=r.id
+        JOIN conversations c ON c.id=r.conversation
+        WHERE (c.id=?1 OR (?1 IS NULL AND c.workspace=?2)) AND r.status IN ('running','cancelling'))sql");
+    if (conversationId) runs.bind(1, *conversationId);
+    else runs.bindNull(1);
+    runs.bind(2, workspaceId);
+    QVector<std::pair<QString, QString>> activeRuns;
+    while (runs.next()) activeRuns.push_back({runs.string(0), runs.string(1)});
+    for (const auto& [runId, attemptId] : activeRuns) {
+        cancelRun(db, runId);
+        require(finishRun(db, true, runId, attemptId, HistoryOutcome::Cancelled, {}, {}, {}, {}),
+                "Could not revoke a goal round when its workspace changed");
+    }
+
+    Statement pause(db, R"sql(UPDATE conversation_goals SET status='paused',detail='scope_changed',active_run=NULL
+        WHERE status IN ('ready','running') AND conversation IN
+        (SELECT id FROM conversations WHERE id=?1 OR (?1 IS NULL AND workspace=?2)))sql");
+    if (conversationId) pause.bind(1, *conversationId);
+    else pause.bindNull(1);
+    pause.bind(2, workspaceId);
+    pause.next();
 }
 
 std::optional<HistoryPlanReview> readPlanReview(sqlite3* db, const QString& history, const QString& conversation,
@@ -4812,6 +4849,35 @@ bool sameGoal(const std::optional<HistoryGoal>& current, const HistoryGoal& expe
 {
     return current && current->id == expected.id && current->revision == expected.revision;
 }
+
+struct GoalControlOwner {
+    std::optional<ports::GoalControlSnapshot> activeGoal;
+    bool cancelling = false;
+};
+
+std::optional<GoalControlOwner> readGoalControlOwner(sqlite3* db, const ports::GoalControlScope& scope)
+{
+    const auto& round = scope.round;
+    Statement row(db, R"sql(SELECT r.status,owned.objective,owned.round_limit
+        FROM goal_rounds g JOIN runs r ON r.id=g.run JOIN conversations c ON c.id=r.conversation
+        JOIN tasks t ON t.id=r.task AND t.conversation=c.id AND t.mode='goal'
+        LEFT JOIN conversation_goals owned ON owned.conversation=c.id AND owned.id=g.goal AND owned.revision=g.revision
+            AND owned.admitted_rounds=g.ordinal AND owned.active_run=r.id AND owned.status='running'
+        WHERE g.run=? AND g.goal=? AND g.revision=? AND g.ordinal=? AND r.attempt=? AND r.status IN ('running','cancelling')
+            AND c.id=? AND ifnull(c.workspace,'')=? AND c.archived=0)sql");
+    row.bind(1, round.runId);
+    row.bind(2, round.goalId);
+    row.bind(3, qint64(round.revision));
+    row.bind(4, round.number);
+    row.bind(5, scope.attemptId);
+    row.bind(6, scope.conversationId);
+    row.bind(7, scope.workspaceId);
+    if (!row.next()) return std::nullopt;
+    GoalControlOwner owner;
+    owner.cancelling = row.string(0) == "cancelling";
+    if (const auto limit = int(row.number(2)); limit > 0) owner.activeGoal = ports::GoalControlSnapshot{row.string(1), limit};
+    return owner;
+}
 } // namespace
 
 std::optional<HistoryGoal> HistoryStore::goal(const QString& conversationId) const
@@ -4907,6 +4973,10 @@ HistoryGoalAdmission HistoryStore::submitGoalRound(const HistoryGoal& expected, 
     const auto status = current->status;
     require(resume ? (status == HistoryGoalStatus::Paused || status == HistoryGoalStatus::Blocked)
                    : status == HistoryGoalStatus::Ready, "The conversation goal is not ready for this round");
+    Statement session(db, "SELECT ifnull(workspace,'') FROM conversations WHERE id=? AND archived=0");
+    session.bind(1, current->conversationId);
+    require(session.next(), "Select an active conversation before starting a goal round");
+    const auto actualWorkspace = session.string(0);
     if (!resume) {
         Statement prior(db, R"sql(SELECT t.provider,t.model,t.endpoint FROM goal_rounds g
             JOIN runs r ON r.id=g.run JOIN tasks t ON t.id=r.task
@@ -4945,6 +5015,8 @@ HistoryGoalAdmission HistoryStore::submitGoalRound(const HistoryGoal& expected, 
     const auto taskId = createTask(db, current->conversationId, submission);
     const auto admission = createRun(db, current->conversationId, taskId, newId(), fingerprint(submission));
     const ports::GoalRoundId round{admission.runId, current->id, current->revision, current->admittedRounds + 1};
+    const ports::GoalControlScope controlScope{reminderScope(), admission.conversationId, actualWorkspace, admission.attemptId, round};
+    require(ports::validGoalControlScope(controlScope), "Could not establish the scope of this goal round");
     Statement link(db, "INSERT INTO goal_rounds(run,goal,revision,ordinal) VALUES(?,?,?,?)");
     link.bind(1, round.runId);
     link.bind(2, round.goalId);
@@ -4958,46 +5030,53 @@ HistoryGoalAdmission HistoryStore::submitGoalRound(const HistoryGoal& expected, 
     start.bind(3, round.goalId);
     start.next();
     transaction.commit();
-    return {admission, round, std::move(reports)};
+    return {admission, round, std::move(reports), controlScope};
 }
 
-bool HistoryStore::finishGoalRound(const ports::GoalRoundId& round, const QString& attemptId, HistoryOutcome outcome,
-                                   const QString& text, ports::GoalDisposition disposition, const ModelUsage& usage)
+std::optional<ports::GoalControlSnapshot> HistoryStore::goalControlSnapshot(const ports::GoalControlScope& scope) const
 {
-    if (round.revision > quint64(std::numeric_limits<qint64>::max())) return false;
+    if (!ports::validGoalControlScope(scope) || scope.historyId != reminderScope()) return std::nullopt;
+    const auto owner = readGoalControlOwner(database_->handle, scope);
+    return owner && !owner->cancelling ? owner->activeGoal : std::nullopt;
+}
+
+bool HistoryStore::finishGoalControlRound(const ports::GoalControlScope& scope, HistoryOutcome outcome, const QString& text,
+                                          ports::GoalDisposition disposition, const ModelUsage& usage,
+                                          const std::optional<ports::GoalControlCall>& pause)
+{
+    if (!ports::validGoalControlScope(scope) || scope.historyId != reminderScope()) return false;
     auto* db = database_->handle;
     Transaction transaction(db);
-    Statement run(db, R"sql(SELECT r.conversation,r.status FROM goal_rounds g JOIN runs r ON r.id=g.run
-        WHERE g.run=? AND g.goal=? AND g.revision=? AND g.ordinal=? AND r.attempt=?
-        AND r.status IN ('running','cancelling'))sql");
-    run.bind(1, round.runId);
-    run.bind(2, round.goalId);
-    run.bind(3, qint64(round.revision));
-    run.bind(4, round.number);
-    run.bind(5, attemptId);
-    if (!run.next()) return false;
-    const auto current = goal(run.string(0));
-    const bool active = current && current->id == round.goalId && current->revision == round.revision &&
-                        current->admittedRounds == round.number && current->activeRunId == round.runId;
-    const bool revoked = !active || run.string(1) == "cancelling";
+    const auto owner = readGoalControlOwner(db, scope);
+    if (!owner || (!owner->activeGoal && !owner->cancelling)) return false;
+    const bool revoked = owner->cancelling;
     if (revoked) outcome = HistoryOutcome::Cancelled;
     require(outcome != HistoryOutcome::Completed || (validGoalText(text) && (disposition == ports::GoalDisposition::Continue ||
             disposition == ports::GoalDisposition::Complete || disposition == ports::GoalDisposition::Blocked)),
             "Invalid conversation goal report");
-    if (!finishRun(db, true, round.runId, attemptId, outcome, revoked ? QString{} : text, {}, revoked ? ModelUsage{} : usage, {}))
+    const bool modelPaused = outcome == HistoryOutcome::Completed && pause.has_value();
+    if (modelPaused && !ports::validGoalControlRoundResult(scope, {{text, disposition}, pause})) return false;
+    const auto& round = scope.round;
+    if (!finishRun(db, true, round.runId, scope.attemptId, outcome, revoked ? QString{} : text, {}, revoked ? ModelUsage{} : usage, {}))
         return false;
-    if (active) {
+    if (owner->activeGoal) {
         QString status = QStringLiteral("paused"), detail = QStringLiteral("paused");
         if (outcome == HistoryOutcome::Failed) {
             status = QStringLiteral("blocked");
             detail = QStringLiteral("model_failed");
         } else if (outcome == HistoryOutcome::Completed) {
-            if (disposition == ports::GoalDisposition::Complete) {
+            if (modelPaused) {
+                detail = QStringLiteral("model_paused");
+                const QJsonObject audit{{QStringLiteral("action"), QString::fromLatin1(ports::proposeGoalPauseToolName)},
+                    {QStringLiteral("call_id"), pause->modelCallId}, {QStringLiteral("step"), pause->step}};
+                storeEvent(db, round.runId, QStringLiteral("goal_control_paused"),
+                           QString::fromUtf8(QJsonDocument(audit).toJson(QJsonDocument::Compact)));
+            } else if (disposition == ports::GoalDisposition::Complete) {
                 status = detail = QStringLiteral("completed");
             } else if (disposition == ports::GoalDisposition::Blocked) {
                 status = QStringLiteral("blocked");
                 detail = QStringLiteral("model_blocked");
-            } else if (current->admittedRounds >= current->roundLimit) {
+            } else if (round.number >= owner->activeGoal->roundLimit) {
                 status = QStringLiteral("blocked");
                 detail = QStringLiteral("round_limit");
             } else {
@@ -5021,7 +5100,7 @@ bool HistoryStore::appendPublicEvent(const QString& runId, const QString& update
     static const QSet<QString> ownedKinds{"running", "cancelling", "cancelled", "completed",
                                          "failed", "interrupted", "reference", "branch_origin", "model_usage", "plan_progress",
                                          "workspace_review_requested", "workspace_review", "workspace_search_result",
-                                         "workspace_search_artifact", "workspace_read_artifact"};
+                                         "workspace_search_artifact", "workspace_read_artifact", "goal_control_paused"};
     require(!ownedKinds.contains(kind), "Run transitions and report references must be committed by the history owner");
     auto* db = database_->handle;
     Transaction transaction(db);

@@ -7,6 +7,7 @@
 #include <QCryptographicHash>
 #include <QHash>
 #include <QJsonDocument>
+#include <QRegularExpression>
 #include <QScopedValueRollback>
 #include <QTextCodec>
 #include <QThread>
@@ -89,11 +90,27 @@ struct UserQuestionAdmission {
     QString modelText;
 };
 
+struct GoalControlPending {
+    GoalControlCall call;
+    ModelMessage assistant;
+};
+
+struct GoalControlAdmission {
+    GoalControlScope scope;
+    GoalControlSnapshot snapshot;
+    int nextStep = 1;
+    std::optional<GoalControlPending> pending;
+    std::optional<GoalControlReceipt> receipt;
+    std::optional<GoalRoundReply> reply;
+    QVector<ModelMessage> continuation;
+};
+
 struct Admission {
     ModelRequest baseline;
     QString preset;
     std::optional<GoalRoundId> goal;
     std::optional<GoalRoundReply> goalReply;
+    std::optional<GoalControlAdmission> goalControl;
     std::optional<UserQuestionAdmission> userQuestion;
     std::optional<ReminderProposal> reminderProposal;
     std::optional<qint64> reminderExplicitAt;
@@ -195,6 +212,76 @@ std::optional<GoalRoundReply> decodeGoalRound(const QString& text)
     if (disposition == "complete") return GoalRoundReply{report, GoalDisposition::Complete};
     if (disposition == "blocked") return GoalRoundReply{report, GoalDisposition::Blocked};
     return {};
+}
+
+std::optional<ModelRequest> goalModelRequest(ModelConfig config, int round, const QString& objective,
+                                             const QStringList& previousReports, QString system, ModelOutput output)
+{
+    if (previousReports.size() >= round || objective.trimmed().isEmpty() || objective.size() > maxGoalText ||
+        objective.contains(QChar::Null) || (config.provider != ModelProvider::Replay &&
+        (config.provider != ModelProvider::Vllm || config.model.trimmed().isEmpty() || !isLocalModelEndpoint(config.endpoint))))
+        return {};
+
+    int budget = goalHistoryBudget;
+    QJsonArray reports;
+    for (auto it = previousReports.crbegin(); it != previousReports.crend(); ++it) {
+        const auto& report = *it;
+        if (report.trimmed().isEmpty() || report.size() > maxGoalText || report.contains(QChar::Null)) return {};
+        if (report.size() > budget) break;
+        budget -= report.size();
+        reports.prepend(report);
+    }
+    const QJsonObject goal{{"objective", objective}, {"round", round}, {"previous_reports", reports}};
+    ModelRequest request;
+    request.approvedEndpoint = config.endpoint;
+    request.config = std::move(config);
+    request.output = output;
+    request.messages = {{"system", std::move(system)},
+        {"user", QString::fromUtf8(QJsonDocument(goal).toJson(QJsonDocument::Compact))}};
+    return request;
+}
+
+bool sameGoalSnapshot(const GoalControlSnapshot& left, const GoalControlSnapshot& right)
+{
+    return left.objective == right.objective && left.roundLimit == right.roundLimit;
+}
+
+bool sameGoalReceipt(const std::optional<GoalControlReceipt>& left, const std::optional<GoalControlReceipt>& right)
+{
+    if (!left || !right) return !left && !right;
+    return sameGoalControlCall(left->call, right->call) && left->snapshot.has_value() == right->snapshot.has_value() &&
+        (!left->snapshot || sameGoalSnapshot(*left->snapshot, *right->snapshot));
+}
+
+void offerGoalControl(ModelRequest& request, Call& call, GoalControlAction action, const QString& description)
+{
+    const auto name = QString::fromLatin1(goalControlToolName(action));
+    const QJsonObject parameters{{"type", "object"}, {"properties", QJsonObject{}}, {"additionalProperties", false}};
+    request.tools.append(QJsonObject{{"type", "function"},
+        {"function", QJsonObject{{"name", name}, {"description", description}, {"parameters", parameters}}}});
+    call.offered.insert(name);
+}
+
+std::optional<GoalControlCall> decodeGoalControlCall(const GoalControlAdmission& admission, int step, const ModelResult& result)
+{
+    if (result.toolCalls.size() != 1 || result.text.size() > 6 * maxGoalText + 256 ||
+        !result.text.isValidUtf16() || result.text.contains(QChar::Null)) return {};
+    const auto wire = result.toolCalls.first().toObject();
+    const auto function = wire.value("function").toObject();
+    const auto name = function.value("name").toString();
+    const auto arguments = function.value("arguments").toString();
+    static const QRegularExpression emptyObject(QStringLiteral(R"(\A[ \t\r\n]*\{[ \t\r\n]*\}[ \t\r\n]*\z)"));
+    if (wire.size() != 3 || wire.value("type") != "function" || function.size() != 2 ||
+        arguments.size() > 256 || !emptyObject.match(arguments).hasMatch()) return {};
+
+    GoalControlAction action;
+    if (name == getCurrentGoalToolName) action = GoalControlAction::ReadCurrent;
+    else if (name == proposeGoalPauseToolName) action = GoalControlAction::ProposePause;
+    else return {};
+    GoalControlCall call{admission.scope, step, wire.value("id").toString(), action};
+    if (!validGoalControlCall(admission.scope, call) ||
+        (admission.receipt && call.modelCallId == admission.receipt->call.modelCallId)) return {};
+    return call;
 }
 
 QString planningRequest(const Admission& a, ModelRequest& request)
@@ -510,6 +597,10 @@ struct ModelDispatch::State {
             if (call->output) *call->output = {result.text, result.toolCalls};
             if (call->agentReply) *call->agentReply = {result.text, call->references};
             if (call->publishResult) call->publishResult(result, a->usage);
+            if (a->goalControl) {
+                call->done.resolve();
+                return;
+            }
             a->completedStep = true;
             a->verifiedPrefix = call->submitted;
             a->issuedTools = result.toolCalls;
@@ -881,33 +972,17 @@ bool ModelDispatch::admitGoal(GoalRoundId id, ModelConfig config, QString object
 {
     if (thread() != QThread::currentThread() || state_->closing || state_->runs.contains(id.runId) ||
         stop.isCancellationRequested() || id.runId.isEmpty() || id.goalId.isEmpty() || !id.revision ||
-        id.number < 1 || id.number > maxGoalRounds || previousReports.size() >= id.number ||
-        objective.trimmed().isEmpty() || objective.size() > maxGoalText || objective.contains(QChar::Null))
+        id.number < 1 || id.number > maxGoalRounds)
         return false;
-    if (config.provider != ModelProvider::Replay && (config.provider != ModelProvider::Vllm ||
-        config.model.trimmed().isEmpty() || !isLocalModelEndpoint(config.endpoint))) return false;
-
-    int budget = goalHistoryBudget;
-    QJsonArray reports;
-    for (auto it = previousReports.crbegin(); it != previousReports.crend(); ++it) {
-        const auto& report = *it;
-        if (report.trimmed().isEmpty() || report.size() > maxGoalText || report.contains(QChar::Null)) return false;
-        if (report.size() > budget) break;
-        budget -= report.size();
-        reports.prepend(report);
-    }
-    const QJsonObject goal{{"objective", objective}, {"round", id.number}, {"previous_reports", reports}};
-    const auto data = QString::fromUtf8(QJsonDocument(goal).toJson(QJsonDocument::Compact));
-    auto a = std::make_shared<Admission>();
-    a->baseline.approvedEndpoint = config.endpoint;
-    a->baseline.config = std::move(config);
-    a->baseline.output = ModelOutput::GoalRound;
-    a->baseline.messages = {{"system", QStringLiteral(
+    auto request = goalModelRequest(std::move(config), id.number, objective, previousReports, QStringLiteral(
         "Execute one work round for the supplied objective, using the previous reports as progress made on the "
         "same objective. Carry out the work possible in this conversation. Return a concise report in the user's "
         "language and one disposition. Use continue when another round of text work is needed, complete only "
         "when the objective has been met, or blocked when you need user input or an unavailable capability. "
-        "Describe only work actually completed. No external tools are available for this round.")}, {"user", data}};
+        "Describe only work actually completed. No external tools are available for this round."), ModelOutput::GoalRound);
+    if (!request) return false;
+    auto a = std::make_shared<Admission>();
+    a->baseline = std::move(*request);
     a->stop = std::move(stop);
     a->goal = id;
     state_->runs.insert(id.runId, std::move(a));
@@ -944,6 +1019,118 @@ ports::Task ModelDispatch::evaluate(GoalRoundId id, pr::CancellationToken stop, 
         return pr::Result<void>::success();
     };
     return state_->start(a, call, a->baseline);
+}
+
+bool ModelDispatch::admitGoalControl(GoalControlScope scope, ModelConfig config, GoalControlSnapshot snapshot,
+                                     QStringList previousReports, pr::CancellationToken stop)
+{
+    if (thread() != QThread::currentThread() || state_->closing || state_->runs.contains(scope.round.runId) ||
+        stop.isCancellationRequested() || !validGoalControlScope(scope) || !snapshot.objective.isValidUtf16() ||
+        snapshot.roundLimit < scope.round.number || snapshot.roundLimit > maxGoalRounds) return false;
+    auto request = goalModelRequest(std::move(config), scope.round.number, snapshot.objective, previousReports, QStringLiteral(
+        "Execute one work round for the objective in the user JSON. Previous reports describe work already done on "
+        "this objective. When asked to read the current goal, use get_current_goal if offered. When the goal needs a "
+        "pause, use propose_goal_pause if offered. Call at most one offered tool per reply, with an empty JSON object "
+        "as its arguments. A pause receipt records a proposal. After receiving it, return the final report. "
+        "When delivering a report, output only a JSON object with exactly two keys: report and disposition. Report "
+        "concise results in the user's language and describe only work actually done. Use disposition continue if "
+        "another text round is needed, complete if the objective is met, or blocked if progress requires input or "
+        "an unavailable capability."), ModelOutput::GoalControl);
+    if (!request) return false;
+    const auto runId = scope.round.runId;
+    auto a = std::make_shared<Admission>();
+    a->baseline = std::move(*request);
+    a->stop = std::move(stop);
+    a->goalControl = GoalControlAdmission{std::move(scope), std::move(snapshot)};
+    state_->runs.insert(runId, std::move(a));
+    return true;
+}
+
+ports::Task ModelDispatch::generateGoalControl(GoalControlStep step, pr::CancellationToken stop,
+                                               std::shared_ptr<GoalControlStepReply> output)
+{
+    if (thread() != QThread::currentThread())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "Goal control requires the owner's thread"));
+    const auto a = state_->runs.value(step.scope.round.runId);
+    if (!a || !a->goalControl || a->released || state_->closing || !output ||
+        !validGoalControlStep(a->goalControl->scope, step))
+        return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Goal control step is not admitted"));
+    if (a->stop.isCancellationRequested() || stop.isCancellationRequested())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Goal control cancelled"));
+    auto& control = *a->goalControl;
+    if (a->call || control.pending || control.reply || step.number != control.nextStep ||
+        !sameGoalReceipt(control.receipt, step.previous))
+        return pr::failedTask(pr::makeError(pr::ErrorCode::ConfigConflict, "Goal control step or receipt does not match"));
+
+    auto request = a->baseline;
+    request.messages += control.continuation;
+    auto call = std::make_shared<Call>();
+    call->ownerStop = a->stop;
+    call->stepStop = std::move(stop);
+    if (!control.receipt)
+        offerGoalControl(request, *call, GoalControlAction::ReadCurrent, QStringLiteral("Read the current admitted goal."));
+    if (!control.receipt || control.receipt->call.action == GoalControlAction::ReadCurrent)
+        offerGoalControl(request, *call, GoalControlAction::ProposePause, QStringLiteral("Propose pausing the current admitted goal."));
+
+    auto candidate = std::make_shared<GoalControlStepReply>();
+    call->finalizeResult = [a, number = step.number, candidate](const ModelResult& result) {
+        if (result.toolCalls.isEmpty()) {
+            const auto reply = decodeGoalRound(result.text);
+            if (reply && reply->report.isValidUtf16()) {
+                *candidate = *reply;
+                return pr::Result<void>::success();
+            }
+        } else if (const auto tool = decodeGoalControlCall(*a->goalControl, number, result)) {
+            *candidate = *tool;
+            return pr::Result<void>::success();
+        }
+        return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::AbiProtocol, "Invalid goal control response"));
+    };
+    call->publishResult = [a, candidate, output = std::move(output)](const ModelResult& result, const ModelUsage&) {
+        auto& accepted = *a->goalControl;
+        if (const auto* tool = std::get_if<GoalControlCall>(candidate.get()))
+            accepted.pending = GoalControlPending{*tool, {"assistant", result.text, {}, result.toolCalls}};
+        else
+            accepted.reply = std::get<GoalRoundReply>(*candidate);
+        *output = std::move(*candidate);
+    };
+    ++control.nextStep;
+    return state_->start(a, call, std::move(request));
+}
+
+bool ModelDispatch::resolveGoalControl(const GoalControlCall& call, const GoalControlSnapshot& snapshot,
+                                       pr::CancellationToken stop, GoalControlReceipt& output)
+{
+    if (thread() != QThread::currentThread()) return false;
+    const auto a = state_->runs.value(call.scope.round.runId);
+    if (!a || !a->goalControl || a->released || state_->closing || a->call ||
+        a->stop.isCancellationRequested() || stop.isCancellationRequested()) return false;
+    auto& control = *a->goalControl;
+    if (!control.pending || !sameGoalControlCall(control.pending->call, call) ||
+        !sameGoalSnapshot(control.snapshot, snapshot)) return false;
+    GoalControlReceipt receipt{control.pending->call, {}};
+    if (call.action == GoalControlAction::ReadCurrent) receipt.snapshot = control.snapshot;
+    const auto payload = goalControlToolPayload(receipt);
+    if (payload.isEmpty() || a->stop.isCancellationRequested() || stop.isCancellationRequested()) return false;
+    control.continuation.append(std::move(control.pending->assistant));
+    control.continuation.append({"tool", QString::fromUtf8(QJsonDocument(payload).toJson(QJsonDocument::Compact)), call.modelCallId});
+    control.pending.reset();
+    control.receipt = receipt;
+    output = std::move(receipt);
+    return true;
+}
+
+bool ModelDispatch::matchesGoalControlReply(const GoalControlScope& scope, const GoalControlRoundResult& result) const
+{
+    if (thread() != QThread::currentThread()) return false;
+    const auto a = state_->runs.value(scope.round.runId);
+    if (!a || !a->goalControl || a->released || state_->closing || a->stop.isCancellationRequested() ||
+        !sameGoalControlScope(a->goalControl->scope, scope) || !validGoalControlRoundResult(scope, result)) return false;
+    const auto& control = *a->goalControl;
+    if (!control.reply || control.reply->report != result.reply.report || control.reply->disposition != result.reply.disposition)
+        return false;
+    const bool proposedPause = control.receipt && control.receipt->call.action == GoalControlAction::ProposePause;
+    return proposedPause == result.pause.has_value() && (!proposedPause || sameGoalControlCall(control.receipt->call, *result.pause));
 }
 
 bool ModelDispatch::admitReminderProposal(const QString& id, ModelConfig config, QString input, std::optional<qint64> explicitAt,
@@ -1350,7 +1537,7 @@ ports::Task ModelDispatch::send(ports::ModelStep step, ports::Delta delta, std::
     if (thread() != QThread::currentThread())
         return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "Model call requires the owning thread"));
     auto a = state_->runs.value(step.runId);
-    if (!a || a->goal || a->userQuestion || a->baseline.output == ModelOutput::ReminderProposal ||
+    if (!a || a->goal || a->goalControl || a->userQuestion || a->baseline.output == ModelOutput::ReminderProposal ||
         a->baseline.output == ModelOutput::WorkflowStage || a->released || state_->closing || (!output && !plan) ||
         a->preset == "material-workflow" || usesOnlyCurrentText(a->preset) ||
         (a->preset == "plan" || a->preset == "plan-review") != static_cast<bool>(plan))

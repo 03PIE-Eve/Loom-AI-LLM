@@ -1,7 +1,7 @@
 #pragma once
 #include "../context_scope.hpp"
 #include "../model_usage.hpp"
-#include <loom_ai/conversation_goal.hpp>
+#include <loom_ai/goal_control.hpp>
 #include <loom_ai/plan_review.hpp>
 #include <loom_ai/scheduled_workflow.hpp>
 #include <loom_ai/scheduled_workflow_calendar.hpp>
@@ -367,6 +367,7 @@ struct HistoryGoalAdmission {
     HistoryAdmission admission;
     ports::GoalRoundId round;
     QStringList previousReports;
+    ports::GoalControlScope controlScope;
 };
 
 // Synchronous. Create, use and destroy on the controller's serial worker.
@@ -528,8 +529,10 @@ public:
     bool clearGoal(const HistoryGoal& expected);
     HistoryGoalAdmission submitGoalRound(const HistoryGoal& expected, const QString& provider, const QString& model,
                                          const QString& endpoint, bool resume = false);
-    bool finishGoalRound(const ports::GoalRoundId& round, const QString& attemptId, HistoryOutcome outcome,
-                         const QString& text, ports::GoalDisposition disposition, const ModelUsage& usage = {});
+    std::optional<ports::GoalControlSnapshot> goalControlSnapshot(const ports::GoalControlScope&) const;
+    bool finishGoalControlRound(const ports::GoalControlScope&, HistoryOutcome, const QString& text,
+                                ports::GoalDisposition, const ModelUsage& usage = {},
+                                const std::optional<ports::GoalControlCall>& pause = {});
 
 private:
     void writeSummary(const HistorySummary& summary);

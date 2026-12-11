@@ -24,7 +24,8 @@ std::optional<TokenCounts> parseUsage(const QJsonObject& usage)
 }
 }
 
-StreamDecoder::StreamDecoder(TextDelta delta) : delta_(std::move(delta)) {}
+StreamDecoder::StreamDecoder(TextDelta delta, bool strictToolCalls)
+    : delta_(std::move(delta)), strictToolCalls_(strictToolCalls) {}
 
 bool StreamDecoder::fail(QString error)
 {
@@ -98,26 +99,45 @@ bool StreamDecoder::acceptDelta(const QJsonObject& choice)
     const QString finish = choice.value("finish_reason").toString();
     if (!finish.isEmpty() && finish != "stop" && finish != "tool_calls")
         return fail(QStringLiteral("The model ended the answer before completion."));
+    if (strictToolCalls_ && !finishReason_.isEmpty())
+        return fail(QStringLiteral("The model returned a delta after finishing."));
     const auto delta = choice.value("delta");
     if (!delta.isObject()) return fail(QStringLiteral("Invalid model delta."));
-    const auto content = delta.toObject().value("content").toString();
+    const auto object = delta.toObject();
+    const auto wireTools = object.value("tool_calls");
+    if (strictToolCalls_ && !wireTools.isUndefined() && !wireTools.isNull() && !wireTools.isArray())
+        return fail(QStringLiteral("Invalid model tool call list."));
+    const auto content = object.value("content").toString();
     if (!content.isEmpty()) {
         text_ += content;
         if (delta_) delta_(content);
     }
-    for (const auto& value : delta.toObject().value("tool_calls").toArray()) {
+    for (const auto& value : wireTools.toArray()) {
         const auto part = value.toObject();
         if (part.contains("type") && !part.value("type").isNull() && part.value("type") != "function")
             return fail(QStringLiteral("Unsupported model tool call type."));
         const int index = part.value("index").toInt(-1);
         if (index < 0 || index >= 128)
             return fail(QStringLiteral("Invalid model tool call index."));
+        const auto function = part.value("function");
+        if (strictToolCalls_ && !function.isUndefined() && !function.isNull() && !function.isObject())
+            return fail(QStringLiteral("Invalid model function delta."));
+        const auto fn = function.toObject();
+        const auto callId = part.value("id");
+        const auto name = fn.value("name");
+        const auto arguments = fn.value("arguments");
+        if (strictToolCalls_) {
+            for (const auto& field : {callId, name, arguments}) {
+                if (!field.isUndefined() && !field.isNull() && !field.isString())
+                    return fail(QStringLiteral("Invalid model tool call fragment."));
+            }
+        }
         auto& call = calls_[index];
-        const auto fn = part.value("function").toObject();
-        call.id += part.value("id").toString();
-        call.name += fn.value("name").toString();
-        call.arguments += fn.value("arguments").toString();
+        call.id += callId.toString();
+        call.name += name.toString();
+        call.arguments += arguments.toString();
     }
+    if (strictToolCalls_) finishReason_ = finish;
     return true;
 }
 
@@ -125,6 +145,8 @@ ModelResult StreamDecoder::result() const
 {
     if (!error_.isEmpty()) return {ModelStatus::Failed, error_, {}, {}};
     if (!done_) return {ModelStatus::Failed, QStringLiteral("The model stream was interrupted."), {}, {}};
+    if (strictToolCalls_ && finishReason_ != (calls_.isEmpty() ? "stop" : "tool_calls"))
+        return {ModelStatus::Failed, QStringLiteral("The model finish reason did not match its tool calls."), {}, {}};
     if (text_.isEmpty() && calls_.isEmpty())
         return {ModelStatus::Failed, QStringLiteral("The model returned an empty answer."), {}, {}};
     QJsonArray tools;

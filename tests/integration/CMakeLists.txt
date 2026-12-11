@@ -5,13 +5,7 @@ option(LOOM_AI_TEST_AGENT_CONTEXT "Verify installed Agent context measurement an
 option(LOOM_AI_TEST_TEAM_RETIREMENT "Verify installed team cancellation and provider retirement with released Agent 0.17" OFF)
 find_package(WorkbenchHost CONFIG REQUIRED)
 find_package(PluginRuntime CONFIG REQUIRED COMPONENTS Ui)
-if(LOOM_AI_TEST_TEAM_RETIREMENT)
-    find_package(LoomAiContracts 1.29 CONFIG REQUIRED)
-elseif(LOOM_AI_TEST_AGENT_CONTEXT)
-    find_package(LoomAiContracts 1.24 CONFIG REQUIRED)
-else()
-    find_package(LoomAiContracts 1.20 CONFIG REQUIRED)
-endif()
+find_package(LoomAiContracts 1.31 CONFIG REQUIRED)
 find_package(Qt5 5.15.2 EXACT CONFIG REQUIRED COMPONENTS Widgets)
 include(CTest)
 
@@ -43,6 +37,8 @@ option(LOOM_AI_TEST_MEDIA_PREVIEW "Verify local image, PDF and Markdown preview 
 option(LOOM_AI_TEST_IMAGE_ATTACHMENT "Verify approved single-image input in an installed standalone LLM" OFF)
 option(LOOM_AI_TEST_HISTORY_IMAGE_REUSE "Verify approved reuse of an installed LLM's historical image snapshot" OFF)
 option(LOOM_AI_TEST_GOAL_ROUNDS "Verify installed Wuwe work rounds and cold recovery with local vLLM" OFF)
+option(LOOM_AI_TEST_GOAL_CONTROL "Verify scoped goal tools and cold resume against a synthetic model" OFF)
+option(LOOM_AI_TEST_GOAL_CONTROL_LIVE "Verify scoped goal tools and cold resume against local vLLM" OFF)
 option(LOOM_AI_TEST_AGENT_WORKSPACE_SEARCH "Verify installed Wuwe workspace search and scoped local vLLM tool traffic" OFF)
 option(LOOM_AI_TEST_AGENT_WORKSPACE_QUERY "Verify installed Wuwe path and regex tools and their scoped local vLLM traffic" OFF)
 option(LOOM_AI_TEST_AGENT_WORKSPACE_READ "Verify installed same-Run search and separately approved file reads" OFF)
@@ -54,6 +50,7 @@ set(LOOM_AI_TEST_QUERY_PRIOR_FILES "" CACHE FILEPATH "Earlier Files package with
 set(LOOM_AI_TEST_LITERAL_SEARCH_FILES "" CACHE FILEPATH "Files package for testing literal-only Agent search")
 set(LOOM_AI_TEST_SEARCH_PRIOR_HARNESS "" CACHE FILEPATH "Earlier Harness package without the workspace search tool")
 set(LOOM_AI_TEST_GOAL_PRIOR_AGENT "" CACHE FILEPATH "Earlier Agent package without conversation goal work rounds")
+set(LOOM_AI_TEST_GOAL_LEGACY_AGENT "" CACHE FILEPATH "Optional Agent package with work rounds but without goal control")
 set(LOOM_AI_TEST_MEDIA_PRIOR_FILES "" CACHE FILEPATH "Earlier Files package without binary media preview")
 set(LOOM_AI_TEST_REVIEW_PRIOR_FILES "" CACHE FILEPATH "Earlier Files package with search but without turn review")
 option(LOOM_AI_TEST_REMINDERS "Verify durable scoped conversation reminders without model calls" OFF)
@@ -126,8 +123,23 @@ if(BUILD_TESTING)
        LOOM_AI_TEST_DIRECTORY_REFERENCE OR LOOM_AI_TEST_AGENT_CONTEXT OR LOOM_AI_TEST_READ_ARTIFACT_REUSE OR
         LOOM_AI_TEST_REPORT_PDF OR LOOM_AI_TEST_DIAGNOSTIC_CODES OR LOOM_AI_TEST_PLAN_REVIEW OR LOOM_AI_TEST_USER_QUESTION OR
         LOOM_AI_TEST_WORKFLOW_TEMPLATE OR LOOM_AI_TEST_TEAM_TEXT OR LOOM_AI_TEST_TEAM_RETIREMENT OR LOOM_AI_TEST_TEAM_PROGRESS OR
-        LOOM_AI_TEST_TEAM_RESULTS_PRIOR_LLM)
+        LOOM_AI_TEST_TEAM_RESULTS_PRIOR_LLM OR LOOM_AI_TEST_GOAL_CONTROL OR LOOM_AI_TEST_GOAL_CONTROL_LIVE)
         find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
+    endif()
+    if((LOOM_AI_TEST_GOAL_CONTROL OR LOOM_AI_TEST_GOAL_CONTROL_LIVE) AND NOT EXISTS "${LOOM_AI_TEST_AGENT}")
+        message(FATAL_ERROR "Installed goal control acceptance requires LOOM_AI_TEST_AGENT")
+    endif()
+    if(LOOM_AI_TEST_GOAL_CONTROL)
+        add_test(NAME ai.installed_goal_control COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/goal_control_wire.py" synthetic $<TARGET_FILE:loom_ai_installed_test>
+            "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "${LOOM_AI_TEST_AGENT}" "" "" "${CMAKE_BINARY_DIR}/artifacts")
+        set_tests_properties(ai.installed_goal_control PROPERTIES TIMEOUT 85)
+    endif()
+    if(LOOM_AI_TEST_GOAL_CONTROL_LIVE)
+        add_test(NAME ai.installed_goal_control_vllm COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/goal_control_wire.py" live $<TARGET_FILE:loom_ai_installed_test>
+            "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "${LOOM_AI_TEST_AGENT}" "" "" "${CMAKE_BINARY_DIR}/artifacts")
+        set_tests_properties(ai.installed_goal_control_vllm PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 300)
     endif()
     if(LOOM_AI_TEST_AUTO_COMPACTION)
         add_test(NAME ai.installed_auto_compaction COMMAND "${Python3_EXECUTABLE}" -B
@@ -392,9 +404,17 @@ if(BUILD_TESTING)
             if(NOT EXISTS "${LOOM_AI_TEST_GOAL_PRIOR_AGENT}")
                 message(FATAL_ERROR "Goal acceptance needs LOOM_AI_TEST_GOAL_PRIOR_AGENT")
             endif()
+            set(goal_round_agent "${LOOM_AI_TEST_AGENT}")
+            if(LOOM_AI_TEST_GOAL_LEGACY_AGENT)
+                if(NOT EXISTS "${LOOM_AI_TEST_GOAL_LEGACY_AGENT}")
+                    message(FATAL_ERROR "LOOM_AI_TEST_GOAL_LEGACY_AGENT must point to an Agent package")
+                endif()
+                set(goal_round_agent "${LOOM_AI_TEST_GOAL_LEGACY_AGENT}")
+            endif()
             add_test(NAME ai.installed_goal_rounds COMMAND "${Python3_EXECUTABLE}" -B
                 "${CMAKE_CURRENT_SOURCE_DIR}/goal_rounds_wire.py" "${LOOM_AI_TEST_GOAL_PRIOR_AGENT}"
-                $<TARGET_FILE:loom_ai_installed_test> ${installed_inputs})
+                $<TARGET_FILE:loom_ai_installed_test> "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "${goal_round_agent}"
+                "" "" "${CMAKE_BINARY_DIR}/artifacts")
             set_tests_properties(ai.installed_goal_rounds PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 340)
         endif()
         if(LOOM_AI_TEST_AGENT_WORKSPACE_SEARCH)

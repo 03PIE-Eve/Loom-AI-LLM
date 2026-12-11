@@ -326,7 +326,8 @@ Q_SIGNALS:
     void historyImageRequested(const QString& conversation, const QString& run);
     void openHistoryRequested();
     void goalRequested(const QString& conversation, const QString& goalId, quint64 revision, GoalAction action,
-                       const QString& objective, int roundLimit, const ModelSettings& settings);
+                       const QString& objective, int roundLimit, const ModelSettings& settings, bool modelControl,
+                       const QString& workspaceId);
     void sendRequested(const QString& text, const QString& materialPath,
                        bool allowMaterialUpload, bool agentMode, const QString& submissionId, const QString& presetId);
     void imageSendRequested(const QString& prompt, const QString& path, bool approved, const QString& submissionId,

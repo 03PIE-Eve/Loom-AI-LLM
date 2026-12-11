@@ -9,7 +9,7 @@ namespace loom_ai::detail {
 // Receives bytes on the worker thread. Decode UTF-8 only after complete SSE records arrive.
 class StreamDecoder {
 public:
-    explicit StreamDecoder(TextDelta delta);
+    explicit StreamDecoder(TextDelta delta, bool strictToolCalls = false);
     bool consume(const QByteArray& bytes);
     bool finished() const { return done_; }
     ModelResult result() const;
@@ -20,6 +20,8 @@ private:
     bool fail(QString error);
 
     TextDelta delta_;
+    bool strictToolCalls_;
+    QString finishReason_;
     QByteArray pendingLine_;
     QByteArray event_;
     QString text_;

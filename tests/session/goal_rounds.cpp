@@ -7,14 +7,17 @@
 #include <QLabel>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QSettings>
 #include <QSpinBox>
 #include <QTemporaryDir>
+#include <QTreeWidget>
 #include <atomic>
 #include <cstdio>
 #include <stdexcept>
 
 namespace {
 namespace pr = plugin_runtime;
+namespace ui = loom::ai::ui;
 using namespace loom_ai;
 using namespace loom_ai::ports;
 
@@ -127,12 +130,78 @@ void run()
     check(turns.size() == 3 && turns[0].text == "private-first-report" && turns[1].text == "private-final-report" &&
           turns[2].text == "ordinary-answer", "wrong persisted reports");
 }
+
+void staleGoalConfirmationCannotStartAfterMove()
+{
+    QTemporaryDir directory;
+    check(directory.isValid(), "temporary history for stale confirmation");
+    QString conversation, destination;
+    {
+        HistoryStore db(directory.path());
+        const auto origin = db.createWorkspace("Original workspace");
+        destination = db.createWorkspace("Destination workspace");
+        conversation = db.createConversation("Existing goal conversation", origin);
+        db.createGoal(conversation, "Run only from the confirmed workspace", 2);
+    }
+    QSettings(directory.filePath("models.ini"), QSettings::IniFormat).setValue("catalog/sessionCatalogMode", "workspace");
+    std::atomic_int modelCalls{0};
+    auto model = std::make_shared<ModelDispatch>([&](const ModelRequest&, const Cancelled&, const TextDelta&) {
+        ++modelCalls;
+        return ModelResult{ModelStatus::Completed, {}, R"({"disposition":"complete","report":"unexpected"})", {}};
+    }, nullptr);
+    auto agent = std::make_shared<Agent>(*model);
+    pr::Kernel kernel(std::make_shared<pr::qt::QtScheduler>());
+    auto registry = kernel.services();
+    auto stage = registry.stage<GoalRoundPort>({goalRoundKey}, agent).value();
+    check(stage.publish().hasValue(), "publish goal port for stale confirmation");
+
+    {
+        SessionController session(directory.path(), model);
+        auto page = session.createPage();
+        page->resize(950, 620);
+        page->show();
+        session.bindTo({});
+        session.goalAgent().attach(registry.find<GoalRoundPort>({goalRoundKey}).value(), {});
+        auto& view = *static_cast<ui::WorkbenchView*>(page.get());
+        auto* goal = widget<QPushButton>(view, "loomAiGoal");
+        auto* sessions = widget<QTreeWidget>(view, "loomAiSessions");
+        const auto selectedIn = [&](const QString& workspace) {
+            const auto* row = sessions->currentItem();
+            return row && row->data(0, Qt::UserRole).toString() == conversation && row->parent() &&
+                   row->parent()->text(0) == workspace;
+        };
+        wait([&] { return goal->isEnabled() && selectedIn("Original workspace"); }, "original goal workspace did not load");
+        goal->click();
+        auto* resume = widget<QPushButton>(view, "loomAiGoalResume");
+        check(resume->isVisible() && resume->isEnabled(), "goal resume was not available in the original workspace");
+
+        view.moveSessionRequested(conversation, destination);
+        wait([&] { return goal->isEnabled() && selectedIn("Destination workspace"); }, "catalogue did not move the selected conversation");
+        check(resume->isVisible() && resume->isEnabled(), "old confirmation closed before it could be exercised");
+        resume->click();
+        check(!session.goalAgent().busy() && agent->rounds.isEmpty() && modelCalls == 0,
+              "confirmation from the original workspace admitted a run after moving");
+
+        const auto stopped = session.stop();
+        wait([&] { return stopped.isReady(); }, "stale confirmation fixture did not stop");
+        check(stopped.tryResult()->hasValue(), "stale confirmation history shutdown failed");
+    }
+    HistoryStore db(directory.path());
+    const auto moved = db.conversation(conversation);
+    const auto stored = db.goal(conversation);
+    check(moved && moved->workspaceId == destination && stored && stored->admittedRounds == 0 &&
+          db.turns(conversation).isEmpty() && agent->rounds.isEmpty() && modelCalls == 0,
+          "stale goal confirmation mutated history or dispatched a round");
+}
 }
 
 int main(int argc, char** argv)
 {
     QApplication app(argc, argv);
-    try { run(); }
+    try {
+        run();
+        staleGoalConfirmationCannotStartAfterMove();
+    }
     catch (const std::exception& e) { std::fprintf(stderr, "%s\n", e.what()); return 1; }
     return 0;
 }

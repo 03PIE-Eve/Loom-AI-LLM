@@ -2193,6 +2193,7 @@ ports::Task SessionController::stop()
     cancelHistorySearch();
     cancelDirectoryCandidates();
     goalAgent_.detach();
+    goalAgent_.detachControl();
     planReviews_.detach();
     userQuestions_.detach();
     workflows_.detach();

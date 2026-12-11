@@ -240,14 +240,17 @@ void SessionController::catalog(const CatalogCommand& command)
         revokeWorkspaceSearch(command.id);
     }
     if (command.action == CatalogAction::MoveSession) {
-        goalAgent_.revoke(command.id);
         cancelReviewFor(command.id);
         revokeWorkspaceSearch({}, command.id);
     }
     lane_.post([this, command, origin = selected_, scope = filter_.workspace, archived = filter_.archived](HistoryLane::Storage& db) {
+        const auto original = command.action == CatalogAction::MoveSession ? db->conversation(command.id) : std::nullopt;
         auto created = applyCatalog(*db, command);
-        return [this, created, command, origin, scope, archived] {
+        const bool moved = original && original->workspaceId != command.value;
+        return [this, created, command, origin, scope, archived, moved] {
             if (stopping_) return;
+            if (moved) goalAgent_.cancelMove(command.id, command.value);
+            if (command.action == CatalogAction::RemoveWorkspace) goalAgent_.cancelWorkspaceRemoval(command.id);
             if (command.action == CatalogAction::Pin && command.enabled && catalogOrder_.manual()) {
                 auto order = catalogOrder_;
                 if (order.promotePinned(command.id)) saveCatalogOrder(std::move(order));
