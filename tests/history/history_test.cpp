@@ -499,6 +499,188 @@ void checkImages(const QString& directory)
     expectFailure([&] { reopened.retry(admitted.taskId, "after-corruption", sha); });
     verify(reopened.turns(admitted.conversationId).size() == 2, "Corrupted image retry added a Run");
 }
+HistoryUserQuestionWire questionWire(const ports::UserQuestionBatch& batch)
+{
+    const auto& item = batch.questions.front();
+    const QJsonObject arguments{{"questions", QJsonArray{QJsonObject{{"id", item.id}, {"question", item.prompt}}}}};
+    const QJsonObject function{{"name", ports::userQuestionToolName},
+        {"arguments", QString::fromUtf8(QJsonDocument(arguments).toJson(QJsonDocument::Compact))}};
+    return {{}, {{"id", batch.modelCallId}, {"type", "function"}, {"function", function}}};
+}
+
+void checkUserQuestions(const QString& directory)
+{
+    using ports::UserQuestionBatch;
+    using ports::UserQuestionScope;
+    using ports::UserQuestionSubmission;
+    using State = HistoryUserQuestionState;
+
+    QString workspace;
+    QString otherWorkspace;
+    HistorySubmission input{{}, "question-first", QStringLiteral("配置报告"), "replay", "fixed", "local:replay",
+        {}, "agent", "user-question"};
+    const QJsonArray baseline{QJsonObject{{"role", "user"}, {"content", "Older prompt"}},
+        QJsonObject{{"role", "assistant"}, {"content", "Older reply"}},
+        QJsonObject{{"role", "user"}, {"content", input.prompt}}};
+    const ModelUsage usage{{10, 2, 12}, 1, 1};
+    auto batchFor = [](const UserQuestionScope& scope, int sequence) {
+        return UserQuestionBatch{scope, sequence, QStringLiteral("call_%1").arg(sequence),
+            {{QStringLiteral("question"), QStringLiteral("选择格式"), {}, {}, false}}};
+    };
+    auto submissionFor = [](const UserQuestionBatch& batch) {
+        return UserQuestionSubmission{ports::userQuestionDigest(batch),
+            {{QStringLiteral("question"), {}, QStringLiteral("纯文本"), false}}};
+    };
+    UserQuestionScope scope;
+    UserQuestionBatch first, second;
+    QString changedRouteConversation;
+    UserQuestionBatch changedRoute, changedWire;
+    QString changedRouteTask;
+    {
+        HistoryStore store(directory);
+        workspace = store.createWorkspace("original");
+        otherWorkspace = store.createWorkspace("other");
+        input.conversationId = store.createConversation("questions", workspace);
+        const auto admission = store.submit(input);
+        scope = {store.reminderScope(), input.conversationId, workspace, admission.runId};
+        const QJsonArray wrong{QJsonObject{{"role", "user"}, {"content", "Different prompt"}}};
+        verify(!store.openUserQuestion(admission, scope, wrong), "Question froze the wrong prompt");
+        verify(store.openUserQuestion(admission, scope, baseline), "Question opening failed");
+        first = batchFor(scope, 1);
+        second = batchFor(scope, 2);
+        verify(!store.saveUserQuestionBatch(scope, second, questionWire(second), usage), "Question skipped a sequence");
+        verify(store.saveUserQuestionBatch(scope, first, questionWire(first), usage), "First question did not pause run");
+        verify(store.turns(scope.conversationId).first().status == "awaiting_input", "Wait status is not authoritative");
+        verify(store.turns(scope.conversationId, HistoryTurnScope::OrdinaryContext).isEmpty(), "Unanswered question entered context");
+        verify(!store.requestCancel(scope.runId), "Generic cancel modified a question wait");
+        auto conflicting = input;
+        conflicting.requestKey = "competing-direct";
+        conflicting.mode = "direct";
+        conflicting.presetId.clear();
+        expectFailure([&] { store.submit(conflicting); });
+        expectFailure([&] { store.branchFrom(scope.runId); });
+    }
+    {
+        HistoryStore store(directory);
+        const auto pending = store.userQuestion(scope.conversationId, false, workspace);
+        verify(pending && pending->state == State::Pending && pending->baseline == baseline &&
+               pending->exchanges.size() == 1 && pending->exchanges.first().wire.toolCall == questionWire(first).toolCall,
+               "Question or exact prior wire was lost on reopen");
+        verify(!store.userQuestion(scope.conversationId, false, otherWorkspace), "Question was visible in another workspace");
+        verify(!store.claimUserQuestion(scope, ports::userQuestionDigest(first)), "Unanswered question was claimed");
+        auto staleScope = scope;
+        staleScope.workspaceId = otherWorkspace;
+        verify(!store.answerUserQuestion(staleScope, submissionFor(first)), "Wrong workspace could answer");
+        verify(store.answerUserQuestion(scope, submissionFor(first)).has_value(), "First answer was not saved");
+        verify(store.answerUserQuestion(scope, submissionFor(first)).has_value(), "Exact durable answer was not idempotent");
+        auto divergent = submissionFor(first);
+        divergent.answers[0].customText = "changed answer";
+        verify(!store.answerUserQuestion(scope, divergent), "Accepted answer was overwritten");
+    }
+    {
+        HistoryStore store(directory);
+        const auto accepted = store.userQuestion(scope.conversationId, false, workspace);
+        verify(accepted && accepted->state == State::Answered && accepted->exchanges.first().submission.has_value(),
+               "Accepted answer did not survive restart before claim");
+        verify(store.claimUserQuestion(scope, ports::userQuestionDigest(first)).has_value(), "Accepted answer was not claimed");
+        verify(!store.claimUserQuestion(scope, ports::userQuestionDigest(first)), "Claim was replayed");
+        verify(store.saveUserQuestionBatch(scope, second, questionWire(second), usage), "Second question did not pause same run");
+        verify(!store.answerUserQuestion(scope, submissionFor(first)), "Earlier answer accepted on latest batch");
+        verify(store.answerUserQuestion(scope, submissionFor(second)).has_value() &&
+               store.claimUserQuestion(scope, ports::userQuestionDigest(second)).has_value(), "Second answer could not resume");
+        verify(!store.finish(scope.runId, accepted->admission.attemptId, HistoryOutcome::Completed, "generic"),
+               "Generic completion bypassed the question state machine");
+        verify(store.finishUserQuestion(scope, HistoryOutcome::Completed, "public answer", usage), "Final answer did not settle run");
+        const auto turns = store.turns(scope.conversationId, HistoryTurnScope::OrdinaryContext);
+        const auto stats = store.statistics(scope.conversationId);
+        verify(turns.size() == 1 && turns.first().text == "public answer" && turns.first().runId == scope.runId &&
+               stats.usage.completedCalls == 3 && stats.usage.totalTokens == 36,
+               "Final answer or aggregate usage did not stay on original run");
+        const auto branch = store.branchFrom(scope.runId);
+        verify(store.turns(branch).size() == 1 && store.userQuestions(branch, false, workspace).isEmpty(),
+               "Fork copied the private question ledger");
+
+        input.requestKey = "question-moved";
+        const auto movedRun = store.submit(input);
+        const UserQuestionScope moved{scope.historyId, scope.conversationId, workspace, movedRun.runId};
+        const auto batch = batchFor(moved, 1);
+        verify(store.openUserQuestion(movedRun, moved, baseline) && store.saveUserQuestionBatch(moved, batch, questionWire(batch), {}),
+               "Moved fixture failed to pause");
+        store.moveConversation(scope.conversationId, otherWorkspace);
+        store.moveConversation(scope.conversationId, workspace);
+        const auto all = store.userQuestions(scope.conversationId, false, workspace);
+        verify(all.size() == 2 && all.first().state == State::Expired && all.last().state == State::Completed &&
+               !store.answerUserQuestion(moved, submissionFor(batch)), "Move away and back reactivated a prior question");
+        input.requestKey = "question-interrupted";
+        const auto started = store.submit(input);
+        scope.runId = started.runId;
+        first = batchFor(scope, 1);
+        verify(store.openUserQuestion(started, scope, baseline) && store.saveUserQuestionBatch(scope, first, questionWire(first), {}) &&
+               store.answerUserQuestion(scope, submissionFor(first)) && store.claimUserQuestion(scope, ports::userQuestionDigest(first)),
+               "Interrupted fixture failed to claim");
+    }
+    {
+        HistoryStore store(directory);
+        const auto interrupted = store.userQuestion(scope.conversationId, false, workspace);
+        verify(interrupted && interrupted->state == State::Interrupted &&
+               !store.claimUserQuestion(scope, ports::userQuestionDigest(first)), "Restart permitted replay of a claimed question");
+        input.requestKey = "question-cancel";
+        const auto cancelled = store.submit(input);
+        scope.runId = cancelled.runId;
+        const auto batch = batchFor(scope, 1);
+        verify(store.openUserQuestion(cancelled, scope, baseline) && store.saveUserQuestionBatch(scope, batch, questionWire(batch), usage) &&
+               store.cancelUserQuestion(scope, ports::userQuestionDigest(batch)) &&
+               store.cancelUserQuestion(scope, ports::userQuestionDigest(batch)) &&
+               !store.answerUserQuestion(scope, submissionFor(batch)), "Exact cancellation was not terminal and idempotent");
+
+        input.requestKey = "question-archive";
+        const auto archiveAdmission = store.submit(input);
+        scope.runId = archiveAdmission.runId;
+        const auto archived = batchFor(scope, 1);
+        verify(store.openUserQuestion(archiveAdmission, scope, baseline) &&
+               store.saveUserQuestionBatch(scope, archived, questionWire(archived), {}), "Archive fixture failed to pause");
+        store.setArchived(scope.conversationId, true);
+        const auto archivedRecord = store.userQuestion(scope.conversationId, true, workspace);
+        verify(archivedRecord && archivedRecord->state == State::Expired &&
+               !store.answerUserQuestion(scope, submissionFor(archived)), "Archived question remained actionable");
+        store.setArchived(scope.conversationId, false);
+        verify(!store.claimUserQuestion(scope, ports::userQuestionDigest(archived)), "Restoring a conversation revived an expired question");
+
+        input.requestKey = "changed-wire";
+        const auto wireAdmission = store.submit(input);
+        scope.runId = wireAdmission.runId;
+        changedWire = batchFor(scope, 1);
+        verify(store.openUserQuestion(wireAdmission, scope, baseline) &&
+               store.saveUserQuestionBatch(scope, changedWire, questionWire(changedWire), {}), "Wire corruption fixture failed to pause");
+        changedRouteConversation = store.createConversation("changed route", workspace);
+        input.conversationId = changedRouteConversation;
+        input.requestKey = "changed-route";
+        const auto routeAdmission = store.submit(input);
+        changedRouteTask = routeAdmission.taskId;
+        const UserQuestionScope routeScope{scope.historyId, changedRouteConversation, workspace, routeAdmission.runId};
+        changedRoute = batchFor(routeScope, 1);
+        verify(store.openUserQuestion(routeAdmission, routeScope, baseline) &&
+               store.saveUserQuestionBatch(routeScope, changedRoute, questionWire(changedRoute), {}), "Route corruption fixture failed to pause");
+    }
+    {
+        sqlite3* raw = nullptr;
+        const auto path = QDir(directory).filePath("history.sqlite3").toUtf8();
+        const auto opened = sqlite3_open_v2(path.constData(), &raw, SQLITE_OPEN_READWRITE, nullptr);
+        std::unique_ptr<sqlite3, decltype(&sqlite3_close)> database(raw, sqlite3_close);
+        const auto sql = QStringLiteral("UPDATE user_question_batches_v1 SET assistant_text='changed text' WHERE run='%1'; "
+                                        "UPDATE tasks SET endpoint='local:changed' WHERE id='%2';")
+                             .arg(changedWire.scope.runId, changedRouteTask).toUtf8();
+        verify(opened == SQLITE_OK && sqlite3_exec(raw, sql.constData(), nullptr, nullptr, nullptr) == SQLITE_OK,
+               "Could not alter scoped wire and route fixtures");
+    }
+    {
+        HistoryStore store(directory);
+        verify(!store.answerUserQuestion(changedWire.scope, submissionFor(changedWire)),
+               "Question accepted a changed wire envelope");
+        verify(!store.userQuestion(changedRouteConversation, false, workspace) &&
+               !store.answerUserQuestion(changedRoute.scope, submissionFor(changedRoute)), "Question accepted a changed model route");
+    }
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -515,7 +697,9 @@ int main(int argc, char** argv)
         QTemporaryDir crash;
         QTemporaryDir images;
         QTemporaryDir legacyDiagnostics;
+        QTemporaryDir userQuestions;
         verify(history.isValid() && crash.isValid() && images.isValid() && legacyDiagnostics.isValid(), "Could not create test directories");
+        verify(userQuestions.isValid(), "Could not create question history directory");
         checkHistory(history.path());
         checkUsage(history.path());
         checkDiagnostics(history.path());
@@ -523,6 +707,7 @@ int main(int argc, char** argv)
         checkLegacyDiagnosticCodes(legacyDiagnostics.path());
         checkCrashRecovery(crash.path());
         checkImages(images.path());
+        checkUserQuestions(userQuestions.path());
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

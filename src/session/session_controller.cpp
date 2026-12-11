@@ -139,6 +139,10 @@ struct SessionController::Run {
     pr::CancellationToken planReviewLifetime;
     std::optional<ports::PlanReviewScope> planReviewScope;
     std::shared_ptr<ports::PlanReviewDraft> planReviewDraft;
+    QString questionWorkspace;
+    quint64 questionGeneration = 0;
+    pr::CancellationToken questionLifetime;
+    std::optional<HistoryUserQuestion> questionRecord;
     ports::WorkspaceSearchScope searchScope;
     pr::CancellationToken searchFilesBinding, searchBinding, searchAgentBinding;
     std::optional<pr::CancellationToken> searchPatternBinding, searchReadBinding;
@@ -198,6 +202,7 @@ SessionController::SessionController(QString directory, std::shared_ptr<ModelDis
       model_(model ? std::move(model) : std::make_shared<ModelDispatch>()),
       goalAgent_(*this),
       planReviews_(*this),
+      userQuestions_(*this),
       presets_(std::make_shared<PresetConnection>([this] { render(); })),
       scheduler_(std::make_shared<pr::qt::QtScheduler>(this))
 {
@@ -328,6 +333,14 @@ std::unique_ptr<QWidget> SessionController::createPage()
     connect(view.get(), &View::planReviewDecisionRequested, this,
         [this, owner = view.get()](const QString& run, const QByteArray& digest, ports::PlanReviewChoice choice) {
             if (page_ == owner) planReviews_.decide(run, digest, choice);
+        });
+    connect(view.get(), &View::userQuestionSubmitted, this,
+        [this, owner = view.get()](const QString& run, const ports::UserQuestionSubmission& submission) {
+            if (page_ == owner) userQuestions_.submit(run, submission);
+        });
+    connect(view.get(), &View::userQuestionCancelled, this,
+        [this, owner = view.get()](const QString& run, const QByteArray& digest) {
+            if (page_ == owner) userQuestions_.cancel(run, digest);
         });
     connect(page_, &View::planStepCheckRequested, this,
             [this](const QString& conversation, const QString& id, const QString& step, bool checked) {
@@ -722,6 +735,7 @@ void SessionController::load(const QString& id)
         goalAgent_.revoke(selected_);
         goalAgent_.selectRecord({});
         planReviews_.selectRecord({});
+        userQuestions_.selectRecords({});
         selected_ = id;
         summaries_.setHistory(id, {}, {});
         delegatedReviews_.clear();
@@ -739,11 +753,12 @@ void SessionController::load(const QString& id)
         auto turns = !visible ? QVector<HistoryTurn>{} : db->turns(id);
         auto goal = !visible ? std::optional<HistoryGoal>{} : db->goal(id);
         auto planReview = !visible ? std::optional<HistoryPlanReview>{} : db->planReview(id, filter.archived, active->workspaceId);
+        auto questions = !visible ? QVector<HistoryUserQuestion>{} : db->userQuestions(id, filter.archived, active->workspaceId);
         auto delegatedReviews = !visible ? QVector<HistoryDelegatedReview>{} : db->delegatedReviews(id);
         auto transcript = projectTranscript(turns, !visible ? QVector<HistoryEvent>{} : db->eventsAfter(id, 0), delegatedReviews);
         auto stats = !visible ? ConversationStatistics{} : db->statistics(id);
         auto summary = !visible ? std::optional<HistorySummary>{} : db->activeSummary(id);
-        return [this, generation, conversations, catalog, turns, delegatedReviews, transcript, stats, summary, goal, planReview, id,
+        return [this, generation, conversations, catalog, turns, delegatedReviews, transcript, stats, summary, goal, planReview, questions, id,
                 workspaces, visible, active] {
             if (stopping_ || generation != refresh_) return;
             workspaces_ = workspaces;
@@ -756,17 +771,19 @@ void SessionController::load(const QString& id)
             }
             delegatedReviews_ = delegatedReviews;
             statistics_ = stats;
-            const auto withoutApprovedPlan = [](const HistoryTurn& turn) {
-                return turn.presetId == reviewedPlanPreset && turn.status == "completed" && turn.text.isEmpty();
+            const auto unpublished = [](const HistoryTurn& turn) {
+                return (turn.presetId == reviewedPlanPreset && turn.status == "completed" && turn.text.isEmpty()) ||
+                    (turn.presetId == userQuestionPreset && (turn.status != "completed" || turn.text.isEmpty()));
             };
             auto summaryTurns = turns;
-            if (std::any_of(turns.cbegin(), turns.cend(), withoutApprovedPlan))
-                summaryTurns.erase(std::remove_if(summaryTurns.begin(), summaryTurns.end(), withoutApprovedPlan), summaryTurns.end());
+            if (std::any_of(turns.cbegin(), turns.cend(), unpublished))
+                summaryTurns.erase(std::remove_if(summaryTurns.begin(), summaryTurns.end(), unpublished), summaryTurns.end());
             summaries_.setHistory(id, summaryTurns, summary);
             selectedPreset_ = active ? active->preferredPreset : QString{};
             selectedTitle_ = active ? active->title : QString{};
             selectedWorkspaceId_ = active ? active->workspaceId : QString{};
             planReviews_.selectRecord(planReview);
+            userQuestions_.selectRecords(questions);
             if (const auto run = admitting_.value(id); run && run->preparingBudget &&
                 run->compactionWorkspace != selectedWorkspaceId_)
                 run->stop.requestCancel();
@@ -792,14 +809,16 @@ void SessionController::render()
     reminders_.select(selected_, open_ && historyReady_ && !stopping_);
     const bool goalBusy = goalAgent_.busyFor(selected_);
     const bool planReviewBusy = planReviews_.busyFor(selected_);
+    const bool questionBusy = userQuestions_.busyFor(selected_);
     summaries_.setRoute(settings_, open_ && historyReady_ && !stopping_ && !runs_.contains(selected_) &&
-                        !admitting_.contains(selected_) && !goalBusy && !planReviewBusy);
+                        !admitting_.contains(selected_) && !goalBusy && !planReviewBusy && !questionBusy && !userQuestions_.waitingFor(selected_));
     if (!page_) return;
     QVector<ui::SessionSummary> sessions;
     const auto ordered = catalogOrder_.visibleOrder(conversations_, sessionCatalogMode_ == "flat");
     sessions.reserve(ordered.size());
     for (const auto& item : ordered)
-        sessions.append({item.id, item.title, runs_.contains(item.id) || goalAgent_.busyFor(item.id) || planReviews_.busyFor(item.id),
+        sessions.append({item.id, item.title, runs_.contains(item.id) || goalAgent_.busyFor(item.id) || planReviews_.busyFor(item.id) ||
+                        userQuestions_.busyFor(item.id),
                          item.pinned, item.archived, item.workspaceId});
     QVector<ui::WorkspaceSummary> groups;
     HistoryWorkspace fileGroup;
@@ -834,7 +853,8 @@ void SessionController::render()
     page_->setConversationStatistics(statisticsReady ? selected_ : QString{}, statistics_);
     const bool baseAgentAvailable = agent_.has_value() && !agentLifetime_.isCancellationRequested();
     const bool planReviewAvailable = planReviews_.available();
-    page_->setAgentAvailable(baseAgentAvailable || planReviewAvailable);
+    const bool questionAvailable = userQuestions_.available();
+    page_->setAgentAvailable(baseAgentAvailable || planReviewAvailable || questionAvailable);
     page_->setWorkspaceReadArtifactAvailable(!stopping_ && fileSearch_.readArtifactAvailable());
     QVector<ui::PresetChoice> choices;
     if (baseAgentAvailable) {
@@ -845,11 +865,12 @@ void SessionController::render()
         }
     }
     if (planReviewAvailable) choices.append({QLatin1String(reviewedPlanPreset), tr("制定计划并审核"), false});
+    if (questionAvailable) choices.append({QLatin1String(userQuestionPreset), tr("让 Agent 提问"), false});
     page_->setPresets(choices, selected_.isEmpty() ? draftPreset_ : selectedPreset_);
     auto run = runs_.value(selected_);
     const auto admitting = admitting_.value(selected_);
     page_->setTranscript(transcript_, run ? run->draft : QString{});
-    page_->setRunState(goalBusy || planReviewBusy || bool(run) || bool(admitting) || schedules_.busyFor(selected_),
+    page_->setRunState(goalBusy || planReviewBusy || questionBusy || bool(run) || bool(admitting) || schedules_.busyFor(selected_),
         (admitting && admitting->preparingBudget && admitting->stop.token().isCancellationRequested()) ||
         (run && (run->stop.token().isCancellationRequested() ||
         (run->settling && run->review && run->review->stop.token().isCancellationRequested()))));
@@ -857,6 +878,7 @@ void SessionController::render()
     if (approval.canRetainReadArtifact && !fileSearch_.readArtifactAvailable()) approval.canRetainReadArtifact = false;
     page_->setApproval(approval);
     planReviews_.render();
+    userQuestions_.render();
     QString status = lastError_;
     if (status.isEmpty() && admitting && admitting->preparingBudget)
         status = tr("正在检查上下文预算，必要时压缩较早的问答…");
@@ -884,11 +906,14 @@ void SessionController::submit(const QString& text, const QString& path, bool up
     };
     if (submissionId.isEmpty() || stopping_ || !open_ || !historyReady_ || text.trimmed().isEmpty() ||
         runs_.contains(before) || admitting_.contains(before) || goalAgent_.busyFor(before) || schedules_.busyFor(before) ||
-        planReviews_.busyFor(before)) return reject();
+        planReviews_.busyFor(before) || userQuestions_.busyFor(before) || userQuestions_.waitingFor(before)) return reject();
     const bool reviewedPlan = agentMode && presetId == reviewedPlanPreset;
+    const bool question = agentMode && presetId == userQuestionPreset;
     if (reviewedPlan && (!planReviews_.available() || (!before.isEmpty() && filter_.archived)))
         return reject(tr("当前会话无法申请计划审核。"));
-    if (agentMode && !reviewedPlan && (!agent_ || agentLifetime_.isCancellationRequested())) {
+    if (question && (!userQuestions_.available() || (!before.isEmpty() && filter_.archived)))
+        return reject(tr("当前会话无法开始 Agent 提问。"));
+    if (agentMode && !reviewedPlan && !question && (!agent_ || agentLifetime_.isCancellationRequested())) {
         return reject(tr("Agent 当前不可用。请选择直接问答或重新启用插件。"));
     }
     if (agentMode && isSkillFamily(presetId) && (!ports::isSkillPreset(presetId) || !presets_->offers(presetId))) {
@@ -913,7 +938,7 @@ void SessionController::submit(const QString& text, const QString& path, bool up
     const bool withMaterial = withExcerpt || withFile || withAttachment;
     if ((withExcerpt && withFile) || (withAttachment && (withExcerpt || withFile))) return reject(tr("每次可选择一个文件或一段历史回答"));
     const bool workspaceSearch = agentMode && presetId == ports::workspaceSearchPreset;
-    const bool acceptsMaterials = !agentMode || (!reviewedPlan && !workspaceSearch && presets_->acceptsMaterials(presetId));
+    const bool acceptsMaterials = !agentMode || (!reviewedPlan && !question && !workspaceSearch && presets_->acceptsMaterials(presetId));
     if (!acceptsMaterials && withMaterial) return reject(tr("此预设只接收文字，所选资料仍留在草稿中"));
     if (usesEndpoint(settings_) && withMaterial && !upload) return reject(tr("请确认本轮材料的发送范围"));
     auto run = std::make_shared<Run>();
@@ -934,7 +959,7 @@ void SessionController::submit(const QString& text, const QString& path, bool up
     run->file = file;
     if (page_) {
         const auto directories = page_->submittedDirectories(before, submissionId);
-        if (reviewedPlan && !directories.isEmpty()) return reject(tr("计划审核只接收文字，目录引用仍留在草稿中。"));
+        if ((reviewedPlan || question) && !directories.isEmpty()) return reject(tr("此预设只接收文字，目录引用仍留在草稿中。"));
         const auto owner = before.isEmpty() ? run->input.workspaceId : selectedWorkspaceId_;
         QSet<QString> paths;
         for (const auto& dir : directories) {
@@ -950,7 +975,7 @@ void SessionController::submit(const QString& text, const QString& path, bool up
         }
     }
     const auto review = page_ ? page_->submittedReview(before, submissionId) : ui::WorkspaceReviewScope{};
-    if (!reviewedPlan && !review.workspace.isEmpty()) {
+    if (!reviewedPlan && !question && !review.workspace.isEmpty()) {
         run->review = fileReview_.request(review);
         run->input.reviewFiles = true;
     }
@@ -964,6 +989,11 @@ void SessionController::submit(const QString& text, const QString& path, bool up
         run->planReviewWorkspace = before.isEmpty() ? run->input.workspaceId : selectedWorkspaceId_;
         run->planReviewGeneration = planReviews_.generation();
         run->planReviewLifetime = planReviews_.lifetime();
+    }
+    if (question) {
+        run->questionWorkspace = before.isEmpty() ? run->input.workspaceId : selectedWorkspaceId_;
+        run->questionGeneration = userQuestions_.generation();
+        run->questionLifetime = userQuestions_.lifetime();
     }
     if (workspaceSearch) {
         run->searchScope = page_ ? page_->submittedSearch(before, submissionId) : ports::WorkspaceSearchScope{};
@@ -1037,16 +1067,22 @@ void SessionController::submit(const QString& text, const QString& path, bool up
 void SessionController::retry(const QString& taskId)
 {
     if (!open_ || !historyReady_ || stopping_ || runs_.contains(selected_) || admitting_.contains(selected_) ||
-        goalAgent_.busyFor(selected_) || planReviews_.busyFor(selected_)) return;
+        goalAgent_.busyFor(selected_) || planReviews_.busyFor(selected_) || userQuestions_.busyFor(selected_) ||
+        userQuestions_.waitingFor(selected_)) return;
     auto existing = std::find_if(turns_.crbegin(), turns_.crend(), [&](const auto& t) { return t.taskId == taskId; });
     if (existing == turns_.crend() || existing->status == "completed" || existing->mode == "goal") return;
     const auto original = *existing;
     if (original.presetId == ports::workspaceSearchPreset) return;
     const bool reviewedPlan = original.presetId == reviewedPlanPreset;
+    const bool question = original.presetId == userQuestionPreset;
     if (reviewedPlan && (!planReviews_.available() || filter_.archived)) {
         showError(tr("当前会话无法申请计划审核。")); return;
     }
-    if (original.mode == "agent" && !reviewedPlan && (!agent_ || agentLifetime_.isCancellationRequested())) {
+    if (question && (!userQuestions_.available() || filter_.archived || original.provider != settings_.provider ||
+        original.model != settings_.model || (usesEndpoint(settings_) && original.endpoint != settings_.endpoint))) {
+        showError(tr("请启用询问服务并切回原模型后重试。")); return;
+    }
+    if (original.mode == "agent" && !reviewedPlan && !question && (!agent_ || agentLifetime_.isCancellationRequested())) {
         showError(tr("重试此任务需要 Agent 和 Harness")); return;
     }
     if (isSkillFamily(original.presetId) && (!ports::isSkillPreset(original.presetId) || !presets_->offers(original.presetId))) {
@@ -1068,12 +1104,17 @@ void SessionController::retry(const QString& taskId)
         run->input.image = original.image;
     }
     run->presetId = original.presetId;
-    run->acceptsMaterials = original.mode != "agent" || (!reviewedPlan && presets_->acceptsMaterials(original.presetId));
+    run->acceptsMaterials = original.mode != "agent" || (!reviewedPlan && !question && presets_->acceptsMaterials(original.presetId));
     run->input.presetId = original.presetId;
     if (reviewedPlan) {
         run->planReviewWorkspace = selectedWorkspaceId_;
         run->planReviewGeneration = planReviews_.generation();
         run->planReviewLifetime = planReviews_.lifetime();
+    }
+    if (question) {
+        run->questionWorkspace = selectedWorkspaceId_;
+        run->questionGeneration = userQuestions_.generation();
+        run->questionLifetime = userQuestions_.lifetime();
     }
     if (original.presetId == "skill-routing") {
         run->routing = presets_->routing(presets_->choices());
@@ -1082,7 +1123,7 @@ void SessionController::retry(const QString& taskId)
     if (usesEndpoint(run->settings) || original.presetId == "skill-routing") {
         QStringList files;
         for (const auto& m : original.materials) files << m.name;
-        auto scopeText = usesOnlyCurrentText(original.presetId)
+        auto scopeText = question || usesOnlyCurrentText(original.presetId)
             ? tr("将原问题的本轮文字重新发送至 %1？").arg(original.endpoint)
             : tr("重发原问题及已选快照到 %1？\n%2").arg(original.endpoint, files.join(", "));
         if (original.image) scopeText = tr("将原问题和保存的图片重新发送给 %1？\n%2\n图片：%3")
@@ -1109,7 +1150,10 @@ void SessionController::admit(std::shared_ptr<Run> run, const QString& path, boo
     const QString before = run->input.conversationId;
     if (run->presetId == reviewedPlanPreset && !planReviews_.current(run->planReviewGeneration))
         return rejectAdmission(before, run->input.requestKey, tr("计划审核插件已变更，草稿已保留。"));
-    if (goalAgent_.busyFor(before) || schedules_.busyFor(before) || planReviews_.busyFor(before) || !historyAttachmentAdmissionCurrent(*run)) {
+    if (run->presetId == userQuestionPreset && !userQuestions_.current(run->questionGeneration))
+        return rejectAdmission(before, run->input.requestKey, tr("询问插件已变更，草稿已保留。"));
+    if (goalAgent_.busyFor(before) || schedules_.busyFor(before) || planReviews_.busyFor(before) ||
+        userQuestions_.busyFor(before) || userQuestions_.waitingFor(before) || !historyAttachmentAdmissionCurrent(*run)) {
         if (page_ && retryTask.isEmpty()) page_->rejectSend(before, run->input.requestKey);
         return;
     }
@@ -1329,11 +1373,18 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
         return rejectAdmission(before, run->input.requestKey, tr("来源或本轮发送许可已失效，草稿已保留。"));
     lane_.post([this, run, before, path, upload, retryTask, scope = run->originFilter.workspace, archived = run->originFilter.archived](HistoryLane::Storage& db) {
         const bool reviewedPlan = run->presetId == reviewedPlanPreset;
+        const bool question = run->presetId == userQuestionPreset;
         if (reviewedPlan) {
             const auto owner = before.isEmpty() ? std::optional<HistoryConversation>{} : db->conversation(before);
             if (run->stop.token().isCancellationRequested() || run->planReviewLifetime.isCancellationRequested() ||
                 (!before.isEmpty() && (!owner || owner->archived || owner->workspaceId != run->planReviewWorkspace)))
                 throw std::runtime_error("计划审核的会话范围已变更，草稿已保留。");
+        }
+        if (question) {
+            const auto owner = before.isEmpty() ? std::optional<HistoryConversation>{} : db->conversation(before);
+            if (run->stop.token().isCancellationRequested() || run->questionLifetime.isCancellationRequested() ||
+                (!before.isEmpty() && (!owner || owner->archived || owner->workspaceId != run->questionWorkspace)))
+                throw std::runtime_error("询问的会话范围已变更，草稿已保留。");
         }
         if (!run->directories.isEmpty()) {
             const auto& directory = run->directories.first();
@@ -1377,11 +1428,12 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
             run->input.image = std::move(saved);
         }
         const auto approvedImage = run->input.image ? run->input.image->sha256 : QByteArray{};
-        const std::function<bool()> cancelled = reviewedPlan || run->preparingBudget || !run->directories.isEmpty() || run->historyImage || run->readExcerpt
+        const std::function<bool()> cancelled = reviewedPlan || question || run->preparingBudget || !run->directories.isEmpty() || run->historyImage || run->readExcerpt
             ? std::function<bool()>{[token = run->stop.token(), directories = run->directoryScope,
-                                    artifact = run->readArtifactLifetime, planReview = run->planReviewLifetime] {
+                                    artifact = run->readArtifactLifetime, planReview = run->planReviewLifetime,
+                                    questionBinding = run->questionLifetime] {
                 return token.isCancellationRequested() || directories.isCancellationRequested() ||
-                    artifact.isCancellationRequested() || planReview.isCancellationRequested();
+                    artifact.isCancellationRequested() || planReview.isCancellationRequested() || questionBinding.isCancellationRequested();
             }}
             : std::function<bool()>{};
         run->admission = retryTask.isEmpty() ? db->submit(run->input, run->summaryUpdate, cancelled)
@@ -1389,6 +1441,17 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
         if (reviewedPlan)
             run->planReviewScope = ports::PlanReviewScope{db->reminderScope(), run->admission.conversationId,
                                                          run->planReviewWorkspace, run->admission.runId};
+        if (question && !run->admission.replayed) {
+            const ports::UserQuestionScope owner{db->reminderScope(), run->admission.conversationId,
+                                                 run->questionWorkspace, run->admission.runId};
+            auto baseline = UserQuestionConnection::freeze(run->previous, run->input.prompt);
+            if (!db->openUserQuestion(run->admission, owner, baseline)) {
+                db->finish(run->admission.runId, run->admission.attemptId, HistoryOutcome::Failed, tr("无法保存获准的询问请求。"));
+                throw std::runtime_error("无法保存获准的询问请求，草稿已保留。");
+            }
+            run->questionRecord = HistoryUserQuestion{owner, run->admission, run->input.provider, run->input.model,
+                                                      run->input.endpoint, std::move(baseline), {}, HistoryUserQuestionState::Running};
+        }
         auto history = db->turns(run->admission.conversationId, HistoryTurnScope::OrdinaryContext);
         if (run->presetId == "material-workflow") {
             run->workflow.taskId = run->admission.taskId;
@@ -1427,6 +1490,12 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
                 return;
             }
             publishRunDiagnostic(run->admission);
+            if (run->questionRecord) {
+                if (follow) load(run->admission.conversationId);
+                else load(selected_);
+                userQuestions_.start(std::move(*run->questionRecord), run->questionGeneration, run->stop.token());
+                return;
+            }
             if (!stale && run->input.allowAutomaticTitle && run->titlePolicyGeneration == titlePolicyGeneration_ && !stopping_)
                 titleJobs_.insert(run->admission.conversationId, TitleJob{run->input.workspaceId, {}});
             runs_.insert(run->admission.conversationId, run);
@@ -1569,7 +1638,8 @@ bool SessionController::startScheduledWorkflow(const HistoryScheduledWorkflowAdm
 {
     const auto& id = launch.admission.conversationId;
     if (stopping_ || !schedules_.available(recurring) || launch.admission.replayed || launch.input.materials.size() != 1 ||
-        runs_.contains(id) || admitting_.contains(id) || goalAgent_.busyFor(id) || planReviews_.busyFor(id)) return false;
+        runs_.contains(id) || admitting_.contains(id) || goalAgent_.busyFor(id) || planReviews_.busyFor(id) ||
+        userQuestions_.busyFor(id) || userQuestions_.waitingFor(id)) return false;
     auto run = std::make_shared<Run>();
     run->admission = launch.admission;
     run->input = launch.input;
@@ -1777,9 +1847,22 @@ bool SessionController::workspaceSearchCurrent(const Run& run) const
     });
 }
 
+void SessionController::revokeQuestionScope(const QString& conversation, const QString& workspace)
+{
+    for (const auto& run : admitting_) {
+        if (run->presetId == userQuestionPreset &&
+            ((!conversation.isEmpty() && run->input.conversationId == conversation) ||
+             (!workspace.isEmpty() && run->questionWorkspace == workspace)))
+            run->stop.requestCancel();
+    }
+    if (!conversation.isEmpty()) userQuestions_.stopFor(conversation);
+    if (!workspace.isEmpty()) userQuestions_.stopForWorkspace(workspace);
+}
+
 void SessionController::cancelSelected()
 {
     planReviews_.cancelFor(selected_);
+    userQuestions_.stopFor(selected_);
     goalAgent_.revoke(selected_);
     if (const auto pending = admitting_.value(selected_)) pending->stop.requestCancel();
     auto run = runs_.value(selected_);
@@ -1939,7 +2022,7 @@ void SessionController::poll()
         if (run->review && run->stop.token().isCancellationRequested()) run->review->stop.requestCancel();
         if (!run->settling && run->pending && run->pending->isReady()) finish(run);
     }
-    if (stopping_ && !closingLane_ && runs_.isEmpty() && admitting_.isEmpty() && !files_.busy() && !fileSearch_.busy() && !fileMedia_.busy() && !reminders_.busy() && !summaries_.busy() && !goalAgent_.busy() && !planReviews_.busy() && !schedules_.busy()) {
+    if (stopping_ && !closingLane_ && runs_.isEmpty() && admitting_.isEmpty() && !files_.busy() && !fileSearch_.busy() && !fileMedia_.busy() && !reminders_.busy() && !summaries_.busy() && !goalAgent_.busy() && !planReviews_.busy() && !userQuestions_.busy() && !schedules_.busy()) {
         closingLane_ = true;
         model_->shutdown().thenOn(scheduler_, [this](const pr::Result<void>& modelResult) {
             if (!modelResult.hasValue()) { stopped_.reject(modelResult.error()); return; }
@@ -1960,6 +2043,7 @@ ports::Task SessionController::stop()
     cancelDirectoryCandidates();
     goalAgent_.detach();
     planReviews_.detach();
+    userQuestions_.detach();
     reminders_.stop();
     schedules_.stop();
     if (page_) {

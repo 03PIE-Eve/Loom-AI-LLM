@@ -392,6 +392,44 @@ CREATE TRIGGER IF NOT EXISTS expire_plan_review_on_run_v1
     END;
 )sql";
 
+constexpr const char* UserQuestionSchema = R"sql(
+CREATE TABLE IF NOT EXISTS user_question_runs_v1(
+    run TEXT PRIMARY KEY NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    history_id TEXT NOT NULL, workspace TEXT NOT NULL,
+    baseline BLOB NOT NULL CHECK(typeof(baseline)='blob' AND length(baseline) BETWEEN 1 AND 8388608),
+    baseline_digest BLOB NOT NULL CHECK(typeof(baseline_digest)='blob' AND length(baseline_digest)=64),
+    state TEXT NOT NULL CHECK(state IN ('pending','answered','running','completed','cancelled','failed','interrupted','expired')))
+    WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS user_question_batches_v1(
+    run TEXT NOT NULL REFERENCES user_question_runs_v1(run) ON DELETE CASCADE,
+    sequence INTEGER NOT NULL CHECK(sequence BETWEEN 1 AND 15),
+    call_id TEXT NOT NULL,
+    questions BLOB NOT NULL CHECK(typeof(questions)='blob' AND length(questions) BETWEEN 1 AND 524288),
+    batch_digest BLOB NOT NULL CHECK(typeof(batch_digest)='blob' AND length(batch_digest)=64),
+    assistant_text TEXT NOT NULL CHECK(length(CAST(assistant_text AS BLOB))<=524288),
+    tool_call BLOB NOT NULL CHECK(typeof(tool_call)='blob' AND length(tool_call) BETWEEN 1 AND 524288),
+    wire_digest BLOB NOT NULL CHECK(typeof(wire_digest)='blob' AND length(wire_digest)=64),
+    submission BLOB CHECK(typeof(submission)='null' OR (typeof(submission)='blob' AND length(submission) BETWEEN 1 AND 524288)),
+    submission_digest BLOB CHECK(typeof(submission_digest)='null' OR
+        (typeof(submission_digest)='blob' AND length(submission_digest)=64)),
+    CHECK((submission IS NULL)=(submission_digest IS NULL)),
+    PRIMARY KEY(run,sequence), UNIQUE(run,call_id)) WITHOUT ROWID;
+CREATE UNIQUE INDEX IF NOT EXISTS one_active_or_question_run_v1 ON runs(conversation)
+    WHERE status IN ('running','cancelling','awaiting_input');
+CREATE TRIGGER IF NOT EXISTS expire_user_question_on_conversation_scope_v1
+    AFTER UPDATE OF workspace,archived ON conversations
+    WHEN NEW.workspace IS NOT OLD.workspace OR NEW.archived IS NOT OLD.archived
+    BEGIN
+        INSERT INTO events(run,kind,text) SELECT r.id,'interrupted',''
+            FROM runs r JOIN user_question_runs_v1 q ON q.run=r.id
+            WHERE r.conversation=NEW.id AND q.state IN ('pending','answered','running');
+        UPDATE runs SET status='interrupted'
+            WHERE conversation=NEW.id AND id IN (SELECT run FROM user_question_runs_v1 WHERE state IN ('pending','answered','running'));
+        UPDATE user_question_runs_v1 SET state='expired'
+            WHERE state IN ('pending','answered','running') AND run IN (SELECT id FROM runs WHERE conversation=NEW.id);
+    END;
+)sql";
+
 // A title job is scoped to this open history and never restarts after reopening it.
 // Invalidate even an explicit rename to the unchanged fallback, and workspace removal via ON DELETE SET NULL.
 constexpr const char* PendingTitleSchema = R"sql(
@@ -666,6 +704,9 @@ HistoryAdmission createRun(sqlite3* db, const QString& conversation, const QStri
     Statement session(db, "SELECT archived FROM conversations WHERE id=?");
     session.bind(1, conversation);
     require(session.next() && !session.number(0), "Restore the archived conversation before submitting work");
+    Statement awaiting(db, "SELECT 1 FROM runs WHERE conversation=? AND status='awaiting_input'");
+    awaiting.bind(1, conversation);
+    require(!awaiting.next(), "Answer or cancel the pending user question before submitting work");
     const HistoryAdmission entry{taskId, newId(), newId(), false, conversation, newId()};
     Statement run(db, "INSERT INTO runs(id,task,conversation,attempt,status) VALUES(?,?,?,?,'running')");
     run.bind(1, entry.runId);
@@ -788,10 +829,12 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
     execute(db, WorkspaceReadArtifactSchema);
     execute(db, RunDiagnosticCodeSchema);
     execute(db, PlanReviewSchema);
+    execute(db, UserQuestionSchema);
     execute(db, PendingTitleSchema);
     execute(db, "INSERT INTO events(run,kind,text) SELECT id,'interrupted','' FROM runs"
                 " WHERE status IN ('running','cancelling');"
                 "UPDATE runs SET status='interrupted' WHERE status IN ('running','cancelling');"
+                "UPDATE user_question_runs_v1 SET state='interrupted' WHERE state='running';"
                 "UPDATE conversation_goals SET status='paused',detail='interrupted',active_run=NULL"
                 " WHERE status IN ('ready','running');");
     transaction.commit();
@@ -930,7 +973,7 @@ bool scheduledMaterialNameValid(const QString& name)
 bool scheduledConversationIdle(sqlite3* db, const QString& conversation)
 {
     Statement eligible(db, R"sql(SELECT 1 FROM conversations c WHERE c.id=? AND c.archived=0
-        AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.conversation=c.id AND r.status IN ('running','cancelling')))sql");
+        AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.conversation=c.id AND r.status IN ('running','cancelling','awaiting_input')))sql");
     eligible.bind(1, conversation);
     return eligible.next();
 }
@@ -1843,7 +1886,7 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
     Transaction transaction(db);
     Statement source(db, R"sql(SELECT r.conversation,r.rowid,c.title,t.preset,c.workspace FROM runs r
         JOIN conversations c ON c.id=r.conversation JOIN tasks t ON t.id=r.task WHERE r.id=? AND r.status='completed'
-        AND (t.preset<>'plan-review' OR r.text<>''))sql");
+        AND (t.preset NOT IN ('plan-review','user-question') OR r.text<>''))sql");
     source.bind(1, completedRunId);
     require(source.next(), "A branch requires a completed turn");
     const auto sourceId = source.string(0);
@@ -1858,6 +1901,7 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
 
     Statement prefix(db, R"sql(SELECT r.id,r.task FROM runs r JOIN tasks t ON t.id=r.task
         WHERE r.conversation=? AND r.rowid<=? AND (t.preset<>'plan-review' OR r.status<>'completed' OR r.text<>'')
+        AND (t.preset<>'user-question' OR (r.status='completed' AND r.text<>''))
         ORDER BY r.rowid)sql");
     prefix.bind(1, sourceId);
     prefix.bind(2, through);
@@ -1940,7 +1984,8 @@ std::optional<QVector<ContextSummaryTurn>> contextTextTurns(const QVector<Histor
     }
     QVector<ContextSummaryTurn> turns;
     for (const auto& turn : history) {
-        if (turn.status != "completed" || turn.mode == "goal" || (turn.presetId == "plan-review" && turn.text.isEmpty())) continue;
+        if (turn.status != "completed" || turn.mode == "goal" ||
+            ((turn.presetId == "plan-review" || turn.presetId == "user-question") && turn.text.isEmpty())) continue;
         if (turn.mode != "direct" || turn.provider != input.provider || turn.model != input.model ||
             turn.endpoint != input.endpoint ||
             (!allowAttachedHistoryText && (turn.image || !turn.materials.isEmpty())) ||
@@ -2093,9 +2138,48 @@ bool validModelUsage(const ModelUsage& usage)
            (usage.reportedCalls > 0 || usage.totalTokens == 0);
 }
 
+ModelUsage accumulatedUsage(sqlite3* db, const QString& run, const ModelUsage& additional = {})
+{
+    require(validModelUsage(additional), "Invalid model usage totals");
+    Statement prior(db, "SELECT calls,reported,input_tokens,output_tokens,total_tokens FROM run_usage WHERE run=?");
+    prior.bind(1, run);
+    if (!prior.next()) return additional;
+    const auto add = [&](int column, qint64 amount) {
+        const auto saved = prior.number(column);
+        require(saved >= 0 && saved <= std::numeric_limits<qint64>::max() - amount, "Invalid accumulated model usage");
+        return saved + amount;
+    };
+    const ModelUsage usage{{add(2, additional.inputTokens), add(3, additional.outputTokens), add(4, additional.totalTokens)},
+        add(0, additional.completedCalls), add(1, additional.reportedCalls)};
+    require(validModelUsage(usage), "Invalid accumulated model usage");
+    return usage;
+}
+
+void writeRunUsage(sqlite3* db, const QString& run, const ModelUsage& usage, bool publish)
+{
+    require(validModelUsage(usage), "Invalid model usage totals");
+    if (!usage.completedCalls) return;
+    Statement statement(db, R"sql(INSERT INTO run_usage(run,calls,reported,input_tokens,output_tokens,total_tokens)
+        VALUES(?,?,?,?,?,?) ON CONFLICT(run) DO UPDATE SET calls=excluded.calls,reported=excluded.reported,
+        input_tokens=excluded.input_tokens,output_tokens=excluded.output_tokens,total_tokens=excluded.total_tokens)sql");
+    statement.bind(1, run);
+    statement.bind(2, usage.completedCalls);
+    statement.bind(3, usage.reportedCalls);
+    statement.bind(4, usage.inputTokens);
+    statement.bind(5, usage.outputTokens);
+    statement.bind(6, usage.totalTokens);
+    statement.next();
+    if (publish) {
+        const QJsonObject summary{{"completedCalls", usage.completedCalls}, {"reportedCalls", usage.reportedCalls},
+                                  {"inputTokens", usage.inputTokens}, {"outputTokens", usage.outputTokens},
+                                  {"totalTokens", usage.totalTokens}};
+        storeEvent(db, run, QStringLiteral("model_usage"), QString::fromUtf8(QJsonDocument(summary).toJson(QJsonDocument::Compact)));
+    }
+}
+
 bool finishRun(sqlite3* db, bool goalRound, const QString& runId, const QString& attemptId, HistoryOutcome outcome,
                const QString& text, const QStringList& references, const ModelUsage& usage, const QString& reviewMetadata,
-               const QString& searchMetadata = {}, bool planReviewPreparation = false)
+               const QString& searchMetadata = {}, bool planReviewPreparation = false, bool userQuestion = false)
 {
     const bool cancelled = outcome == HistoryOutcome::Cancelled;
     const auto status = cancelled ? QStringLiteral("cancelled") :
@@ -2103,7 +2187,9 @@ bool finishRun(sqlite3* db, bool goalRound, const QString& runId, const QString&
     Statement update(db, "UPDATE runs SET status=?1,text=?2 WHERE id=?3 AND attempt=?4"
                          " AND (status='running' OR (status='cancelling' AND ?5))"
                          " AND ((SELECT mode FROM tasks WHERE id=runs.task)='goal')=?6"
-                         " AND (?1<>'completed' OR ((SELECT preset FROM tasks WHERE id=runs.task)='plan-review')=?7)");
+                         " AND (?1<>'completed' OR ((SELECT preset FROM tasks WHERE id=runs.task)='plan-review')=?7)"
+                         " AND (?8 OR (NOT EXISTS(SELECT 1 FROM user_question_runs_v1 q WHERE q.run=runs.id)"
+                         " AND (?1<>'completed' OR (SELECT preset FROM tasks WHERE id=runs.task)<>'user-question')))");
     update.bind(1, status);
     update.bind(2, text);
     update.bind(3, runId);
@@ -2111,6 +2197,7 @@ bool finishRun(sqlite3* db, bool goalRound, const QString& runId, const QString&
     update.bind(5, qint64(cancelled));
     update.bind(6, qint64(goalRound));
     update.bind(7, qint64(planReviewPreparation));
+    update.bind(8, qint64(userQuestion));
     update.next();
     if (sqlite3_changes(db) == 0) return false;
     Statement review(db, "SELECT 1 FROM events WHERE run=? AND update_id IS NULL AND kind='workspace_review_requested'");
@@ -2130,22 +2217,7 @@ bool finishRun(sqlite3* db, bool goalRound, const QString& runId, const QString&
                 "Workspace search metadata requires a completed search run");
         storeEvent(db, runId, QStringLiteral("workspace_search_result"), searchMetadata);
     }
-    require(validModelUsage(usage), "Invalid model usage totals");
-    if (usage.completedCalls) {
-        Statement statement(db, "INSERT INTO run_usage(run,calls,reported,input_tokens,output_tokens,total_tokens)"
-                                " VALUES(?,?,?,?,?,?)");
-        statement.bind(1, runId);
-        statement.bind(2, usage.completedCalls);
-        statement.bind(3, usage.reportedCalls);
-        statement.bind(4, usage.inputTokens);
-        statement.bind(5, usage.outputTokens);
-        statement.bind(6, usage.totalTokens);
-        statement.next();
-        const QJsonObject summary{{"completedCalls", usage.completedCalls}, {"reportedCalls", usage.reportedCalls},
-                                  {"inputTokens", usage.inputTokens}, {"outputTokens", usage.outputTokens},
-                                  {"totalTokens", usage.totalTokens}};
-        storeEvent(db, runId, QStringLiteral("model_usage"), QString::fromUtf8(QJsonDocument(summary).toJson(QJsonDocument::Compact)));
-    }
+    writeRunUsage(db, runId, usage, true);
     require(outcome == HistoryOutcome::Completed || references.isEmpty(), "Only a completed report carries references");
     QSet<QString> recorded;
     for (const auto& id : references) {
@@ -2198,6 +2270,213 @@ std::optional<HistoryPlanReview> readPlanReview(sqlite3* db, const QString& hist
     const auto expected = ports::planReviewDigest(result.draft);
     if (expected.isEmpty() || result.digest != expected) return {};
     return result;
+}
+
+constexpr int maxQuestionSequences = 15;
+constexpr int maxQuestionBytes = 512 * 1024;
+constexpr int maxQuestionBaselineBytes = 8 * 1024 * 1024;
+using QuestionState = HistoryUserQuestionState;
+
+bool validQuestionBaseline(const QJsonArray& baseline)
+{
+    if (baseline.isEmpty()) return false;
+    for (const auto& entry : baseline) {
+        const auto message = entry.toObject();
+        const auto role = message.value("role").toString();
+        const auto content = message.value("content");
+        if (message.size() != 2 || (role != "user" && role != "assistant") ||
+            !content.isString() || !content.toString().isValidUtf16()) return false;
+    }
+    return baseline.last().toObject().value("role").toString() == "user" &&
+        !baseline.last().toObject().value("content").toString().trimmed().isEmpty();
+}
+
+QByteArray questionBaselineDigest(const ports::UserQuestionScope& scope, const QString& provider, const QString& model,
+                                  const QString& endpoint, const QJsonArray& baseline)
+{
+    return digest(QJsonDocument(QJsonArray{QStringLiteral("loom.ai.question-baseline/v1"),
+        scope.historyId, scope.conversationId, scope.workspaceId, scope.runId, provider, model, endpoint, baseline})
+                      .toJson(QJsonDocument::Compact));
+}
+
+QByteArray encodeQuestionBatch(const ports::UserQuestionBatch& batch)
+{
+    QJsonArray questions;
+    for (const auto& question : batch.questions) {
+        QJsonArray options;
+        for (const auto& option : question.options)
+            options.append(QJsonArray{option.id, option.label, option.description, option.recommended});
+        questions.append(QJsonArray{question.id, question.prompt, question.header, question.multiSelect, options});
+    }
+    return QJsonDocument(questions).toJson(QJsonDocument::Compact);
+}
+
+QByteArray encodeQuestionSubmission(const ports::UserQuestionSubmission& submission)
+{
+    QJsonArray answers;
+    for (const auto& answer : submission.answers)
+        answers.append(QJsonArray{answer.questionId, QJsonArray::fromStringList(answer.optionIds), answer.customText, answer.skipped});
+    return QJsonDocument(answers).toJson(QJsonDocument::Compact);
+}
+
+bool validQuestionWire(const ports::UserQuestionBatch& batch, const HistoryUserQuestionWire& wire)
+{
+    const auto function = wire.toolCall.value("function").toObject();
+    return wire.assistantText.isValidUtf16() && wire.assistantText.toUtf8().size() <= maxQuestionBytes &&
+        wire.toolCall.value("id").toString() == batch.modelCallId && wire.toolCall.value("type").toString() == "function" &&
+        function.value("name").toString() == QLatin1String(ports::userQuestionToolName) &&
+        function.value("arguments").isString();
+}
+
+QByteArray questionWireDigest(const QByteArray& batchDigest, const HistoryUserQuestionWire& wire)
+{
+    return digest(QJsonDocument(QJsonArray{QStringLiteral("loom.ai.question-wire/v1"),
+        QString::fromLatin1(batchDigest), wire.assistantText, wire.toolCall}).toJson(QJsonDocument::Compact));
+}
+
+std::optional<HistoryUserQuestionExchange> readQuestionExchange(const Statement& row, const ports::UserQuestionScope& scope)
+{
+    const auto sequence = row.number(0);
+    if (sequence < 1 || sequence > maxQuestionSequences) return {};
+    HistoryUserQuestionExchange result{{scope, int(sequence), row.string(1), {}},
+        {row.string(4), QJsonDocument::fromJson(row.bytes(5)).object()}, {}};
+    const auto encodedBatch = row.bytes(2);
+    for (const auto& item : QJsonDocument::fromJson(encodedBatch).array()) {
+        const auto fields = item.toArray();
+        if (fields.size() != 5) return {};
+        ports::UserQuestion question{fields.at(0).toString(), fields.at(1).toString(), fields.at(2).toString(),
+            {}, fields.at(3).toBool()};
+        for (const auto& entry : fields.at(4).toArray()) {
+            const auto option = entry.toArray();
+            if (option.size() != 4) return {};
+            question.options.append({option.at(0).toString(), option.at(1).toString(), option.at(2).toString(),
+                                    option.at(3).toBool()});
+        }
+        result.batch.questions.append(std::move(question));
+    }
+    const auto batchDigest = ports::userQuestionDigest(result.batch);
+    if (batchDigest.isEmpty() || batchDigest != row.bytes(3) || encodeQuestionBatch(result.batch) != encodedBatch ||
+        !validQuestionWire(result.batch, result.wire) ||
+        QJsonDocument(result.wire.toolCall).toJson(QJsonDocument::Compact) != row.bytes(5) ||
+        questionWireDigest(batchDigest, result.wire) != row.bytes(8)) return {};
+
+    const auto encodedAnswer = row.bytes(6);
+    if (!encodedAnswer.isEmpty()) {
+        ports::UserQuestionSubmission submission{batchDigest, {}};
+        for (const auto& item : QJsonDocument::fromJson(encodedAnswer).array()) {
+            const auto fields = item.toArray();
+            if (fields.size() != 4) return {};
+            QStringList choices;
+            for (const auto& id : fields.at(1).toArray()) choices.append(id.toString());
+            submission.answers.append({fields.at(0).toString(), std::move(choices),
+                                       fields.at(2).toString(), fields.at(3).toBool()});
+        }
+        const auto answerDigest = ports::userQuestionSubmissionDigest(result.batch, submission);
+        if (answerDigest.isEmpty() || answerDigest != row.bytes(7) || encodeQuestionSubmission(submission) != encodedAnswer)
+            return {};
+        result.submission = std::move(submission);
+    } else if (!row.bytes(7).isEmpty()) return {};
+    return result;
+}
+
+std::optional<HistoryUserQuestion> readQuestionRecord(sqlite3* db, const Statement& row, const QString& history,
+                                                     const QString& conversation, const QString& workspace)
+{
+    static const QHash<QString, QuestionState> states{{"pending", QuestionState::Pending}, {"answered", QuestionState::Answered},
+        {"running", QuestionState::Running}, {"completed", QuestionState::Completed}, {"cancelled", QuestionState::Cancelled},
+        {"failed", QuestionState::Failed}, {"interrupted", QuestionState::Interrupted}, {"expired", QuestionState::Expired}};
+    const auto state = states.constFind(row.string(6));
+    if (state == states.cend()) return {};
+    const auto baseline = QJsonDocument::fromJson(row.bytes(7)).array();
+    if (!validQuestionBaseline(baseline) || QJsonDocument(baseline).toJson(QJsonDocument::Compact) != row.bytes(7) ||
+        baseline.last().toObject().value("content").toString() != row.string(8)) return {};
+    const auto status = row.string(9);
+    const bool waiting = *state == QuestionState::Pending || *state == QuestionState::Answered;
+    if ((waiting && status != "awaiting_input") ||
+        (*state == QuestionState::Running && status != "running" && status != "cancelling") ||
+        ((*state == QuestionState::Expired || *state == QuestionState::Interrupted) && status != "interrupted") ||
+        (*state == QuestionState::Completed && status != "completed") ||
+        (*state == QuestionState::Cancelled && status != "cancelled") ||
+        (*state == QuestionState::Failed && status != "failed")) return {};
+
+    const auto run = row.string(0);
+    HistoryUserQuestion result{{history, conversation, workspace, run},
+        {row.string(1), run, row.string(2), false, conversation, row.string(10)}, row.string(3), row.string(4), row.string(5),
+        baseline, {}, *state};
+    if (!ports::validUserQuestionScope(result.scope) ||
+        questionBaselineDigest(result.scope, result.provider, result.model, result.endpoint, baseline) != row.bytes(11)) return {};
+    Statement exchanges(db, R"sql(SELECT sequence,call_id,questions,batch_digest,assistant_text,tool_call,submission,submission_digest,wire_digest
+        FROM user_question_batches_v1 WHERE run=? ORDER BY sequence)sql");
+    exchanges.bind(1, run);
+    while (exchanges.next()) {
+        if (exchanges.number(0) != result.exchanges.size() + 1 ||
+            (!result.exchanges.isEmpty() && !result.exchanges.last().submission)) return {};
+        auto entry = readQuestionExchange(exchanges, result.scope);
+        if (!entry) return {};
+        result.exchanges.append(std::move(*entry));
+    }
+    if (waiting && (result.exchanges.isEmpty() ||
+        (result.exchanges.last().submission.has_value() != (*state == QuestionState::Answered)))) return {};
+    if ((*state == QuestionState::Running || *state == QuestionState::Completed) &&
+        !result.exchanges.isEmpty() && !result.exchanges.last().submission) return {};
+    return result;
+}
+
+QVector<HistoryUserQuestion> readUserQuestions(sqlite3* db, const QString& history, const QString& conversation,
+    bool archived, const QString& workspace, const QString& run = {}, bool latestOnly = false)
+{
+    if (history.isEmpty() || conversation.isEmpty()) return {};
+    Statement row(db, R"sql(SELECT r.id,r.task,r.attempt,t.provider,t.model,t.endpoint,q.state,q.baseline,t.prompt,r.status,d.code,q.baseline_digest
+        FROM user_question_runs_v1 q JOIN runs r ON r.id=q.run JOIN conversations c ON c.id=r.conversation
+        JOIN tasks t ON t.id=r.task AND t.conversation=r.conversation
+        LEFT JOIN run_diagnostic_codes_v1 d ON d.run=r.id
+        WHERE c.id=?1 AND c.archived=?2 AND ifnull(c.workspace,'')=?3 AND q.workspace=?3 AND q.history_id=?4
+          AND (?5='' OR r.id=?5) AND t.mode='agent' AND t.preset='user-question' ORDER BY r.rowid DESC)sql");
+    row.bind(1, conversation);
+    row.bind(2, qint64(archived));
+    row.bind(3, workspace);
+    row.bind(4, history);
+    row.bind(5, run);
+    QVector<HistoryUserQuestion> result;
+    while (row.next()) {
+        auto entry = readQuestionRecord(db, row, history, conversation, workspace);
+        if (!entry) continue;
+        result.append(std::move(*entry));
+        if (latestOnly) break;
+    }
+    return result;
+}
+
+std::optional<HistoryUserQuestion> readActiveQuestion(sqlite3* db, const ports::UserQuestionScope& scope,
+                                                     const QString& history)
+{
+    if (scope.historyId != history || !ports::validUserQuestionScope(scope)) return {};
+    auto records = readUserQuestions(db, history, scope.conversationId, false, scope.workspaceId, scope.runId);
+    if (records.isEmpty()) return {};
+    return std::move(records.front());
+}
+
+bool moveQuestionState(sqlite3* db, const QString& run, const char* from, const char* to)
+{
+    Statement update(db, "UPDATE user_question_runs_v1 SET state=? WHERE run=? AND state=?");
+    update.bind(1, QString::fromLatin1(to));
+    update.bind(2, run);
+    update.bind(3, QString::fromLatin1(from));
+    update.next();
+    return sqlite3_changes(db) == 1;
+}
+
+bool moveQuestionRun(sqlite3* db, const QString& run, const char* from, const char* to)
+{
+    const auto status = QString::fromLatin1(to);
+    Statement update(db, "UPDATE runs SET status=? WHERE id=? AND status=?");
+    update.bind(1, status);
+    update.bind(2, run);
+    update.bind(3, QString::fromLatin1(from));
+    update.next();
+    if (sqlite3_changes(db) != 1) return false;
+    storeEvent(db, run, status, {});
+    return true;
 }
 
 struct WorkspaceReadHistorySource {
@@ -2424,6 +2703,179 @@ bool HistoryStore::finishPlanReviewDecision(const ports::PlanReviewScope& scope,
         result.next();
         if (sqlite3_changes(db) != 1) return false;
     }
+    transaction.commit();
+    return true;
+}
+
+bool HistoryStore::openUserQuestion(const HistoryAdmission& admission, const ports::UserQuestionScope& scope,
+                                    const QJsonArray& baseline)
+{
+    if (admission.replayed || !ports::validUserQuestionScope(scope) || scope.historyId != reminderScope() ||
+        scope.runId != admission.runId || scope.conversationId != admission.conversationId ||
+        !validQuestionBaseline(baseline)) return false;
+    const auto encoded = QJsonDocument(baseline).toJson(QJsonDocument::Compact);
+    if (encoded.size() > maxQuestionBaselineBytes) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    Statement owner(db, R"sql(SELECT t.prompt,t.provider,t.model,t.endpoint FROM runs r JOIN tasks t ON t.id=r.task AND t.conversation=r.conversation
+        JOIN conversations c ON c.id=r.conversation
+        WHERE r.id=?1 AND r.attempt=?2 AND r.task=?3 AND c.id=?4 AND ifnull(c.workspace,'')=?5 AND c.archived=0
+          AND r.status='running' AND t.mode='agent' AND t.preset='user-question'
+          AND EXISTS(SELECT 1 FROM admissions a WHERE a.run=r.id AND a.conversation=r.conversation)
+          AND NOT EXISTS(SELECT 1 FROM materials m WHERE m.task=t.id)
+          AND NOT EXISTS(SELECT 1 FROM task_image_snapshots_v1 i WHERE i.task=t.id)
+          AND NOT EXISTS(SELECT 1 FROM events e WHERE e.run=r.id AND e.kind='workspace_review_requested'))sql");
+    owner.bind(1, admission.runId);
+    owner.bind(2, admission.attemptId);
+    owner.bind(3, admission.taskId);
+    owner.bind(4, admission.conversationId);
+    owner.bind(5, scope.workspaceId);
+    if (!owner.next() || owner.string(0) != baseline.last().toObject().value("content").toString()) return false;
+
+    Statement add(db, R"sql(INSERT INTO user_question_runs_v1(run,history_id,workspace,baseline,baseline_digest,state)
+        VALUES(?,?,?,?,?,'running') ON CONFLICT(run) DO NOTHING)sql");
+    add.bind(1, scope.runId);
+    add.bind(2, scope.historyId);
+    add.bind(3, scope.workspaceId);
+    add.bind(4, encoded);
+    add.bind(5, questionBaselineDigest(scope, owner.string(1), owner.string(2), owner.string(3), baseline));
+    add.next();
+    if (sqlite3_changes(db) != 1) return false;
+    transaction.commit();
+    return true;
+}
+
+std::optional<HistoryUserQuestion> HistoryStore::userQuestion(const QString& conversation, bool archived,
+                                                              const QString& actualWorkspace) const
+{
+    auto questions = readUserQuestions(database_->handle, reminderScope(), conversation, archived, actualWorkspace, {}, true);
+    if (questions.isEmpty()) return {};
+    return std::move(questions.front());
+}
+
+QVector<HistoryUserQuestion> HistoryStore::userQuestions(const QString& conversation, bool archived,
+                                                        const QString& actualWorkspace) const
+{
+    return readUserQuestions(database_->handle, reminderScope(), conversation, archived, actualWorkspace);
+}
+
+bool HistoryStore::saveUserQuestionBatch(const ports::UserQuestionScope& scope, const ports::UserQuestionBatch& batch,
+                                         const HistoryUserQuestionWire& wire, const ModelUsage& usage)
+{
+    if (!ports::sameUserQuestionScope(scope, batch.scope) || !validQuestionWire(batch, wire)) return false;
+    const auto digest = ports::userQuestionDigest(batch);
+    if (digest.isEmpty() || batch.sequence > maxQuestionSequences) return false;
+    const auto questions = encodeQuestionBatch(batch);
+    const auto raw = QJsonDocument(wire.toolCall).toJson(QJsonDocument::Compact);
+    if (questions.size() > maxQuestionBytes || raw.size() > maxQuestionBytes) return false;
+
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto owner = readActiveQuestion(db, scope, reminderScope());
+    if (!owner || owner->state != QuestionState::Running || batch.sequence != owner->exchanges.size() + 1 ||
+        std::any_of(owner->exchanges.cbegin(), owner->exchanges.cend(), [&](const auto& prior) {
+            return prior.batch.modelCallId == batch.modelCallId;
+        })) return false;
+    if (!moveQuestionRun(db, scope.runId, "running", "awaiting_input") ||
+        !moveQuestionState(db, scope.runId, "running", "pending")) return false;
+
+    Statement add(db, R"sql(INSERT INTO user_question_batches_v1
+        (run,sequence,call_id,questions,batch_digest,assistant_text,tool_call,wire_digest) VALUES(?,?,?,?,?,?,?,?))sql");
+    add.bind(1, scope.runId);
+    add.bind(2, qint64(batch.sequence));
+    add.bind(3, batch.modelCallId);
+    add.bind(4, questions);
+    add.bind(5, digest);
+    add.bind(6, wire.assistantText);
+    add.bind(7, raw);
+    add.bind(8, questionWireDigest(digest, wire));
+    add.next();
+    writeRunUsage(db, scope.runId, accumulatedUsage(db, scope.runId, usage), false);
+    transaction.commit();
+    return true;
+}
+
+std::optional<HistoryUserQuestion> HistoryStore::answerUserQuestion(const ports::UserQuestionScope& scope,
+                                                                    const ports::UserQuestionSubmission& submission)
+{
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    auto owner = readActiveQuestion(db, scope, reminderScope());
+    if (!owner || (owner->state != QuestionState::Pending && owner->state != QuestionState::Answered)) return {};
+    auto& current = owner->exchanges.last();
+    const auto digest = ports::userQuestionSubmissionDigest(current.batch, submission);
+    if (digest.isEmpty()) return {};
+    if (owner->state == QuestionState::Answered) {
+        if (!current.submission || ports::userQuestionSubmissionDigest(current.batch, *current.submission) != digest) return {};
+        transaction.commit();
+        return owner;
+    }
+
+    const auto answer = encodeQuestionSubmission(submission);
+    if (answer.size() > maxQuestionBytes) return {};
+    Statement update(db, R"sql(UPDATE user_question_batches_v1 SET submission=?,submission_digest=?
+        WHERE run=? AND sequence=? AND batch_digest=? AND submission IS NULL)sql");
+    update.bind(1, answer);
+    update.bind(2, digest);
+    update.bind(3, scope.runId);
+    update.bind(4, qint64(current.batch.sequence));
+    update.bind(5, submission.batchSha256);
+    update.next();
+    if (sqlite3_changes(db) != 1 || !moveQuestionState(db, scope.runId, "pending", "answered")) return {};
+    owner->state = QuestionState::Answered;
+    current.submission = submission;
+    transaction.commit();
+    return owner;
+}
+
+std::optional<HistoryUserQuestion> HistoryStore::claimUserQuestion(const ports::UserQuestionScope& scope,
+                                                                   const QByteArray& batchDigest)
+{
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    auto owner = readActiveQuestion(db, scope, reminderScope());
+    if (!owner || owner->state != QuestionState::Answered || batchDigest.isEmpty() ||
+        batchDigest != owner->exchanges.last().submission->batchSha256) return {};
+    if (!moveQuestionState(db, scope.runId, "answered", "running") ||
+        !moveQuestionRun(db, scope.runId, "awaiting_input", "running")) return {};
+    owner->state = QuestionState::Running;
+    transaction.commit();
+    return owner;
+}
+
+bool HistoryStore::cancelUserQuestion(const ports::UserQuestionScope& scope, const QByteArray& batchDigest)
+{
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto owner = readActiveQuestion(db, scope, reminderScope());
+    if (!owner || owner->exchanges.isEmpty() || batchDigest.isEmpty() ||
+        ports::userQuestionDigest(owner->exchanges.last().batch) != batchDigest) return false;
+    if (owner->state == QuestionState::Cancelled) {
+        transaction.commit();
+        return true;
+    }
+    if (owner->state != QuestionState::Pending && owner->state != QuestionState::Answered) return false;
+    const auto from = owner->state == QuestionState::Pending ? "pending" : "answered";
+    if (!moveQuestionState(db, scope.runId, from, "cancelled") ||
+        !moveQuestionRun(db, scope.runId, "awaiting_input", "cancelled")) return false;
+    writeRunUsage(db, scope.runId, accumulatedUsage(db, scope.runId), true);
+    transaction.commit();
+    return true;
+}
+
+bool HistoryStore::finishUserQuestion(const ports::UserQuestionScope& scope, HistoryOutcome outcome,
+                                      const QString& text, const ModelUsage& usage)
+{
+    if (outcome == HistoryOutcome::Completed && (text.trimmed().isEmpty() || !text.isValidUtf16())) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto owner = readActiveQuestion(db, scope, reminderScope());
+    if (!owner || owner->state != QuestionState::Running) return false;
+    const auto total = accumulatedUsage(db, scope.runId, usage);
+    const auto next = outcome == HistoryOutcome::Completed ? "completed" :
+        outcome == HistoryOutcome::Cancelled ? "cancelled" : "failed";
+    if (!finishRun(db, false, scope.runId, owner->admission.attemptId, outcome, text, {}, total, {}, {}, false, true) ||
+        !moveQuestionState(db, scope.runId, "running", next)) return false;
     transaction.commit();
     return true;
 }
@@ -2962,7 +3414,7 @@ std::optional<ConversationDiagnostics> HistoryStore::diagnostics(const QString& 
             WHERE conversation=(SELECT id FROM scope) AND task IN (SELECT task FROM recent_runs) GROUP BY task
         )
         SELECT r.id IS NOT NULL,
-               CASE WHEN r.status IN ('running','cancelling','completed','cancelled','failed','interrupted')
+               CASE WHEN r.status IN ('running','cancelling','completed','cancelled','failed','interrupted','awaiting_input')
                     THEN r.status ELSE 'unknown' END,
                CASE WHEN t.mode IN ('direct','agent','goal') THEN t.mode ELSE 'unknown' END,
                EXISTS(SELECT 1 FROM events WHERE run=r.id AND kind='branch_origin' AND update_id IS NULL),
@@ -3060,7 +3512,8 @@ void HistoryStore::writeSummary(const HistorySummary& summary)
             && !summary.model.trimmed().isEmpty(), "Incomplete conversation summary");
     auto* db = database_->handle;
     Statement rows(db, R"sql(SELECT r.id,t.prompt,r.text FROM runs r JOIN tasks t ON t.id=r.task
-        WHERE r.conversation=? AND r.status='completed' AND t.mode<>'goal' AND (t.preset<>'plan-review' OR r.text<>'')
+        WHERE r.conversation=? AND r.status='completed' AND t.mode<>'goal'
+        AND (t.preset NOT IN ('plan-review','user-question') OR r.text<>'')
         ORDER BY r.rowid)sql");
     rows.bind(1, summary.conversationId);
     QVector<ContextSummaryTurn> prefix;
@@ -3098,7 +3551,8 @@ QVector<HistoryTurn> HistoryStore::turns(const QString& conversationId, HistoryT
         (?1 AND EXISTS(SELECT 1 FROM workspace_read_artifact_refs_v1 artifact WHERE artifact.run=r.id)),c.archived,c.workspace
         FROM runs r JOIN tasks t ON r.task=t.id JOIN conversations c ON c.id=r.conversation
         LEFT JOIN task_image_snapshots_v1 i ON i.task=t.id AND ?1
-        WHERE r.conversation=?2 AND (?1 OR (t.mode<>'goal' AND (t.preset<>'plan-review' OR (r.status='completed' AND r.text<>''))))
+        WHERE r.conversation=?2 AND (?1 OR (t.mode<>'goal' AND
+            (t.preset NOT IN ('plan-review','user-question') OR (r.status='completed' AND r.text<>''))))
         ORDER BY r.rowid)sql");
     const auto transcript = qint64(scope == HistoryTurnScope::Transcript);
     query.bind(1, transcript);

@@ -1,5 +1,6 @@
 #include "model_dispatch.hpp"
 #include "reminder_proposal_request.hpp"
+#include "user_question_model_wire.hpp"
 #include <QDateTime>
 #include <QTimeZone>
 #include "../skill_scope.hpp"
@@ -77,11 +78,21 @@ struct PreparedRead {
     bool approved = false;
 };
 
+struct UserQuestionAdmission {
+    UserQuestionScope scope;
+    QJsonArray continuation;
+    QSet<QString> previousCallIds;
+    bool invoked = false;
+    QByteArray batchDigest;
+    QString modelText;
+};
+
 struct Admission {
     ModelRequest baseline;
     QString preset;
     std::optional<GoalRoundId> goal;
     std::optional<GoalRoundReply> goalReply;
+    std::optional<UserQuestionAdmission> userQuestion;
     std::optional<ReminderProposal> reminderProposal;
     std::optional<qint64> reminderExplicitAt;
     std::shared_ptr<WorkspaceSearchAdmission> workspaceSearch;
@@ -403,6 +414,23 @@ struct ModelDispatch::State {
                     return R::failure(pr::makeError(pr::ErrorCode::AbiProtocol, "Invalid workspace search model reply"));
                 return R::success();
             };
+        } else if (a->userQuestion) {
+            call->finalizeResult = [&question = *a->userQuestion](const ModelResult& result) {
+                using R = pr::Result<void>;
+                if (result.toolCalls.size() == 1) {
+                    const auto draft = question_wire::batch(question.scope, question.continuation.size() / 2 + 1,
+                                                            result.toolCalls.first().toObject());
+                    if (draft && !question.previousCallIds.contains(draft->modelCallId)) {
+                        question.batchDigest = userQuestionDigest(*draft);
+                        question.modelText = result.text;
+                        return R::success();
+                    }
+                } else if (result.toolCalls.isEmpty() && !result.text.trimmed().isEmpty()) {
+                    question.modelText = result.text;
+                    return R::success();
+                }
+                return R::failure(pr::makeError(pr::ErrorCode::AbiProtocol, "Invalid user question model reply"));
+            };
         }
         return start(a, call, std::move(request));
     }
@@ -570,6 +598,46 @@ void ModelDispatch::admit(const QString& id, ModelRequest baseline, QVector<port
         a->materials.insert(material.id, material);
     }
     state_->runs.insert(id, std::move(a));
+}
+
+bool ModelDispatch::admitUserQuestion(UserQuestionScope scope, ModelRequest baseline, QJsonArray continuation,
+                                      pr::CancellationToken stop)
+{
+    if (thread() != QThread::currentThread() || state_->closing || !validUserQuestionScope(scope) ||
+        state_->runs.contains(scope.runId) || stop.isCancellationRequested() || !authorizedText(baseline) ||
+        (baseline.config.provider == ModelProvider::Vllm && baseline.config.model.trimmed().isEmpty()) ||
+        baseline.output != ModelOutput::Text || baseline.image || !baseline.materials.isEmpty() ||
+        !baseline.materialIds.isEmpty() || !baseline.tools.isEmpty() ||
+        std::any_of(baseline.messages.cbegin(), baseline.messages.cend(), [](const ModelMessage& message) {
+            return (message.role != "user" && message.role != "assistant") || !message.toolCallId.isEmpty() || !message.toolCalls.isEmpty();
+        })) return false;
+    QSet<QString> callIds;
+    if (!question_wire::validContinuation(scope, continuation, callIds)) return false;
+    const auto id = scope.runId;
+    auto a = std::make_shared<Admission>();
+    a->baseline = std::move(baseline);
+    a->stop = std::move(stop);
+    a->userQuestion = UserQuestionAdmission{std::move(scope), std::move(continuation), std::move(callIds)};
+    state_->runs.insert(id, std::move(a));
+    return true;
+}
+
+std::optional<HistoryUserQuestionWire> ModelDispatch::userQuestionWire(const QString& id, const UserQuestionBatch& batch) const
+{
+    if (thread() != QThread::currentThread() || state_->closing) return {};
+    const auto a = state_->runs.value(id);
+    if (!a || a->released || a->stop.isCancellationRequested() || !a->userQuestion || !a->completedStep ||
+        a->issuedTools.size() != 1 || a->userQuestion->batchDigest.isEmpty() ||
+        a->userQuestion->batchDigest != userQuestionDigest(batch)) return {};
+    return HistoryUserQuestionWire{a->userQuestion->modelText, a->issuedTools.first().toObject()};
+}
+
+bool ModelDispatch::matchesUserQuestionAnswer(const QString& id, const QString& text) const
+{
+    if (thread() != QThread::currentThread() || state_->closing) return false;
+    const auto a = state_->runs.value(id);
+    return a && !a->released && !a->stop.isCancellationRequested() && a->userQuestion && a->completedStep &&
+        a->issuedTools.isEmpty() && !text.trimmed().isEmpty() && a->userQuestion->modelText == text;
 }
 
 bool ModelDispatch::admitWorkspaceSearch(QString id, ModelRequest baseline, WorkspaceSearchScope scope,
@@ -1058,6 +1126,41 @@ ports::Task ModelDispatch::generate(ports::ModelStep step, ports::Delta delta, s
     return send(std::move(step), std::move(delta), std::move(output), {});
 }
 
+ports::Task ModelDispatch::generate(UserQuestionScope scope, ModelStep step, Delta delta, std::shared_ptr<ModelReply> output)
+{
+    if (thread() != QThread::currentThread())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "User question model call requires the owning thread"));
+    const auto a = state_->runs.value(scope.runId);
+    if (!a || !a->userQuestion || a->released || state_->closing || !output || step.runId != scope.runId ||
+        !sameUserQuestionScope(a->userQuestion->scope, scope))
+        return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "User question model Run is not admitted"));
+    if (a->stop.isCancellationRequested() || step.cancel.isCancellationRequested())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "User question model request cancelled"));
+    auto& question = *a->userQuestion;
+    if (question.invoked)
+        return pr::failedTask(pr::makeError(pr::ErrorCode::ConfigConflict, "User question model admission already used"));
+    if (!step.referencedMaterials.isEmpty() || step.continuation != question.continuation)
+        return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "User question model input changed"));
+
+    ModelRequest request = a->baseline;
+    if (question.continuation.size() / 2 + 1 < question_wire::maxModelCalls) {
+        const auto& tool = question_wire::offer();
+        if (step.tools.size() != 1 || step.tools.first().name != tool.name || step.tools.first().generation != tool.generation ||
+            step.tools.first().function != tool.function)
+            return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Unexpected user question tool offer"));
+        request.tools.append(QJsonObject{{"type", "function"}, {"function", tool.function}});
+    } else if (!step.tools.isEmpty()) {
+        return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "User question model tool budget exhausted"));
+    }
+    for (const auto& value : question.continuation) {
+        const auto item = value.toObject();
+        request.messages.append({item.value("role").toString(), item.value("content").toString(),
+                                 item.value("tool_call_id").toString(), item.value("tool_calls").toArray()});
+    }
+    question.invoked = true;
+    return state_->startChat(a, std::move(step), std::move(request), std::move(delta), std::move(output));
+}
+
 ports::Task ModelDispatch::measure(ModelStep step, int omittedPairs, std::shared_ptr<AgentContextMeasurement> output)
 {
     if (thread() != QThread::currentThread())
@@ -1124,7 +1227,7 @@ ports::Task ModelDispatch::send(ports::ModelStep step, ports::Delta delta, std::
     if (thread() != QThread::currentThread())
         return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "Model call requires the owning thread"));
     auto a = state_->runs.value(step.runId);
-    if (!a || a->goal || a->baseline.output == ModelOutput::ReminderProposal || a->released || state_->closing || (!output && !plan) ||
+    if (!a || a->goal || a->userQuestion || a->baseline.output == ModelOutput::ReminderProposal || a->released || state_->closing || (!output && !plan) ||
         a->preset == "material-workflow" || usesOnlyCurrentText(a->preset) ||
         (a->preset == "plan" || a->preset == "plan-review") != static_cast<bool>(plan))
         return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Model Run is not admitted"));

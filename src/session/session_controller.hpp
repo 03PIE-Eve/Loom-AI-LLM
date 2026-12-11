@@ -2,6 +2,7 @@
 #include "history_lane.hpp"
 #include "goal_connection.hpp"
 #include "plan_review_connection.hpp"
+#include "user_question_connection.hpp"
 #include "workspace_files_connection.hpp"
 #include "workspace_browser_connection.hpp"
 #include "workspace_review_connection.hpp"
@@ -42,6 +43,7 @@ public:
     WorkspaceMediaConnection& fileMedia() { return fileMedia_; }
     GoalConnection& goalAgent() { return goalAgent_; }
     PlanReviewConnection& planReviews() { return planReviews_; }
+    UserQuestionConnection& userQuestions() { return userQuestions_; }
     WorkspaceSearchConnection& fileSearch() { return fileSearch_; }
     std::shared_ptr<ModelDispatch> model() const { return model_; }
     std::shared_ptr<PresetConnection> presets() const { return presets_; }
@@ -50,6 +52,7 @@ public:
 private:
     friend class GoalConnection;
     friend class PlanReviewConnection;
+    friend class UserQuestionConnection;
     friend class ScheduledWorkflowConnection;
     using View = loom::ai::ui::WorkbenchView;
     using Settings = loom::ai::ui::ModelSettings;
@@ -114,6 +117,7 @@ private:
     void cancelReviewFor(const QString& conversation);
     void revokeWorkspaceSearch(const QString& workspace = {}, const QString& conversation = {});
     bool workspaceSearchCurrent(const Run&) const;
+    void revokeQuestionScope(const QString& conversation, const QString& workspace = {});
     void poll();
     void update(const std::shared_ptr<Run>& run, const ports::PublicUpdate& update);
     void persistUpdate(const std::shared_ptr<Run>& run, ports::PublicUpdate event);
@@ -174,6 +178,7 @@ private:
     std::shared_ptr<ModelDispatch> model_;
     GoalConnection goalAgent_;
     PlanReviewConnection planReviews_;
+    UserQuestionConnection userQuestions_;
     std::shared_ptr<PresetConnection> presets_;
     std::shared_ptr<plugin_runtime::qt::QtScheduler> scheduler_;
     std::optional<plugin_runtime::ServiceRef<ports::AgentPort>> agent_;

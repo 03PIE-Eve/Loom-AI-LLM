@@ -3,6 +3,7 @@
 #include "history_excerpt.hpp"
 #include "goal_editor.hpp"
 #include "scheduled_workflow_dialog.hpp"
+#include "user_question_card.hpp"
 #include <loom_ai/agent_presets.hpp>
 #include <loom_ai/plan_review.hpp>
 #include "workspace_browser.hpp"
@@ -211,6 +212,7 @@ public:
     void setPresets(const QVector<PresetChoice>& choices, const QString& selectedId);
     void setApproval(const Approval& approval);
     void setPlanReview(std::optional<PlanReviewView> review);
+    void setUserQuestion(std::optional<UserQuestionView> current, QVector<UserQuestionView> earlier = {});
     void setHistoryRequired(bool required, bool canChoose = false);
     void setHistoryLoading(bool loading);
     void showStatus(const QString& text);
@@ -297,6 +299,8 @@ Q_SIGNALS:
     void approvalRequested(const QString& id, bool allow);
     void workspaceReadApprovalRequested(const QString& id, bool allow, bool retainOriginal);
     void planReviewDecisionRequested(const QString& runId, const QByteArray& draftSha256, loom_ai::ports::PlanReviewChoice choice);
+    void userQuestionSubmitted(const QString& runId, const loom_ai::ports::UserQuestionSubmission& submission);
+    void userQuestionCancelled(const QString& runId, const QByteArray& digest);
     void planStepCheckRequested(const QString& conversationId, const QString& runId, const QString& stepId, bool checked);
     void renameSessionRequested(const QString& id, const QString& title);
     void pinSessionRequested(const QString& id, bool pinned);
@@ -392,6 +396,7 @@ private:
     void buildComposer(QVBoxLayout& layout);
     void buildApproval(QVBoxLayout& layout);
     bool planReviewScopeCurrent() const;
+    bool userQuestionScopeCurrent(const loom_ai::ports::UserQuestionScope& scope) const;
     void chooseMaterial();
     void chooseImage();
     void clearComposerAttachment(const QString& origin);
@@ -572,6 +577,8 @@ private:
     QWidget* planReviewHost_ = nullptr;
     QPointer<QFrame> planReviewPanel_;
     std::optional<PlanReviewView> planReview_;
+    UserQuestionCard* questionCard_ = nullptr;
+    QFrame* composerFrame_ = nullptr;
     QPlainTextEdit* prompt_ = nullptr;
     ComposerMenu* composerMenu_ = nullptr;
     QLabel* material_ = nullptr;

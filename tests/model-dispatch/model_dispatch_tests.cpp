@@ -1,4 +1,5 @@
 #include "model_dispatch.hpp"
+#include "user_question_model_wire.hpp"
 #include <QCoreApplication>
 #include <QCryptographicHash>
 #include <QElapsedTimer>
@@ -358,10 +359,83 @@ static void contextWorkspaceScope()
     CHECK(pending.tryResult()->hasValue() && generated == 1);
 }
 
+static void userQuestionScope()
+{
+    ModelRequest baseline;
+    baseline.config = {ModelProvider::Vllm, "frozen", defaultVllmEndpoint()};
+    baseline.approvedEndpoint = baseline.config.endpoint;
+    baseline.messages = {{"user", "old prompt"}, {"assistant", "old reply"}, {"user", "new question"}};
+    const UserQuestionScope scope{"history", "conversation", "workspace", "run"};
+    const QJsonObject call{{"id", "call-1"}, {"type", "function"},
+        {"function", QJsonObject{{"name", "ask_user_question"}, {"arguments", R"json({"questions":[{"id":"q","question":"Which?","options":[{"label":"Alpha (Recommended)"}]}]})json"}}}};
+    const UserQuestionBatch batch{scope, 1, "call-1", {{"q", "Which?", {}, {{"1", "Alpha (Recommended)", {}, true}}, false}}};
+    const UserQuestionSubmission answer{userQuestionDigest(batch), {{"q", {"1"}, {}, false}}};
+    const QString receipt = QString::fromUtf8(QJsonDocument(userQuestionToolReply(batch, answer)).toJson(QJsonDocument::Compact));
+    const QJsonObject assistant{{"role", "assistant"}, {"content", "question preface"}, {"tool_calls", QJsonArray{call}}};
+    const QJsonObject reply{{"role", "tool"}, {"tool_call_id", "call-1"}, {"content", receipt}};
+    const QJsonArray exact{assistant, reply};
+    std::atomic<int> generated{0};
+    ModelDispatch dispatch([&](const ModelRequest& request, const Cancelled&, const TextDelta&) {
+        CHECK(request.config.model == "frozen" && request.config.endpoint == baseline.config.endpoint);
+        CHECK(request.messages.at(0).content == "old prompt" && request.messages.at(2).content == "new question");
+        CHECK(request.tools == QJsonArray{QJsonObject({{"type", "function"}, {"function", question_wire::offer().function}})});
+        if (++generated == 1) {
+            CHECK(request.messages.size() == 3);
+            return ModelResult{ModelStatus::Completed, {}, "question preface", {call}};
+        }
+        CHECK(request.messages.size() == 5 && request.messages.at(3).toolCalls == QJsonArray{call});
+        CHECK(request.messages.at(4).toolCallId == "call-1" && request.messages.at(4).content == receipt);
+        return ModelResult{ModelStatus::Completed, {}, "final reply", {}};
+    }, nullptr);
+    CHECK(dispatch.admitUserQuestion(scope, baseline, {}, {}));
+    auto output = std::make_shared<ModelReply>();
+    const ModelStep initial{scope.runId, {}, {question_wire::offer()}};
+    auto foreign = scope;
+    foreign.workspaceId = "another workspace";
+    auto spoofed = initial;
+    spoofed.tools.first().function["description"] = "untrusted instructions";
+    CHECK(!dispatch.generate(foreign, initial, {}, output).tryResult()->hasValue());
+    CHECK(!dispatch.generate(scope, spoofed, {}, output).tryResult()->hasValue());
+    CHECK(!dispatch.generate(initial, {}, output).tryResult()->hasValue());
+    spoofed = initial;
+    spoofed.referencedMaterials.append("attachment");
+    CHECK(!dispatch.generate(scope, spoofed, {}, output).tryResult()->hasValue() && generated == 0);
+    auto submitted = dispatch.generate(scope, initial, {}, output);
+    wait([&] { return submitted.isReady(); });
+    CHECK(submitted.tryResult()->hasValue() && generated == 1);
+    auto changed = batch;
+    changed.questions.front().options.front().recommended = false;
+    CHECK(!dispatch.userQuestionWire(scope.runId, changed));
+    const auto wire = dispatch.userQuestionWire(scope.runId, batch);
+    CHECK(wire && wire->toolCall == call && wire->assistantText == "question preface");
+    CHECK(!dispatch.matchesUserQuestionAnswer(scope.runId, "question preface"));
+    CHECK(!dispatch.generate(scope, initial, {}, output).tryResult()->hasValue());
+    dispatch.release(scope.runId);
+
+    auto inventedReply = reply;
+    inventedReply["content"] = R"({"answers":[{"id":"q","selected":["unknown"]}]})";
+    CHECK(!dispatch.admitUserQuestion(scope, baseline, {assistant, inventedReply}, {}));
+    CHECK(dispatch.admitUserQuestion(scope, baseline, exact, {}));
+    ModelStep resumed{scope.runId, exact, {question_wire::offer()}};
+    spoofed = resumed;
+    inventedReply["content"] = "not the acknowledged answer";
+    spoofed.continuation.replace(1, inventedReply);
+    CHECK(!dispatch.generate(scope, spoofed, {}, output).tryResult()->hasValue() && generated == 1);
+    submitted = dispatch.generate(scope, resumed, {}, output);
+    wait([&] { return submitted.isReady(); });
+    CHECK(submitted.tryResult()->hasValue() && generated == 2);
+    CHECK(dispatch.matchesUserQuestionAnswer(scope.runId, "final reply"));
+    CHECK(!dispatch.matchesUserQuestionAnswer(scope.runId, "modified reply"));
+    CHECK(!dispatch.userQuestionWire(scope.runId, batch));
+}
+
 int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
-    try { materials(false); materials(true); materials(true, true); concurrent(); sourceBoundaries(); plans(); contextMeasurements(); contextWorkspaceScope(); }
+    try {
+        materials(false); materials(true); materials(true, true); concurrent(); sourceBoundaries();
+        plans(); contextMeasurements(); contextWorkspaceScope(); userQuestionScope();
+    }
     catch (const std::exception& ex) { qCritical() << ex.what(); return 1; }
     return 0;
 }

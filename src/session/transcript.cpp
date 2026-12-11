@@ -108,7 +108,7 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
             answer.workspaceReview = workspaceReview;
             answer.delegatedReviewChildId = childByRun.value(turn.runId);
             result.append(std::move(answer));
-        } else if (turn.status != "running" && turn.status != "cancelling") {
+        } else if (turn.status != "running" && turn.status != "cancelling" && turn.status != "awaiting_input") {
             const auto status = turn.status == "cancelled" ? QObject::tr("已停止") :
                                 turn.status == "interrupted" ? QObject::tr("运行已中断") : QObject::tr("运行失败");
             const auto reason = turn.text.isEmpty() || turn.text == status ? status : status + "\n" + turn.text;
