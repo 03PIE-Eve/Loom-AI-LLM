@@ -33,7 +33,7 @@ void until(std::function<bool()> condition, const char* message, int timeoutMs)
     }
 }
 
-InstalledHost::InstalledHost(const QString& runtime, const QString& workspace)
+InstalledHost::InstalledHost(const QString& runtime, const QString& workspace, OutputSupport output)
     : scheduler_(std::make_shared<pr::qt::QtScheduler>()), kernel_(std::make_shared<pr::Kernel>(scheduler_)),
       bootstrap_(std::make_shared<wb::DesktopBootstrap>())
 {
@@ -63,9 +63,28 @@ InstalledHost::InstalledHost(const QString& runtime, const QString& workspace)
          pr::ServiceOutput::of<wb::DesktopBootstrap>({wb::desktopBootstrapKey}),
          pr::ServiceOutput::of<std::shared_ptr<pr::qt::QtScheduler>>({wb::schedulerService})}));
     settled(checked(kernel_->mount(hostInputs)).ready());
+    pr::RuntimeId logRuntime;
+    if (output == OutputSupport::Archived) {
+        auto logInputs = checked(kernel_->registerPlugin("test.installed.run-log.inputs", [workspace](pr::Context context) {
+            checked(context.provide({wb::desktopLogBootstrapKey},
+                std::make_shared<wb::DesktopLogBootstrap>(wb::DesktopLogBootstrap{workspace, QStringLiteral("1.0.0")})));
+            return pr::completedTask();
+        }, {}, {pr::ServiceOutput::of<wb::DesktopLogBootstrap>({wb::desktopLogBootstrapKey})}));
+        settled(checked(kernel_->mount(logInputs)).ready());
+        logRuntime = mount(product.absoluteFilePath(QStringLiteral("system/runtime-logs/module.json")), wb::desktopLogsContract());
+        const auto logger = checked(kernel_->services().find<wb::DesktopRunLogOwnerHandle>({wb::desktopLogOwnerKey}));
+        checked(logger.withService([&](const auto& owner) { logOwner_ = owner; }));
+        verify(bool(logOwner_), "installed Run Logs did not publish its active archive owner");
+    }
     const auto extensionsRuntime = mount(product.absoluteFilePath(QStringLiteral("system/workspace-extensions/module.json")),
         wb::workspaceExtensionsContract());
-    const auto desktopRuntime = mount(product.absoluteFilePath(QStringLiteral("system/desktop/module.json")), wb::desktopContract());
+    pr::RealmMap desktopRealms;
+    if (output == OutputSupport::Unavailable) {
+        // Keep the real desktop and its other public services while hiding the optional output port from workspace plugins.
+        desktopRealms = checked(desktopRealms.isolate(wb::outputService, checked(kernel_->services().createRealm())));
+    }
+    const auto desktopRuntime = mount(product.absoluteFilePath(QStringLiteral("system/desktop/module.json")),
+                                      wb::desktopContract(), desktopRealms);
 
     const auto path = work.absoluteFilePath(QStringLiteral("session.yaml"));
     auto disk = checked(pr::loader::readConfigurationFile(path));
@@ -84,6 +103,7 @@ InstalledHost::InstalledHost(const QString& runtime, const QString& workspace)
     }));
     protectedRuntimes.push_back(extensionsRuntime);
     protectedRuntimes.push_back(desktopRuntime);
+    if (logRuntime.valid()) protectedRuntimes.push_back(logRuntime);
     const auto desktop = bootstrap_->window.lock();
     verify(bool(desktop), "installed desktop did not construct its window");
     checked(desktop->bindWorkspace(kernel_, session_, initial, std::move(protectedRuntimes)));
@@ -100,7 +120,7 @@ InstalledHost::~InstalledHost()
     catch (const std::exception& error) { std::cerr << "Host cleanup: " << error.what() << '\n'; }
 }
 
-pr::RuntimeId InstalledHost::mount(const QString& manifest, pr::module::QtPlugin contract)
+pr::RuntimeId InstalledHost::mount(const QString& manifest, pr::module::QtPlugin contract, const pr::RealmMap& realms)
 {
     const auto file = QFileInfo(manifest);
     const auto name = contract.id;
@@ -108,7 +128,7 @@ pr::RuntimeId InstalledHost::mount(const QString& manifest, pr::module::QtPlugin
     if (!loaded.hasValue()) throw std::runtime_error(name + ": " + loaded.error().message);
     const auto runtime = checked(pr::module::qtRuntime(loaded.value().generation, std::move(contract), scheduler_));
     const auto registered = checked(kernel_->registerRuntime(name, runtime));
-    settled(checked(kernel_->mount(registered)).ready());
+    settled(checked(kernel_->mount(registered, {}, realms)).ready());
     return registered.id();
 }
 
@@ -251,6 +271,35 @@ QStringList InstalledHost::notificationTexts() const
     return texts;
 }
 
+std::vector<pr::ui::OutputEntry> InstalledHost::outputEntries() const
+{
+    const auto endpoint = checked(kernel_->services().find<pr::ui::OutputService>({wb::outputService}));
+    std::vector<pr::ui::OutputEntry> records;
+    checked(endpoint.withService([&](const auto& output) { records = checked(output.snapshot()); }));
+    return records;
+}
+
+QString InstalledHost::outputOwnerModule(const pr::ContextIdentity& owner) const
+{
+    const auto running = checked(kernel_->snapshot());
+    for (const auto& instance : running.instances) {
+        if (instance.instance == owner.instance && instance.epoch == owner.epoch) {
+            const auto origin = checked(pr::module::ModuleManager().runtimeOrigin(instance.runtime));
+            return origin ? QString::fromStdString(origin->moduleId) : QString{};
+        }
+    }
+    return {};
+}
+
+pr::ui::detail::DesktopArchiveHandle InstalledHost::outputArchive() const
+{
+    const auto endpoint = checked(kernel_->services().find<pr::ui::detail::DesktopArchiveHandle>({wb::desktopLogServiceKey}));
+    pr::ui::detail::DesktopArchiveHandle archive;
+    checked(endpoint.withService([&](const auto& active) { archive = active; }));
+    verify(bool(archive), "installed Run Logs did not publish an archive");
+    return archive;
+}
+
 void InstalledHost::close()
 {
     if (closed_) return;
@@ -259,6 +308,10 @@ void InstalledHost::close()
     if (session_) settled(session_->close());
     const auto closed = settled(kernel_->close());
     verify(closed.quiescent && closed.errors.empty(), "installed host retained resources after shutdown");
+    if (logOwner_) {
+        logOwner_->finish(true);
+        logOwner_.reset();
+    }
     checked(scheduler_->close());
     closed_ = true;
 }

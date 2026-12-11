@@ -360,6 +360,12 @@ CREATE TABLE IF NOT EXISTS workspace_read_artifact_refs_v1(
     file_sha256 BLOB NOT NULL CHECK(length(file_sha256)=64)) WITHOUT ROWID;
 )sql";
 
+constexpr const char* RunDiagnosticCodeSchema = R"sql(
+CREATE TABLE IF NOT EXISTS run_diagnostic_codes_v1(
+    run TEXT PRIMARY KEY NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    code TEXT NOT NULL UNIQUE CHECK(length(code)=36)) WITHOUT ROWID;
+)sql";
+
 // A title job is scoped to this open history and never restarts after reopening it.
 // Invalidate even an explicit rename to the unchanged fallback, and workspace removal via ON DELETE SET NULL.
 constexpr const char* PendingTitleSchema = R"sql(
@@ -634,13 +640,17 @@ HistoryAdmission createRun(sqlite3* db, const QString& conversation, const QStri
     Statement session(db, "SELECT archived FROM conversations WHERE id=?");
     session.bind(1, conversation);
     require(session.next() && !session.number(0), "Restore the archived conversation before submitting work");
-    const HistoryAdmission entry{taskId, newId(), newId(), false, conversation};
+    const HistoryAdmission entry{taskId, newId(), newId(), false, conversation, newId()};
     Statement run(db, "INSERT INTO runs(id,task,conversation,attempt,status) VALUES(?,?,?,?,'running')");
     run.bind(1, entry.runId);
     run.bind(2, entry.taskId);
     run.bind(3, conversation);
     run.bind(4, entry.attemptId);
     run.next();
+    Statement diagnostic(db, "INSERT INTO run_diagnostic_codes_v1(run,code) VALUES(?,?)");
+    diagnostic.bind(1, entry.runId);
+    diagnostic.bind(2, entry.diagnosticCode);
+    diagnostic.next();
     Statement request(db, "INSERT INTO admissions(conversation,request_key,fingerprint,run) VALUES(?,?,?,?)");
     request.bind(1, conversation);
     request.bind(2, key);
@@ -750,6 +760,7 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
     execute(db, RecurringWorkflowSchema);
     execute(db, ImageSnapshotSchema);
     execute(db, WorkspaceReadArtifactSchema);
+    execute(db, RunDiagnosticCodeSchema);
     execute(db, PendingTitleSchema);
     execute(db, "INSERT INTO events(run,kind,text) SELECT id,'interrupted','' FROM runs"
                 " WHERE status IN ('running','cancelling');"
@@ -2782,11 +2793,12 @@ std::optional<ConversationDiagnostics> HistoryStore::diagnostics(const QString& 
                EXISTS(SELECT 1 FROM events WHERE run=r.id AND kind='approval_requested'),
                EXISTS(SELECT 1 FROM events WHERE run=r.id AND kind IN ('decision_denied','tool_denied')),
                EXISTS(SELECT 1 FROM events WHERE run=r.id AND kind IN ('tool_failed','tool_unavailable')),
-               u.calls,u.reported,u.input_tokens,u.output_tokens,u.total_tokens
+               u.calls,u.reported,u.input_tokens,u.output_tokens,u.total_tokens,d.code
         FROM scope c LEFT JOIN recent_runs r ON 1
         LEFT JOIN first_attempts f ON f.task=r.task
         LEFT JOIN tasks t ON t.id=r.task AND t.conversation=c.id
         LEFT JOIN run_usage u ON u.run=r.id
+        LEFT JOIN run_diagnostic_codes_v1 d ON d.run=r.id
         ORDER BY r.run_order DESC)sql");
     query.bind(1, conversationId);
     query.bind(2, qint64(archived));
@@ -2807,11 +2819,24 @@ std::optional<ConversationDiagnostics> HistoryStore::diagnostics(const QString& 
         usage.inputTokens = query.number(10);
         usage.outputTokens = query.number(11);
         usage.totalTokens = query.number(12);
-        result.runs_.append({query.string(1), query.string(2), query.number(3) != 0, query.number(4) != 0,
+        const bool inherited = query.number(3) != 0;
+        const auto code = query.string(13);
+        const QUuid uuid(code);
+        const bool localCode = !inherited && uuid.version() == QUuid::Random && uuid.toString(QUuid::WithoutBraces) == code;
+        result.runs_.append({query.string(1), query.string(2), inherited, query.number(4) != 0,
                              query.number(5) != 0, query.number(6) != 0, query.number(7) != 0,
                              usage.completedCalls > 0 && validModelUsage(usage) ? std::optional<ModelUsage>{usage}
-                                                                               : std::nullopt});
+                                                                               : std::nullopt,
+                             localCode ? code : QString{}});
     } while (query.next());
+    return result;
+}
+
+QVector<QString> ConversationDiagnostics::correlationCodes() const
+{
+    QVector<QString> result;
+    result.reserve(runs_.size());
+    for (const auto& run : runs_) result.append(run.diagnosticCode);
     return result;
 }
 

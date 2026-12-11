@@ -943,6 +943,7 @@ void WorkbenchView::openConversationDiagnostics()
     const auto request = QUuid::createUuid().toString(QUuid::WithoutBraces);
     diagnosticsRequest_ = request;
     connect(dialog, &QDialog::finished, this, [this, dialog] {
+        dialog->setObjectName({});
         if (diagnosticsDialog_ != dialog) return;
         diagnosticsDialog_.clear();
         diagnosticsRequest_.clear();
@@ -957,12 +958,12 @@ void WorkbenchView::closeConversationDiagnostics()
 }
 
 void WorkbenchView::showConversationDiagnostics(const QString& conversation, const QString& request,
-                                               const QJsonDocument& diagnostic)
+                                               const QJsonDocument& diagnostic, const QVector<QString>& codes)
 {
     if (!diagnosticsDialog_ || !diagnosticsDialog_->isVisible() || !diagnosticsButton_->isEnabled()
         || conversation != activeId_ || request.isEmpty() || request != diagnosticsRequest_) return;
     diagnosticsRequest_.clear();
-    diagnosticsDialog_->setDiagnostic(diagnostic);
+    diagnosticsDialog_->setDiagnostic(diagnostic, codes);
 }
 
 bool WorkbenchView::canSendImage() const
@@ -1822,6 +1823,7 @@ void WorkbenchView::setHistoryImageScope(const QString& conversation, const QStr
         historyImageScope_->archived == archived) return;
     historyImageScope_ = HistoryImageScope{conversation, workspace, archived};
     closeReportPreview();
+    closeConversationDiagnostics();
     closeHistoryImage();
     dismissWorkspaceReadArtifact();
     const auto draft = drafts_.constFind(conversation);

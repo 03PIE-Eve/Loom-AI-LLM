@@ -8,6 +8,7 @@
 #include "installed_session_catalog.hpp"
 #include "installed_session_order.hpp"
 #include "installed_report_pdf.hpp"
+#include "installed_diagnostic_codes.hpp"
 #include "installed_skills.hpp"
 #include "installed_reminders.hpp"
 #include "installed_files.hpp"
@@ -1418,6 +1419,8 @@ int main(int argc, char** argv)
             const QStringList orderPhases{"session-order-init", "session-order-arrange",
                                           "session-order-reopen", "session-order-reset"};
             const QStringList pdfPhases{"report-pdf-init", "report-pdf-export", "report-pdf-reopen"};
+            const QStringList diagnosticPhases{"diagnostic-codes-init", "diagnostic-codes-live", "diagnostic-codes-reopen",
+                                                "diagnostic-codes-no-output"};
             const QStringList directoryReferencePhases{"directory-reference-init", "directory-reference-reopen",
                                                        "directory-reference-replaced-root"};
 #ifdef LOOM_AI_TEST_AGENT_CONTEXT
@@ -1436,6 +1439,7 @@ int main(int argc, char** argv)
             verify(live.isEmpty() || compactionPhases.contains(live) || titlePhases.contains(live) || indexedHistoryPhases.contains(live) ||
                 catalogPhases.contains(live) || orderPhases.contains(live) || directoryReferencePhases.contains(live) ||
                 agentContextPhases.contains(live) || imageReusePhases.contains(live) || pdfPhases.contains(live) ||
+                diagnosticPhases.contains(live) ||
                 artifactPhases.contains(live) || workflowPhases.contains(live) || scheduledPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
@@ -1516,6 +1520,12 @@ int main(int argc, char** argv)
             if (pdfPhases.contains(live)) {
                 const auto shared = qEnvironmentVariable("LOOM_AI_REPORT_PDF_TRIAL");
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated report PDF trial");
+                child(arguments, live, shared);
+                return 0;
+            }
+            if (diagnosticPhases.contains(live)) {
+                const auto shared = qEnvironmentVariable("LOOM_AI_DIAGNOSTIC_CODES_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated diagnostic codes trial");
                 child(arguments, live, shared);
                 return 0;
             }
@@ -1948,6 +1958,25 @@ int main(int argc, char** argv)
             waitForDirectOnly(host);
             if (phase != "report-pdf-init")
                 exerciseInstalledReportPdf(host, trial, QDir(input.evidence), phase == "report-pdf-reopen");
+            host.close();
+        }
+        else if (phase.startsWith("diagnostic-codes-")) {
+            const QDir trial(root);
+            const bool initialize = phase == "diagnostic-codes-init";
+            const bool withoutOutput = phase == "diagnostic-codes-no-output";
+            if (withoutOutput) QCoreApplication::setApplicationName(QCoreApplication::applicationName() + "-without-output");
+            const QDir site(withoutOutput ? trial.filePath("without-output") : trial.path());
+            using Output = InstalledHost::OutputSupport;
+            InstalledHost host(input.runtime, site.filePath("workspace"),
+                               withoutOutput ? Output::Unavailable : initialize ? Output::Live : Output::Archived);
+            if (initialize || withoutOutput) {
+                install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(site, "vllm"));
+            }
+            host.showChat();
+            waitForDirectOnly(host);
+            if (withoutOutput) exerciseInstalledDiagnosticCodesWithoutOutput(host);
+            else if (!initialize) exerciseInstalledDiagnosticCodes(host, trial, phase == "diagnostic-codes-reopen");
             host.close();
         }
         else if (phase.startsWith("directory-reference-")) {

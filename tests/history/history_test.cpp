@@ -2,6 +2,7 @@
 
 #include <QCoreApplication>
 #include <QCryptographicHash>
+#include <QDir>
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QProcess>
@@ -190,6 +191,13 @@ void checkUsage(const QString& directory)
 void checkDiagnostics(const QString& directory)
 {
     QString conversation, workspace, otherWorkspace, branch, failedId;
+    QVector<QString> expectedCodes;
+    const auto rememberCode = [&](const HistoryAdmission& admission) {
+        const auto& code = admission.diagnosticCode;
+        verify(!code.isEmpty() && code != admission.taskId && code != admission.runId && code != admission.attemptId &&
+                   code != admission.conversationId && !expectedCodes.contains(code), "Fresh admission reused a correlation code or execution ID");
+        expectedCodes.prepend(code);
+    };
     const QString privateContent = QStringLiteral("DIAGNOSTIC-PRIVATE");
     ModelUsage usage;
     usage.completedCalls = 2;
@@ -203,7 +211,7 @@ void checkDiagnostics(const QString& directory)
         otherWorkspace = store.createWorkspace("other diagnostic workspace");
         conversation = store.createConversation(privateContent, workspace);
         const auto empty = store.diagnostics(conversation, false, workspace);
-        verify(empty && empty->toJson().object().value("runs").toArray().isEmpty(),
+        verify(empty && empty->toJson().object().value("runs").toArray().isEmpty() && empty->correlationCodes().isEmpty(),
                "An empty scoped conversation should return an empty diagnostic snapshot");
         verify(!store.diagnostics(conversation, false, otherWorkspace) &&
                    !store.diagnostics(conversation, false, QString{}) &&
@@ -218,6 +226,10 @@ void checkDiagnostics(const QString& directory)
         input.materials.front().content = privateContent.toUtf8();
         input.materials.front().approvedEndpoint = input.endpoint;
         const auto failed = store.submit(input);
+        rememberCode(failed);
+        const auto replay = store.submit(input);
+        verify(replay.replayed && replay.runId == failed.runId && replay.diagnosticCode.isEmpty(),
+               "A replay reissued the original correlation code");
         failedId = failed.runId;
         verify(store.appendPublicEvent(failed.runId, privateContent + "-request", "approval_requested", privateContent) &&
                    store.appendPublicEvent(failed.runId, privateContent + "-deny", "decision_denied", privateContent) &&
@@ -226,6 +238,10 @@ void checkDiagnostics(const QString& directory)
         verify(store.finish(failed.runId, failed.attemptId, HistoryOutcome::Failed, privateContent, {}, usage),
                "Could not settle diagnostic failure");
         const auto retry = store.retry(failed.taskId, "retry-diagnostic");
+        rememberCode(retry);
+        const auto replayedRetry = store.retry(failed.taskId, "retry-diagnostic");
+        verify(replayedRetry.replayed && replayedRetry.runId == retry.runId && replayedRetry.diagnosticCode.isEmpty(),
+               "A retried request reissued its correlation code on replay");
         verify(store.requestCancel(retry.runId), "Could not cancel diagnostic retry");
         const auto cancelling = store.diagnostics(conversation, false, std::nullopt);
         verify(cancelling && cancelling->toJson().object().value("runs").toArray().first().toObject().value("status") ==
@@ -233,12 +249,14 @@ void checkDiagnostics(const QString& directory)
         verify(store.finish(retry.runId, retry.attemptId, HistoryOutcome::Cancelled, privateContent),
                "Could not settle diagnostic cancellation");
         const auto completed = store.retry(failed.taskId, "complete-diagnostic");
+        rememberCode(completed);
         verify(store.finish(completed.runId, completed.attemptId, HistoryOutcome::Completed, privateContent),
                "Could not settle diagnostic completion");
         branch = store.branchFrom(completed.runId);
         input.requestKey = "diagnostic-interruption";
         input.mode = privateContent;
         const auto pending = store.submit(input);
+        rememberCode(pending);
         const auto running = store.diagnostics(conversation, false, workspace);
         verify(running && running->toJson().object().value("runs").toArray().first().toObject().value("status") ==
                    QStringLiteral("running"), "Diagnostics changed an outstanding run");
@@ -253,6 +271,7 @@ void checkDiagnostics(const QString& directory)
     verify(report.keys() == QStringList{"runs", "schemaVersion", "truncated"} &&
                report.value("schemaVersion").toInt() == 1 && !report.value("truncated").toBool() && runs.size() == 4,
            "Diagnostics changed its versioned envelope or omitted runs");
+    verify(diagnostic->correlationCodes() == expectedCodes, "Correlation codes were not restored in diagnostic JSON row order");
     const auto keys = QStringList{"approvalDenied", "approvalRequested", "index", "inherited", "mode",
                                   "modelUsage", "retry", "status", "toolFailure"};
     for (int index = 0; index < runs.size(); ++index) {
@@ -280,12 +299,15 @@ void checkDiagnostics(const QString& directory)
     verify(!json.contains(privateContent.toUtf8()) && !json.contains("diagnostic-private.invalid") &&
                !json.contains(conversation.toUtf8()) && !json.contains(workspace.toUtf8()) && !json.contains(failedId.toUtf8()),
            "Diagnostic export leaked content, a route, or a stored identifier");
+    for (const auto& code : expectedCodes)
+        verify(!json.contains(code.toUtf8()), "Diagnostic JSON exported a copy-only correlation code");
 
     const auto child = reopened.diagnostics(branch, false, workspace);
     verify(child.has_value(), "Diagnostics lost the inherited conversation");
     const auto inherited = child->toJson().object().value("runs").toArray();
     verify(inherited.size() == 3 && inherited.last().toObject().value("inherited").toBool() &&
-               inherited.last().toObject().value("modelUsage").isNull(), "Branch diagnostics counted copied model usage");
+               inherited.last().toObject().value("modelUsage").isNull() && child->correlationCodes() == QVector<QString>(3),
+           "Branch diagnostics inherited usage or a source correlation code");
     reopened.setArchived(conversation, true);
     verify(!reopened.diagnostics(conversation, false, workspace) &&
                reopened.diagnostics(conversation, true, workspace).has_value(), "Diagnostics ignored the archive boundary");
@@ -305,7 +327,7 @@ void checkDiagnosticsLimit(const QString& directory)
         verify(store.finish(run.runId, run.attemptId, HistoryOutcome::Completed, "filler"),
                "Could not fill the diagnostic window");
     }
-    store.retry(oldest.taskId, "retry-outside-window");
+    const auto latest = store.retry(oldest.taskId, "retry-outside-window");
     const auto snapshot = store.diagnostics(conversation, false, std::nullopt);
     verify(snapshot.has_value(), "Could not open the diagnostic window");
     const auto report = snapshot->toJson().object();
@@ -313,6 +335,37 @@ void checkDiagnosticsLimit(const QString& directory)
     verify(runs.size() == 100 && report.value("truncated").toBool() &&
                runs.first().toObject().value("retry").toBool() && runs.last().toObject().value("index").toInt() == 100,
            "Diagnostic limit lost the retry outside the latest 100 runs");
+    const auto codes = snapshot->correlationCodes();
+    verify(codes.size() == runs.size() && codes.first() == latest.diagnosticCode && !codes.contains(oldest.diagnosticCode),
+           "Correlation code rows escaped the diagnostic limit or order");
+}
+
+void checkLegacyDiagnosticCodes(const QString& directory)
+{
+    QString conversation;
+    {
+        HistoryStore store(directory);
+        conversation = store.createConversation("legacy diagnostic run");
+        const auto legacy = store.submit(question(conversation));
+        verify(store.finish(legacy.runId, legacy.attemptId, HistoryOutcome::Completed, "legacy answer"),
+               "Could not seed the legacy diagnostic run");
+    }
+    {
+        sqlite3* raw = nullptr;
+        const auto path = QDir(directory).filePath("history.sqlite3").toUtf8();
+        const auto result = sqlite3_open(path.constData(), &raw);
+        std::unique_ptr<sqlite3, decltype(&sqlite3_close)> database(raw, sqlite3_close);
+        verify(result == SQLITE_OK && sqlite3_exec(raw, "DROP TABLE run_diagnostic_codes_v1", nullptr, nullptr, nullptr) == SQLITE_OK,
+               "Could not remove the additive code table to represent the previous release");
+    }
+    HistoryStore upgraded(directory);
+    auto next = question(conversation);
+    next.requestKey = "new-diagnostic-run";
+    const auto fresh = upgraded.submit(next);
+    const auto diagnostics = upgraded.diagnostics(conversation, false, std::nullopt);
+    verify(!fresh.diagnosticCode.isEmpty() && diagnostics &&
+               diagnostics->correlationCodes() == QVector<QString>{fresh.diagnosticCode, QString{}},
+           "An old run was assigned a retroactive code or lost its position");
 }
 
 void checkImages(const QString& directory)
@@ -461,11 +514,13 @@ int main(int argc, char** argv)
         QTemporaryDir history;
         QTemporaryDir crash;
         QTemporaryDir images;
-        verify(history.isValid() && crash.isValid() && images.isValid(), "Could not create test directories");
+        QTemporaryDir legacyDiagnostics;
+        verify(history.isValid() && crash.isValid() && images.isValid() && legacyDiagnostics.isValid(), "Could not create test directories");
         checkHistory(history.path());
         checkUsage(history.path());
         checkDiagnostics(history.path());
         checkDiagnosticsLimit(history.path());
+        checkLegacyDiagnosticCodes(legacyDiagnostics.path());
         checkCrashRecovery(crash.path());
         checkImages(images.path());
     } catch (const std::exception& error) {

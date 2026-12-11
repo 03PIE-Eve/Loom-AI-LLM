@@ -4,6 +4,7 @@
 #include <loom_ai/agent_context.hpp>
 #include <plugin_runtime/module/qt_plugin.hpp>
 #include <plugin_runtime/ui/commands.hpp>
+#include <plugin_runtime/ui/output.hpp>
 #include <plugin_runtime/ui/pages.hpp>
 #include <QDir>
 #include <QCoreApplication>
@@ -43,6 +44,29 @@ pr::Result<void> mountConnection(const pr::Context& root, const std::shared_ptr<
     }, {pr::ServiceRequirement::of<Port>({key})});
     const auto mounted = root.inject(child);
     return mounted.hasValue() ? pr::Result<void>::success() : pr::Result<void>::failure(mounted.error());
+}
+
+void mountDiagnosticOutput(const pr::Context& owner, const std::shared_ptr<SessionController>& session)
+{
+    pr::Runtime child([owner, session](pr::Context context) {
+        auto output = context.consume<ui::OutputService>({"ui.output"});
+        if (!output.hasValue()) return pr::failedTask(output.error());
+        auto effect = context.effect([owner, session, output = output.value()](pr::EffectSetupContext setup) {
+            auto cleanup = setup.addCleanup([session] {
+                session->setDiagnosticOutput({});
+                return pr::completedTask();
+            });
+            if (!cleanup.hasValue()) return pr::failedTask(cleanup.error());
+            session->setDiagnosticOutput([owner, output](std::string text) {
+                (void)output.withService([&](ui::OutputService& service) {
+                    (void)service.write(owner, "ai-diagnostics", std::move(text));
+                });
+            });
+            return pr::completedTask();
+        }, "loom.ai.diagnostic-output");
+        return effect.hasValue() ? effect.value().ready() : pr::failedTask(effect.error());
+    }, {pr::ServiceRequirement::of<ui::OutputService>({"ui.output"})});
+    (void)owner.inject(child);
 }
 
 pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<SessionController>& session)
@@ -244,6 +268,7 @@ public:
             return status(setup.addCleanup([session] { return session->stop(); }));
         }, "loom.ai.session");
         if (!lifetime.hasValue()) return pr::failedTask(lifetime.error());
+        mountDiagnosticOutput(ctx, session);
         auto ports = mountPorts(ctx, session);
         if (!ports.hasValue()) return pr::failedTask(ports.error());
         auto reminders = session->reminders().mount(ctx);

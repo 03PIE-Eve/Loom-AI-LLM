@@ -21,6 +21,7 @@ option(LOOM_AI_TEST_INDEXED_HISTORY_SEARCH "Verify optional local history indexi
 option(LOOM_AI_TEST_SESSION_CATALOG "Verify session catalog views in an installed standalone LLM" OFF)
 option(LOOM_AI_TEST_SESSION_ORDER "Verify recent and manual session ordering in an installed standalone LLM" OFF)
 option(LOOM_AI_TEST_REPORT_PDF "Verify local report PDF export in an installed standalone LLM" OFF)
+option(LOOM_AI_TEST_DIAGNOSTIC_CODES "Verify run diagnostic codes and the installed host output archive" OFF)
 option(LOOM_AI_TEST_DIRECTORY_REFERENCE "Verify composer directory references with installed LLM and Files packages" OFF)
 option(LOOM_AI_TEST_DELEGATED_REVIEW "Verify installed delegated-review providers and cold report recovery" OFF)
 option(LOOM_AI_TEST_SKILLS "Verify installed Wuwe skills, command activation and current-text model scope" OFF)
@@ -65,6 +66,7 @@ endforeach()
 
 add_executable(loom_ai_installed_test installed_ai.cpp installed_host.cpp installed_chat.cpp installed_files.cpp installed_skills.cpp installed_reminders.cpp installed_calendar.cpp installed_workspace_review.cpp installed_media.cpp installed_images.cpp installed_goals.cpp installed_workspace_search.cpp installed_workspace_query.cpp installed_read.cpp installed_auto_compaction.cpp installed_auto_title.cpp installed_indexed_history.cpp installed_session_catalog.cpp)
 target_sources(loom_ai_installed_test PRIVATE installed_session_order.cpp installed_directory_reference.cpp installed_report_pdf.cpp)
+target_sources(loom_ai_installed_test PRIVATE installed_diagnostic_codes.cpp)
 if(LOOM_AI_TEST_AGENT_CONTEXT)
     target_sources(loom_ai_installed_test PRIVATE installed_agent_context.cpp)
     target_compile_definitions(loom_ai_installed_test PRIVATE LOOM_AI_TEST_AGENT_CONTEXT)
@@ -106,7 +108,7 @@ if(BUILD_TESTING)
        LOOM_AI_TEST_REMINDER_MANAGEMENT OR LOOM_AI_TEST_AUTO_COMPACTION OR LOOM_AI_TEST_AUTO_TITLE OR
        LOOM_AI_TEST_INDEXED_HISTORY_SEARCH OR LOOM_AI_TEST_SESSION_CATALOG OR LOOM_AI_TEST_SESSION_ORDER OR
        LOOM_AI_TEST_DIRECTORY_REFERENCE OR LOOM_AI_TEST_AGENT_CONTEXT OR LOOM_AI_TEST_READ_ARTIFACT_REUSE OR
-       LOOM_AI_TEST_REPORT_PDF)
+       LOOM_AI_TEST_REPORT_PDF OR LOOM_AI_TEST_DIAGNOSTIC_CODES)
         find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     endif()
     if(LOOM_AI_TEST_AUTO_COMPACTION)
@@ -145,6 +147,12 @@ if(BUILD_TESTING)
             "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "" "" "" "${CMAKE_BINARY_DIR}/artifacts")
         # Exercise the same system font discovery as the installed Windows desktop.
         set_tests_properties(ai.installed_report_pdf PROPERTIES TIMEOUT 145 ENVIRONMENT "QT_QPA_PLATFORM=windows")
+    endif()
+    if(LOOM_AI_TEST_DIAGNOSTIC_CODES)
+        add_test(NAME ai.installed_diagnostic_codes COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/diagnostic_codes.py" $<TARGET_FILE:loom_ai_installed_test>
+            "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "" "" "" "${CMAKE_BINARY_DIR}/artifacts")
+        set_tests_properties(ai.installed_diagnostic_codes PROPERTIES TIMEOUT 170 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endif()
     if(LOOM_AI_TEST_DIRECTORY_REFERENCE)
         if(NOT EXISTS "${LOOM_AI_TEST_FILES}")

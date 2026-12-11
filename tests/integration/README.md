@@ -78,6 +78,10 @@ ctest --preset msvc-release --no-tests=error
 
 配置 `-DLOOM_AI_TEST_REPORT_PDF=ON` 后运行 `ctest --preset msvc-release -R '^ai\.installed_report_pdf$' --no-tests=error`。探针只安装 LLM，从保存的会话、委派审阅及交付物目录导出 PDF。它检查过期保存对话框、保存失败后的重试、原 Markdown 导出、历史内容和模型请求数。产物目录 `artifacts` 保留 PDF 样本，其中 `report-unicode-multipage.pdf` 包含多页正文和中文引用。指定 `LOOM_AI_REPORT_PDF_PACKAGE_SHA256` 可固定待验收的安装包摘要。
 
+配置 `-DLOOM_AI_TEST_DIAGNOSTIC_CODES=ON` 后运行 `ctest --preset msvc-release -R '^ai\.installed_diagnostic_codes$' --no-tests=error`。探针只安装 LLM，使用真实 Ela 和 Run Logs，核对实时和冷启动输出、复制授权、会话及归档范围、分支继承和原有 JSON v1 导出。模型响应由本机回环测试服务器提供。另开进程隔离公开输出服务，验证问答和本地关联码。指定 `LOOM_AI_DIAGNOSTIC_CODES_PACKAGE_SHA256` 可固定待验收的安装包摘要。
+
+配置 `-DLOOM_AI_TEST_DIAGNOSTIC_CODES=ON` 后运行 `ctest --preset msvc-release -R '^ai\.installed_diagnostic_codes$' --no-tests=error`。使用包含 Run Logs 的工作台运行目录，探针只安装 LLM。它以合成回环响应验证会话诊断、显式复制、过期请求和宿主输出字段，并在独立进程重新打开历史，从 Ela 输出筛选定位相同关联码。
+
 配置 `-DLOOM_AI_TEST_CALENDAR=ON` 和 `-DLOOM_AI_TEST_PRIOR_HARNESS=<Harness 0.3.0 包>` 后，可用 `ctest --preset msvc-release -R installed_calendar --no-tests=error` 单独验收日历。用例先在安装旧 Harness 的工作区检查固定间隔编辑器，审核安装新 Harness，再通过同一会话创建每日、每周和五字段 Cron 规则。测试进程根据当前 UTC 时间推算下一次整分，在非本机 IANA 时区校对实际列表的当地日期、时间与规则。工作台退出后自然经过 Cron 时刻，再次启动时核对收件箱、桌面通知与下次执行时间，随后取消日程并冷启动复查。测试使用独立历史目录和调度目录，整个流程的模型调用数须为零。之前的安装验收可保留原包并关闭此选项。
 
 ## 回合文件变更审阅

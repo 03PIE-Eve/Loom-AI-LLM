@@ -314,6 +314,7 @@ void ScheduledWorkflowConnection::applyDue(const HistoryScheduledWorkflow& row, 
         return HistoryLane::Delivered{[this, binding, row, launch] {
             if (!launch) return;
             if (!launch->admission.replayed) {
+                owner_.publishRunDiagnostic(launch->admission);
                 if (binding != binding_ || !serviceAvailable()) { abandon(launch->admission); return; }
                 staged_.insert(row.definition.id, {*launch, row.expiresAtUtcMs});
             }
@@ -380,6 +381,7 @@ void ScheduledWorkflowConnection::applyRecurringDue(const HistoryRecurringWorkfl
         return HistoryLane::Delivered{[this, row, entry, binding, resolved] {
             const bool connected = binding == calendarBinding_ && serviceAvailable(true);
             if (resolved.launch && !resolved.launch->admission.replayed) {
+                owner_.publishRunDiagnostic(resolved.launch->admission);
                 if (!connected) { abandon(resolved.launch->admission); return; }
                 staged_.insert(row.definition.id, {*resolved.launch, row.expiresAtUtcMs, true, entry.pendingAtUtcMs});
             }
@@ -440,9 +442,11 @@ void ScheduledWorkflowConnection::abandonStaged(bool recurring)
 
 void ScheduledWorkflowConnection::abandon(const HistoryAdmission& admission)
 {
-    post([admission](HistoryLane::Storage& db) {
-        db->finish(admission.runId, admission.attemptId, HistoryOutcome::Cancelled, tr("预约摘要已停止"));
-        return HistoryLane::Delivered{};
+    post([this, admission](HistoryLane::Storage& db) {
+        const bool committed = db->finish(admission.runId, admission.attemptId, HistoryOutcome::Cancelled, tr("预约摘要已停止"));
+        return [this, admission, committed] {
+            if (committed) owner_.publishRunDiagnostic(admission, HistoryOutcome::Cancelled);
+        };
     });
 }
 

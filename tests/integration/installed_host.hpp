@@ -33,7 +33,9 @@ inline void settled(const plugin_runtime::Task<void>& task)
 
 class InstalledHost final {
 public:
-    InstalledHost(const QString& runtime, const QString& workspace);
+    enum class OutputSupport { Live, Archived, Unavailable };
+
+    InstalledHost(const QString& runtime, const QString& workspace, OutputSupport output = OutputSupport::Live);
     ~InstalledHost();
 
     QString install(const QString& package, const QString& expectedModuleId);
@@ -50,6 +52,9 @@ public:
     QWidget* chat() const;
     void capture(const QString& path) const;
     QStringList notificationTexts() const;
+    std::vector<plugin_runtime::ui::OutputEntry> outputEntries() const;
+    QString outputOwnerModule(const plugin_runtime::ContextIdentity& owner) const;
+    plugin_runtime::ui::detail::DesktopArchiveHandle outputArchive() const;
     void close();
 
     template<class T>
@@ -59,7 +64,8 @@ public:
     }
 
 private:
-    plugin_runtime::RuntimeId mount(const QString& manifest, plugin_runtime::module::QtPlugin contract);
+    plugin_runtime::RuntimeId mount(const QString& manifest, plugin_runtime::module::QtPlugin contract,
+                                    const plugin_runtime::RealmMap& realms = {});
     plugin_runtime::Result<plugin_runtime::workbench::LoadedWorkspaceRuntime> loadWorkspacePackage(
         const plugin_runtime::extensions::Package& package);
 
@@ -68,6 +74,7 @@ private:
     std::shared_ptr<plugin_runtime::loader::ConfigurationSession> session_;
     std::shared_ptr<plugin_runtime::workbench::DesktopBootstrap> bootstrap_;
     std::shared_ptr<plugin_runtime::ui::ExtensionControls> controls_;
+    plugin_runtime::workbench::DesktopRunLogOwnerHandle logOwner_;
     bool closing_ = false;
     bool closed_ = false;
 };
