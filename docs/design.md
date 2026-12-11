@@ -91,3 +91,11 @@ Agent 和 LLM 分别用测试替身验收任务、等待、提交、取消及恢
 LLM 会话在询问服务绑定时显示「让 Agent 提问」。启动仍复用会话的文字和历史发送许可。LLM 在原 Run 保存获准的纯文字上下文及模型路线，同一会话在待答期间保留这个轮次。前端依次显示原批次的问题，支持单选、多选、自由填写、跳过和回看历史批次。提交整个批次需要显式操作。取消可在提供方暂不可用时结算本地等待。
 
 LLM 独立验证 Agent 返回的批次与原始模型工具调用一致。答复事务与续调领用分开。重开未领用的已提交答复时，界面可按原值继续。领用后仅允许相同历史范围、实际工作区、原模型路线和全部已验证回执进入模型网关。取消、归档、移动及跨会话按各次状态核查。待答输入作为独立历史显示，只有正式完成的回答进入一般问答上下文。
+
+## 工作流模板契约
+
+Contracts 1.28 增加可选 `WorkflowTemplatePort` 和 `WorkflowStageModelPort`。Agent 发布已具备执行能力的模板，模板标识包含版本，并声明界面需要收集的有序文本字段。LLM 绑定真实历史库、会话、工作区、Task、Run、获准字段及冻结模型路线。Agent 按历史归属、模板、输入摘要与授权标识核对开始、查看、恢复和取消。Agent 提供可重建的运行、阶段和成员状态。只有已完成的运行提供正式报告。 [DSH 工作流装配](https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/bundle/web-app/presets/standard.patch.yml#L83-L105) · [DSH 工作流状态界面](https://github.com/deepseek-ai/deepseek-harness/blob/687f282e8625c6b8d11ff58211a90524be2e4317/packages/client/ui-workflow-run/README.zh.md#L12-L47)
+
+首个模板为「需求与方案对照审阅」。用户提交需求和待审方案。Agent 先提取带原文依据的验收项，再对照方案逐项核对覆盖情况，最后依据校验过的结果生成 Markdown 报告。前两阶段分别通过模型网关生成结构化结果。首阶段只发送本次需求，复核阶段发送已保存的验收项和本次方案。发布阶段在本地生成报告。计划中的稳定阶段和成员标识供会话重建时使用。 [Wuwe Planning](https://github.com/lkimuk/Wuwe/blob/109c00f00e144bcff9ad38ab64b19502bec7fcd4/include/wuwe/agent/planning/plan_runner.hpp)
+
+已完成的阶段和输出随 Wuwe 计划一起保存，下一阶段只能使用已经提交的结果。进程中断后，查看恢复状态只读检查点，用户选择继续时才启动未完成阶段。已经派发但未结算的阶段需要新尝试标识，由 LLM 按原 Run 和冻结路线重新准入。显式取消结算持久状态，模型失败结算当前阶段及整个运行。重开终态或重复恢复已结算的 Run 只读取原结果。调度和工具授权各自由现有 Harness 服务提供。
