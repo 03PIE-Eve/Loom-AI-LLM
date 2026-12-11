@@ -233,6 +233,18 @@ std::optional<WorkspaceSearchArtifactKey> WorkspaceSearchAdmission::artifactKey(
     return validWorkspaceSearchArtifactKey(key) ? std::optional<WorkspaceSearchArtifactKey>{std::move(key)} : std::nullopt;
 }
 
+bool sameWorkspaceReadArtifact(const WorkspaceReadArtifactKey& left, const WorkspaceReadArtifactKey& right)
+{
+    return std::tie(left.id, left.workspaceId, left.runId, left.actionId, left.selectionSha256, left.projectionSha256, left.fileSha256) ==
+        std::tie(right.id, right.workspaceId, right.runId, right.actionId, right.selectionSha256, right.projectionSha256, right.fileSha256);
+}
+
+std::optional<RetainedWorkspaceRead> WorkspaceSearchAdmission::retainedRead() const
+{
+    if (!current() || stage_ != Stage::Replied || !read_ || !read_->artifact) return {};
+    return RetainedWorkspaceRead{read_->selection, *read_->artifact};
+}
+
 pr::Result<WorkspaceSearchTicket> WorkspaceSearchAdmission::prepare(const WorkspaceSearchAction& action, const QJsonArray& modelCalls)
 {
     return prepare(Action::from(action), modelCalls);
@@ -267,16 +279,25 @@ bool WorkspaceSearchAdmission::revocable() const
     return stage_ == Stage::Prepared || stage_ == Stage::Approved || stage_ == Stage::CheckedOut;
 }
 
-bool WorkspaceSearchAdmission::approve(const QString& actionId, bool allow)
+bool WorkspaceSearchAdmission::readApproval(const QString& actionId) const
+{
+    return current() && read_ && stage_ == Stage::ReadPrepared && read_->action.actionId == actionId;
+}
+
+bool WorkspaceSearchAdmission::approve(const QString& actionId, bool allow, bool retainOriginal)
 {
     if (!current()) return false;
     if (read_) {
         if (actionId != read_->action.actionId) return false;
-        if (allow && stage_ == Stage::ReadPrepared) { stage_ = Stage::ReadApproved; return true; }
+        if (allow && stage_ == Stage::ReadPrepared) {
+            read_->retainOriginal = retainOriginal;
+            stage_ = Stage::ReadApproved;
+            return true;
+        }
         if (!allow && readRevocable()) { stage_ = Stage::Revoked; return true; }
         return false;
     }
-    if (ticket_.isEmpty() || actionId != action_.local) return false;
+    if (ticket_.isEmpty() || actionId != action_.local || retainOriginal) return false;
     if (allow && stage_ == Stage::Prepared) { stage_ = Stage::Approved; return true; }
     if (!allow && revocable()) { stage_ = Stage::Revoked; return true; }
     return false;
@@ -426,7 +447,7 @@ pr::Result<WorkspaceReadTicket> WorkspaceSearchAdmission::prepare(const Workspac
     if (!call || call->id != action.wireCallId || call->file != action.relativeFile || !selection)
         return rejectedRead<WorkspaceReadTicket>();
     WorkspaceReadTicket ticket{QUuid::createUuid().toString(QUuid::WithoutBraces), workspaceReadSelectionDigest(*selection)};
-    read_ = Read{action, std::move(*selection), ticket, {}};
+    read_ = Read{action, std::move(*selection), ticket};
     stage_ = Stage::ReadPrepared;
     return pr::Result<WorkspaceReadTicket>::success(std::move(ticket));
 }
@@ -448,6 +469,8 @@ pr::Result<void> WorkspaceSearchAdmission::complete(const WorkspaceReadReceipt& 
     const auto body = workspaceReadToolBody(read_->selection, snapshot);
     if (!body || sha(*body) != receipt.resultSha256) return rejectedRead<void>();
     read_->resultDigest = receipt.resultSha256;
+    read_->fileDigest = receipt.fileSha256;
+    read_->oversized = snapshot.utf8.size() > maxWorkspaceToolResultBytes;
     stage_ = Stage::ReadReceipted;
     return pr::Result<void>::success();
 }
@@ -455,6 +478,30 @@ pr::Result<void> WorkspaceSearchAdmission::complete(const WorkspaceReadReceipt& 
 void WorkspaceSearchAdmission::discard(const WorkspaceReadAction& action, const QString& ticket)
 {
     if (readRevocable() && read_ && read_->action == action && ticket == read_->ticket.id) stage_ = Stage::Revoked;
+}
+
+pr::Result<bool> WorkspaceSearchAdmission::retain(const WorkspaceReadAction& action, const WorkspaceReadTicket& ticket,
+                                                   const WorkspaceReadSelection& selection) const
+{
+    if (!current() || stage_ != Stage::ReadCheckedOut || !read_ || !(read_->action == action) ||
+        ticket.id != read_->ticket.id || ticket.selectionSha256 != read_->ticket.selectionSha256 ||
+        workspaceReadSelectionDigest(selection) != ticket.selectionSha256) return rejectedRead<bool>();
+    return pr::Result<bool>::success(read_->retainOriginal);
+}
+
+pr::Result<void> WorkspaceSearchAdmission::publish(const WorkspaceReadReceipt& receipt, const QString& ticket,
+                                                    const WorkspaceReadArtifactKey& artifact)
+{
+    if (!current() || stage_ != Stage::ReadReceipted || !read_ || !read_->retainOriginal || !read_->oversized || read_->artifact ||
+        !(read_->action == receipt.action) || ticket != read_->ticket.id ||
+        receipt.selectionSha256 != read_->ticket.selectionSha256 || receipt.fileSha256 != read_->fileDigest ||
+        receipt.resultSha256 != read_->resultDigest || !validWorkspaceReadArtifactKey(artifact)) return rejectedRead<void>();
+    WorkspaceReadArtifactKey expected{{}, scope_.workspaceId, receipt.action.runId, receipt.action.actionId,
+                                      receipt.selectionSha256, receipt.resultSha256, receipt.fileSha256};
+    expected.id = workspaceReadArtifactId(ticket, expected);
+    if (!sameWorkspaceReadArtifact(artifact, expected)) return rejectedRead<void>();
+    read_->artifact = artifact;
+    return pr::Result<void>::success();
 }
 
 } // namespace loom_ai

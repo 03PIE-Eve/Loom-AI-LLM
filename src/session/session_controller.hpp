@@ -64,12 +64,14 @@ private:
     void setIndexedHistorySearch(bool enabled);
     void openSearchHit(const QString& conversation, const QString& run, bool answer);
     void openWorkspaceSearchArtifact(const QString& conversation, const QString& run);
+    void openWorkspaceReadArtifact(const QString& conversation, const QString& run);
+    void resolveWorkspaceReadExcerpt(std::shared_ptr<Run>, const QString& path, bool upload);
     void openDelegatedReview(const QString& conversation, const QString& run, const QString& child);
     void openHistoryImage(const QString& conversation, const QString& run);
     bool historyImageSourceCurrent(const loom::ai::ui::HistoryImageReference&) const;
-    bool historyImageAdmissionCurrent(const Run&, bool checkDraft = true) const;
-    void revokeHistoryImageReferences(const QString& conversation = {}, const QString& workspace = {});
-    void invalidateHistoryImageApproval();
+    bool historyAttachmentAdmissionCurrent(const Run&, bool checkDraft = true) const;
+    void revokeHistoryAttachmentReferences(const QString& conversation = {}, const QString& workspace = {});
+    void invalidateHistoryAttachmentApproval();
     void openConversationDiagnostics(const QString& conversation, const QString& request);
     void requestDirectoryCandidates(quint64 request, const QString& workspace, const ports::WorkspaceRoot& root,
                                     const QString& relativeParent);
@@ -108,8 +110,8 @@ private:
     void poll();
     void update(const std::shared_ptr<Run>& run, const ports::PublicUpdate& update);
     void persistUpdate(const std::shared_ptr<Run>& run, ports::PublicUpdate event);
-    void decide(const QString& action, bool allow);
-    void dispatchDecision(const std::shared_ptr<Run>&, const QString& action, bool allow);
+    void decide(const QString& action, bool allow, bool retainOriginal = false);
+    void dispatchDecision(const std::shared_ptr<Run>&, const QString& action, bool allow, bool retainOriginal = false);
     void finish(const std::shared_ptr<Run>& run);
     void settle(const std::shared_ptr<Run>& run, HistoryOutcome outcome, QString text, ModelUsage usage,
                 std::shared_ptr<ports::WorkspaceReviewReport> report);
@@ -138,7 +140,8 @@ private:
     plugin_runtime::CancellationSource historySearchStop_;
     plugin_runtime::CancellationSource directoryCandidatesStop_;
     quint64 imagePreviewGeneration_ = 0;
-    quint64 historyImageRouteRevision_ = 0;
+    quint64 historyAttachmentRouteRevision_ = 0;
+    quint64 readArtifactPreviewGeneration_ = 0;
     quint64 titlePolicyGeneration_ = 0;
     std::optional<SearchJump> jump_;
     QPointer<View> page_;

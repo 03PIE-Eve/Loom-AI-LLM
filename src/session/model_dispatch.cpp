@@ -6,6 +6,7 @@
 #include <QCryptographicHash>
 #include <QHash>
 #include <QJsonDocument>
+#include <QScopedValueRollback>
 #include <QTextCodec>
 #include <QThread>
 #include <QTimer>
@@ -339,6 +340,8 @@ struct ModelDispatch::State {
     QHash<QString, std::shared_ptr<Admission>> runs;
     QTimer timer;
     bool closing = false;
+    bool openingReadArtifact = false;
+    std::optional<WorkspaceReadArtifactKey> readArtifactPermit;
     pr::Promise<void> drained;
     pr::CancellationSource contextScope;
 
@@ -599,10 +602,16 @@ std::shared_ptr<WorkspaceSearchAdmission> ModelDispatch::workspaceSearch(const Q
     return a && !a->released && !a->stop.isCancellationRequested() ? a->workspaceSearch : nullptr;
 }
 
-bool ModelDispatch::approveWorkspaceSearch(const QString& runId, const QString& actionId, bool allow)
+bool ModelDispatch::approveWorkspaceSearch(const QString& runId, const QString& actionId, bool allow, bool retainOriginal)
 {
     const auto search = workspaceSearch(runId);
-    return search && search->approve(actionId, allow);
+    return search && search->approve(actionId, allow, retainOriginal);
+}
+
+bool ModelDispatch::workspaceReadApproval(const QString& runId, const QString& actionId) const
+{
+    const auto search = workspaceSearch(runId);
+    return search && search->readApproval(actionId);
 }
 
 QString ModelDispatch::workspaceSearchApprovalLabel(const QString& runId, const QString& actionId) const
@@ -629,6 +638,31 @@ std::optional<WorkspaceSearchArtifactKey> ModelDispatch::workspaceSearchArtifact
 {
     const auto search = workspaceSearch(runId);
     return search ? search->artifactKey() : std::nullopt;
+}
+
+std::optional<RetainedWorkspaceRead> ModelDispatch::retainedWorkspaceRead(const QString& runId) const
+{
+    const auto search = workspaceSearch(runId);
+    return search ? search->retainedRead() : std::nullopt;
+}
+
+std::optional<QByteArray> ModelDispatch::openWorkspaceReadArtifact(const pr::ServiceRef<WorkspaceReadArtifactPort>& ref,
+                                                                 const WorkspaceReadArtifactKey& key)
+{
+    if (thread() != QThread::currentThread() || state_->closing || state_->openingReadArtifact || !validWorkspaceReadArtifactKey(key))
+        return {};
+    QScopedValueRollback<bool> opening(state_->openingReadArtifact, true);
+    QScopedValueRollback<std::optional<WorkspaceReadArtifactKey>> permit(state_->readArtifactPermit, key);
+    std::optional<pr::Result<WorkspaceReadArtifact>> opened;
+    const auto access = ref.withService([&](WorkspaceReadArtifactPort& port) { opened.emplace(port.open(key)); });
+    if (!access.hasValue() || !opened || !opened->hasValue() || state_->readArtifactPermit || state_->closing) return {};
+    const auto& bytes = opened->value().utf8;
+    if (bytes.size() <= maxWorkspaceToolResultBytes || bytes.size() > maxWorkspaceReadArtifactBytes ||
+        QCryptographicHash::hash(bytes, QCryptographicHash::Sha256).toHex() != key.fileSha256) return {};
+    QTextCodec::ConverterState state;
+    const auto text = QTextCodec::codecForName("UTF-8")->toUnicode(bytes.constData(), bytes.size(), &state);
+    if (state.invalidChars || state.remainingChars || text.contains(QChar::Null)) return {};
+    return bytes;
 }
 
 pr::Result<WorkspaceSearchTicket> ModelDispatch::prepare(const WorkspaceSearchAction& action)
@@ -709,6 +743,29 @@ pr::Result<void> ModelDispatch::complete(const WorkspaceReadReceipt& receipt, co
 void ModelDispatch::discard(const WorkspaceReadAction& action, const QString& ticket)
 {
     if (const auto search = workspaceSearch(action.runId)) search->discard(action, ticket);
+}
+
+pr::Result<bool> ModelDispatch::retain(const WorkspaceReadAction& action, const WorkspaceReadTicket& ticket,
+                                       const WorkspaceReadSelection& selection)
+{
+    if (const auto search = workspaceSearch(action.runId)) return search->retain(action, ticket, selection);
+    return pr::Result<bool>::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "Workspace read is not admitted"));
+}
+
+pr::Result<void> ModelDispatch::publish(const WorkspaceReadReceipt& receipt, const QString& ticket,
+                                        const WorkspaceReadArtifactKey& artifact)
+{
+    if (const auto search = workspaceSearch(receipt.action.runId)) return search->publish(receipt, ticket, artifact);
+    return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "Workspace read is not admitted"));
+}
+
+pr::Result<void> ModelDispatch::authorizeOpen(const WorkspaceReadArtifactKey& key)
+{
+    if (thread() != QThread::currentThread() || state_->closing || !state_->readArtifactPermit ||
+        !sameWorkspaceReadArtifact(*state_->readArtifactPermit, key))
+        return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::InvalidArgument, "Workspace read artifact is outside the approved history"));
+    state_->readArtifactPermit.reset();
+    return pr::Result<void>::success();
 }
 
 bool ModelDispatch::admitGoal(GoalRoundId id, ModelConfig config, QString objective, QStringList previousReports,

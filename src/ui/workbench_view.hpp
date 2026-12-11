@@ -6,6 +6,7 @@
 #include <loom_ai/agent_presets.hpp>
 #include "workspace_browser.hpp"
 #include "workspace_directory_reference.hpp"
+#include "workspace_read_artifact_view.hpp"
 #include "workspace_review_pane.hpp"
 #include "workspace_search_view.hpp"
 
@@ -121,12 +122,15 @@ struct Message {
     QString imageName;
     QString delegatedReviewChildId;
     DeliverableKind deliverable = DeliverableKind::None;
+    bool hasWorkspaceReadArtifact = false;
 };
 
 struct Approval {
     QString id;
     QString title;
     QString detail;
+    QString runId;
+    bool canRetainReadArtifact = false;
 };
 
 struct ModelSettings {
@@ -217,6 +221,13 @@ public:
     void showWorkspaceSearchArtifact(const QString& conversation, const QString& metadata,
                                      const std::optional<loom_ai::ports::WorkspaceSearchArtifact>& artifact);
     void dismissWorkspaceSearchArtifact();
+    void setWorkspaceReadArtifactAvailable(bool available);
+    void showWorkspaceReadArtifact(const QString& conversation, const QString& run,
+                                  const std::optional<WorkspaceReadArtifactReference>& reference, const QByteArray& utf8 = {});
+    void dismissWorkspaceReadArtifact();
+    std::optional<WorkspaceReadArtifactExcerpt> submittedWorkspaceReadArtifact(const QString& origin, const QString& submissionId) const;
+    bool workspaceReadArtifactApprovalCurrent(const QString& origin, const QString& submissionId) const;
+    void invalidateWorkspaceReadArtifactApproval(quint64 routeRevision);
     loom_ai::ports::WorkspaceSearchScope submittedSearch(const QString& session, const QString& submission) const;
     QVector<loom_ai::ports::AgentPreset> submittedSkills(const QString& session, const QString& submission) const;
     WorkspaceReviewScope submittedReview(const QString& originSession, const QString& submissionId) const;
@@ -255,12 +266,15 @@ Q_SIGNALS:
                             const QByteArray& sourceSha256);
     void historyImageSendRequested(const QString& prompt, bool approved, const QString& submissionId);
     void historyImageApprovalRevoked(const QString& origin);
+    void workspaceReadArtifactSendRequested(const QString& prompt, bool approved, const QString& submissionId);
+    void workspaceReadArtifactApprovalRevoked(const QString& origin);
     void presetRequested(const QString& conversationId, const QString& presetId);
     void stopRequested();
     void modelSettingsRequested(const QString& provider, const QString& model,
                                 const QString& endpoint, const QString& apiKey, bool clearApiKey, bool imageInputEnabled,
                                 bool autoCompactContext, bool autoTitle);
     void approvalRequested(const QString& id, bool allow);
+    void workspaceReadApprovalRequested(const QString& id, bool allow, bool retainOriginal);
     void planStepCheckRequested(const QString& conversationId, const QString& runId, const QString& stepId, bool checked);
     void renameSessionRequested(const QString& id, const QString& title);
     void pinSessionRequested(const QString& id, bool pinned);
@@ -276,6 +290,7 @@ Q_SIGNALS:
     void delegatedReviewRequested(const QString& conversation, const QString& run, const QString& childId);
     void conversationDiagnosticsRequested(const QString& conversation, const QString& request);
     void workspaceSearchArtifactRequested(const QString& conversation, const QString& run);
+    void workspaceReadArtifactRequested(const QString& conversation, const QString& run);
     void workspaceRootRequested(const QString& workspace, const QString& path);
     void workspaceBrowserSelectionInvalidated();
     void directoryCandidatesRequested(quint64 request, const QString& workspace, const files::WorkspaceRoot& root,
@@ -287,6 +302,7 @@ protected:
     bool eventFilter(QObject* object, QEvent* event) override;
 
 private:
+    enum class HistoryAttachment { None, Image, WorkspaceReadArtifact };
     struct DirectoryMention {
         int start, length;
         WorkspaceDirectoryReference reference;
@@ -297,7 +313,9 @@ private:
         QString imagePath;
         QByteArray imageSha256;
         std::optional<HistoryImageReference> historyImage;
-        quint64 historyImageChosenAt = 0;
+        std::optional<WorkspaceReadArtifactExcerpt> readArtifact;
+        QString readArtifactPreview;
+        quint64 historyAttachmentChosenAt = 0;
         HistoryExcerpt excerpt;
         QString excerptPreview;
         WorkspaceFileDraft file;
@@ -305,14 +323,21 @@ private:
         bool upload = false;
         quint64 revision = 0;
         bool hasMaterial() const
-        { return !materialPath.isEmpty() || !imagePath.isEmpty() || historyImage || !excerpt.runId.isEmpty() || !file.digest.isEmpty(); }
+        { return !materialPath.isEmpty() || !imagePath.isEmpty() || historyImage || readArtifact || !excerpt.runId.isEmpty() || !file.digest.isEmpty(); }
+        HistoryAttachment historyAttachment() const
+        {
+            if (historyImage) return HistoryAttachment::Image;
+            return readArtifact ? HistoryAttachment::WorkspaceReadArtifact : HistoryAttachment::None;
+        }
         void clearAttachment()
         {
             materialPath.clear();
             imagePath.clear();
             imageSha256.clear();
             historyImage.reset();
-            historyImageChosenAt = 0;
+            readArtifact.reset();
+            readArtifactPreview.clear();
+            historyAttachmentChosenAt = 0;
             excerpt = {};
             excerptPreview.clear();
             file = {};
@@ -347,8 +372,8 @@ private:
     void chooseMaterial();
     void chooseImage();
     void clearComposerAttachment(const QString& origin);
-    void revokeHistoryImageApproval(const QString& origin);
-    void notifyHistoryImageApprovalRevoked(const QString& origin);
+    void revokeHistoryAttachmentApproval(const QString& origin);
+    void notifyHistoryAttachmentApprovalRevoked(const QString& origin, HistoryAttachment attachment);
     bool canSendImage() const;
     void chooseExcerpt(const Message& answer);
     void openModelSettings();
@@ -368,8 +393,16 @@ private:
     void updateHistoryImageActions();
     bool historyImageCurrent(const QString& conversation, const QString& run, const QString& name) const;
     bool historyImageOwnerMatches(const HistoryImageReference& reference) const;
+    bool historyAttachmentOwnerMatches(const QString& conversation, const QString& workspace) const;
     bool canUseHistoryImage(const HistoryImageReference& reference) const;
     void chooseHistoryImage();
+    bool workspaceReadArtifactCurrent(const QString& conversation, const QString& run) const;
+    bool workspaceReadArtifactReferenceCurrent(const WorkspaceReadArtifactReference& reference) const;
+    bool canUseWorkspaceReadArtifact(const WorkspaceReadArtifactReference& reference) const;
+    void chooseWorkspaceReadArtifactExcerpt();
+    void requestWorkspaceReadArtifact(const QString& conversation, const QString& run);
+    void updateWorkspaceReadArtifactActions();
+    void updateWorkspaceReadArtifactSelection();
     void showReport(const Message& message, QWidget* owner = nullptr);
     void showMarkdownReport(QString markdown, QWidget* owner);
     void openDeliverables();
@@ -414,6 +447,17 @@ private:
     loom_ai::ports::WorkspaceSearchScope workspaceSearchRoot_;
     QComboBox* workspaceSearchScope_ = nullptr;
     QPointer<QDialog> workspaceSearchResults_;
+    struct WorkspaceReadArtifactPreview {
+        QString conversation, run;
+        bool pending = true;
+        std::optional<WorkspaceReadArtifactReference> source;
+    };
+    bool workspaceReadArtifactAvailable_ = false;
+    std::optional<WorkspaceReadArtifactPreview> workspaceReadArtifactPreview_;
+    QPointer<QDialog> workspaceReadArtifactDialog_;
+    QLabel* workspaceReadArtifactStatus_ = nullptr;
+    QPlainTextEdit* workspaceReadArtifactText_ = nullptr;
+    QPushButton* workspaceReadArtifactUse_ = nullptr;
     QPushButton* browseFiles_ = nullptr;
     QPushButton* workspaceActions_ = nullptr;
     QPushButton* historySearch_ = nullptr;
@@ -491,6 +535,7 @@ private:
     QFrame* approvalCard_ = nullptr;
     QLabel* approvalTitle_ = nullptr;
     QLabel* approvalDetail_ = nullptr;
+    QCheckBox* approvalRetainReadArtifact_ = nullptr;
     QPlainTextEdit* prompt_ = nullptr;
     ComposerMenu* composerMenu_ = nullptr;
     QLabel* material_ = nullptr;
@@ -519,8 +564,9 @@ private:
         bool lockAttachmentApproval = false;
         QVector<WorkspaceDirectoryReference> directories;
         std::optional<HistoryImageReference> historyImage;
-        quint64 historyImageChosenAt = 0;
-        bool historyImageApprovalRevoked = false;
+        std::optional<WorkspaceReadArtifactExcerpt> readArtifact;
+        quint64 historyAttachmentChosenAt = 0;
+        bool historyAttachmentApprovalRevoked = false;
     };
     QHash<QString, Submitted> submissions_;
     QVector<loom_ai::ports::AgentPreset> routingSkills_;

@@ -11,6 +11,7 @@
 #include <loom_ai/delegated_review.hpp>
 #include <loom_ai/skills.hpp>
 #include <loom_ai/planning.hpp>
+#include <plugin_runtime/service.hpp>
 #include <QObject>
 #include <QSet>
 
@@ -19,7 +20,8 @@ namespace loom_ai {
 class ModelDispatch final : public QObject, public ports::ModelPort, public ports::AgentContextPort, public ports::MaterialSourcePort, public ports::PlanningPort,
                             public ports::DelegatedReviewPort, public ports::SkillModelPort, public ports::SkillRoutingPort,
                             public ports::GoalModelPort, public ports::ReminderProposalModelPort, public ports::WorkspaceSearchAuthorizationPort,
-                            public ports::WorkspaceQueryAuthorizationPort, public ports::WorkspaceReadAuthorizationPort {
+                            public ports::WorkspaceQueryAuthorizationPort, public ports::WorkspaceReadAuthorizationPort,
+                            public ports::WorkspaceReadArtifactAuthorizationPort {
 public:
     using Runner = std::function<ModelResult(const ModelRequest&, const Cancelled&, const TextDelta&)>;
     using Meter = std::function<std::optional<ModelTokenBudget>(const ModelRequest&, const Cancelled&)>;
@@ -47,11 +49,15 @@ public:
     bool admitWorkspaceSearch(QString runId, ModelRequest baseline, ports::WorkspaceSearchScope scope,
                               plugin_runtime::CancellationToken stop, std::function<bool()> scopeCurrent,
                               std::function<bool()> patternsCurrent = {}, std::function<bool()> readCurrent = {});
-    bool approveWorkspaceSearch(const QString& runId, const QString& actionId, bool allow);
+    bool approveWorkspaceSearch(const QString& runId, const QString& actionId, bool allow, bool retainOriginal = false);
+    bool workspaceReadApproval(const QString& runId, const QString& actionId) const;
     QString workspaceSearchApprovalLabel(const QString& runId, const QString& actionId) const;
     std::optional<WorkspaceSearchResult> workspaceSearchResult(const QString& runId) const;
     std::optional<WorkspaceQuerySearchResult> workspaceQueryResult(const QString& runId) const;
     std::optional<ports::WorkspaceSearchArtifactKey> workspaceSearchArtifactKey(const QString& runId) const;
+    std::optional<RetainedWorkspaceRead> retainedWorkspaceRead(const QString& runId) const;
+    std::optional<QByteArray> openWorkspaceReadArtifact(const plugin_runtime::ServiceRef<ports::WorkspaceReadArtifactPort>&,
+                                                        const ports::WorkspaceReadArtifactKey&);
     void release(const QString& runId);
     void invalidateContextMeasurements();
     ModelUsage usage(const QString& runId) const;
@@ -75,6 +81,11 @@ public:
     plugin_runtime::Result<ports::WorkspaceReadSelection> checkout(const ports::WorkspaceReadAction&, const QString& ticket) override;
     plugin_runtime::Result<void> complete(const ports::WorkspaceReadReceipt&, const QString& ticket, const ports::WorkspaceText&) override;
     void discard(const ports::WorkspaceReadAction&, const QString& ticket) override;
+    plugin_runtime::Result<bool> retain(const ports::WorkspaceReadAction&, const ports::WorkspaceReadTicket&,
+                                        const ports::WorkspaceReadSelection&) override;
+    plugin_runtime::Result<void> publish(const ports::WorkspaceReadReceipt&, const QString& ticket,
+                                         const ports::WorkspaceReadArtifactKey&) override;
+    plugin_runtime::Result<void> authorizeOpen(const ports::WorkspaceReadArtifactKey&) override;
     ports::Task generate(ports::ModelStep step, ports::Delta delta,
                          std::shared_ptr<ports::ModelReply> output) override;
     ports::Task measure(ports::ModelStep, int omittedPairs, std::shared_ptr<ports::AgentContextMeasurement>) override;

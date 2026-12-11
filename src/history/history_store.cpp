@@ -118,6 +118,12 @@ QByteArray workspaceSearchOwner(const QString& historyIdentity)
         digest(QByteArrayLiteral("loom.ai.workspace-search-artifact/v1:") + historyIdentity.toLatin1());
 }
 
+QByteArray workspaceReadArtifactOwner(const QString& historyIdentity)
+{
+    return historyIdentity.isEmpty() ? QByteArray{} :
+        digest(QByteArrayLiteral("loom.ai.workspace-read-history/v1:") + historyIdentity.toLatin1());
+}
+
 bool hexDigest(const QByteArray& value)
 {
     return value.size() == 64 && QByteArray::fromHex(value).toHex() == value;
@@ -338,6 +344,21 @@ CREATE TABLE IF NOT EXISTS task_image_snapshots_v1(
     sha256 BLOB NOT NULL CHECK(typeof(sha256)='blob' AND length(sha256)=64));
 )sql";
 static_assert(maxModelImageBytes == 4194304, "Image snapshot limit changes require a schema migration");
+
+// Private locators are outside the event table and the compatible v10 projection.
+constexpr const char* WorkspaceReadArtifactSchema = R"sql(
+CREATE TABLE IF NOT EXISTS workspace_read_artifact_refs_v1(
+    run TEXT PRIMARY KEY NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+    owner_sha256 BLOB NOT NULL CHECK(length(owner_sha256)=64),
+    workspace TEXT NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+    relative_file TEXT NOT NULL,
+    scope_sha256 BLOB NOT NULL CHECK(length(scope_sha256)=64),
+    artifact_id BLOB NOT NULL CHECK(length(artifact_id)=64),
+    action_id TEXT NOT NULL,
+    selection_sha256 BLOB NOT NULL CHECK(length(selection_sha256)=64),
+    projection_sha256 BLOB NOT NULL CHECK(length(projection_sha256)=64),
+    file_sha256 BLOB NOT NULL CHECK(length(file_sha256)=64)) WITHOUT ROWID;
+)sql";
 
 // A title job is scoped to this open history and never restarts after reopening it.
 // Invalidate even an explicit rename to the unchanged fallback, and workspace removal via ON DELETE SET NULL.
@@ -728,6 +749,7 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
     execute(db, ScheduledWorkflowSchema);
     execute(db, RecurringWorkflowSchema);
     execute(db, ImageSnapshotSchema);
+    execute(db, WorkspaceReadArtifactSchema);
     execute(db, PendingTitleSchema);
     execute(db, "INSERT INTO events(run,kind,text) SELECT id,'interrupted','' FROM runs"
                 " WHERE status IN ('running','cancelling');"
@@ -2095,11 +2117,80 @@ bool finishRun(sqlite3* db, bool goalRound, const QString& runId, const QString&
     storeEvent(db, runId, status, text);
     return true;
 }
+
+struct WorkspaceReadHistorySource {
+    QString conversation, workspace;
+    bool archived;
+    ports::WorkspaceRoot root;
+    QByteArray searchMetadata;
+};
+
+std::optional<WorkspaceReadHistorySource> workspaceReadHistorySource(sqlite3* db, const QString& runId)
+{
+    Statement query(db, R"sql(SELECT c.id,w.id,c.archived,w.root_path,w.root_identity,compact.text
+        FROM runs r JOIN tasks t ON t.id=r.task AND t.conversation=r.conversation
+        JOIN conversations c ON c.id=r.conversation JOIN workspaces w ON w.id=c.workspace
+        JOIN events compact ON compact.run=r.id AND compact.kind='workspace_search_result' AND compact.update_id IS NULL
+        WHERE r.id=? AND r.status='completed' AND t.mode='agent' AND t.preset='workspace-search'
+          AND length(CAST(compact.text AS BLOB)) BETWEEN 1 AND 16384
+          AND EXISTS(SELECT 1 FROM admissions a WHERE a.run=r.id AND a.conversation=r.conversation)
+          AND NOT EXISTS(SELECT 1 FROM events origin WHERE origin.run=r.id AND origin.kind='branch_origin' AND origin.update_id IS NULL))sql");
+    query.bind(1, runId);
+    if (!query.next()) return {};
+    WorkspaceReadHistorySource source{query.string(0), query.string(1), query.number(2) != 0,
+                                      {query.string(3), query.string(4)}, query.bytes(5)};
+    if (query.next()) return {};
+    return source;
+}
+
+bool workspaceReadReferenceMatches(const HistoryWorkspaceReadReference& reference, const WorkspaceReadHistorySource& source)
+{
+    const auto& key = reference.key;
+    if (reference.workspaceId != source.workspace || key.workspaceId != source.workspace ||
+        source.root.path.isEmpty() || source.root.identity.isEmpty() || !ports::validWorkspaceReadArtifactKey(key) ||
+        !ports::validWorkspaceReadPath(reference.relativeFile)) return false;
+
+    const auto document = QJsonDocument::fromJson(source.searchMetadata);
+    if (!document.isObject() || document.toJson(QJsonDocument::Compact) != source.searchMetadata) return false;
+    const auto metadata = document.object();
+    const auto version = metadata.value("version").toInt();
+    const auto kind = metadata.value("kind").toString();
+    const bool glob = version == 2 && kind == "glob";
+    if (version != 1 && !glob && !(version == 2 && kind == "regex")) return false;
+    const auto directoryValue = metadata.value("directory");
+    const auto directory = directoryValue.toString();
+    if (!directoryValue.isString() || (!directory.isEmpty() && (!ports::validWorkspaceReadPath(directory) ||
+        !reference.relativeFile.startsWith(directory + '/')))) return false;
+    const ports::WorkspaceSearchScope scope{source.workspace, source.root, directory};
+    if (metadata.value("workspace").toString() != source.workspace ||
+        metadata.value("scope_sha256").toString().toLatin1() != reference.scopeSha256 ||
+        ports::workspaceSearchScopeDigest(scope) != reference.scopeSha256) return false;
+
+    // Rebuild the original file selection from the model-visible hits. A text
+    // match binds the known file digest and the first matched line. A glob binds its path.
+    const auto hits = metadata.value("hits").toArray();
+    if (hits.isEmpty() || hits.size() > ports::maxWorkspaceToolMatches) return false;
+    ports::WorkspaceReadSelection selection{scope, reference.relativeFile, {}, 1};
+    bool discovered = false;
+    for (const auto& item : hits) {
+        const auto hit = item.toObject();
+        if (hit.value("file").toString() != reference.relativeFile) continue;
+        if (glob) { discovered = true; break; }
+        const auto sha = hit.value("sha256").toString().toLatin1();
+        const auto line = hit.value("line").toDouble();
+        if (sha != key.fileSha256 || line < 1 || line > ports::maxWorkspaceReadArtifactBytes + 1 || line != qint64(line)) return false;
+        if (!discovered || qint64(line) < selection.firstLine) selection.firstLine = qint64(line);
+        selection.expectedSha256 = sha;
+        discovered = true;
+    }
+    return discovered && ports::workspaceReadSelectionDigest(selection) == key.selectionSha256;
+}
 } // namespace
 
 bool HistoryStore::finish(const QString& runId, const QString& attemptId, HistoryOutcome outcome, const QString& text,
                           const QStringList& references, const ModelUsage& usage, const QString& reviewMetadata,
-                          const QString& searchMetadata, const std::optional<HistoryWorkspaceSearchReference>& artifact)
+                          const QString& searchMetadata, const std::optional<HistoryWorkspaceSearchReference>& artifact,
+                          const std::optional<HistoryWorkspaceReadReference>& readArtifact)
 {
     auto* db = database_->handle;
     Transaction transaction(db);
@@ -2122,6 +2213,29 @@ bool HistoryStore::finish(const QString& runId, const QString& attemptId, Histor
                                  {"sha256", QString::fromLatin1(artifact->sha256)}};
         storeEvent(db, runId, QStringLiteral("workspace_search_artifact"),
                    QString::fromUtf8(QJsonDocument(record).toJson(QJsonDocument::Compact)));
+    }
+    if (readArtifact) {
+        const auto historyIdentity = reminderScope();
+        const auto owner = workspaceReadArtifactOwner(historyIdentity);
+        const auto source = workspaceReadHistorySource(db, runId);
+        const auto& key = readArtifact->key;
+        require(outcome == HistoryOutcome::Completed && !owner.isEmpty() && readArtifact->historyOwner == historyIdentity &&
+                key.runId == runId && source && !source->archived && workspaceReadReferenceMatches(*readArtifact, *source),
+                "Workspace read artifact requires the original completed run and its authorized workspace");
+        Statement save(db, R"sql(INSERT INTO workspace_read_artifact_refs_v1
+            (run,owner_sha256,workspace,relative_file,scope_sha256,artifact_id,action_id,selection_sha256,projection_sha256,file_sha256)
+            VALUES(?,?,?,?,?,?,?,?,?,?))sql");
+        save.bind(1, runId);
+        save.bind(2, owner);
+        save.bind(3, readArtifact->workspaceId);
+        save.bind(4, readArtifact->relativeFile);
+        save.bind(5, readArtifact->scopeSha256);
+        save.bind(6, key.id);
+        save.bind(7, key.actionId);
+        save.bind(8, key.selectionSha256);
+        save.bind(9, key.projectionSha256);
+        save.bind(10, key.fileSha256);
+        save.next();
     }
     transaction.commit();
     return true;
@@ -2324,6 +2438,29 @@ std::optional<HistoryWorkspaceSearchRecord> HistoryStore::workspaceSearchRecord(
         !ports::validWorkspaceSearchArtifactKey(key) || !hexDigest(sha256)) return result;
     result.artifact = HistoryWorkspaceSearchReference{std::move(key), sha256};
     return result;
+}
+
+std::optional<HistoryWorkspaceReadReference> HistoryStore::workspaceReadArtifact(
+    const QString& conversationId, const QString& runId, bool archived, const QString& workspaceId) const
+{
+    if (conversationId.isEmpty() || runId.isEmpty() || workspaceId.isEmpty()) return {};
+    const auto historyIdentity = reminderScope();
+    const auto owner = workspaceReadArtifactOwner(historyIdentity);
+    if (owner.isEmpty()) return {};
+    auto* db = database_->handle;
+    Statement stored(db, R"sql(SELECT relative_file,scope_sha256,artifact_id,action_id,selection_sha256,projection_sha256,file_sha256
+        FROM workspace_read_artifact_refs_v1 WHERE run=? AND owner_sha256=? AND workspace=?)sql");
+    stored.bind(1, runId);
+    stored.bind(2, owner);
+    stored.bind(3, workspaceId);
+    if (!stored.next()) return {};
+
+    HistoryWorkspaceReadReference reference{historyIdentity, workspaceId, stored.string(0), stored.bytes(1),
+        {stored.bytes(2), workspaceId, runId, stored.string(3), stored.bytes(4), stored.bytes(5), stored.bytes(6)}};
+    const auto source = workspaceReadHistorySource(db, runId);
+    if (!source || source->conversation != conversationId || source->archived != archived ||
+        !workspaceReadReferenceMatches(reference, *source)) return {};
+    return reference;
 }
 
 namespace {
@@ -2557,7 +2694,7 @@ bool HistoryStore::appendPublicEvent(const QString& runId, const QString& update
     static const QSet<QString> ownedKinds{"running", "cancelling", "cancelled", "completed",
                                          "failed", "interrupted", "reference", "branch_origin", "model_usage", "plan_progress",
                                          "workspace_review_requested", "workspace_review", "workspace_search_result",
-                                         "workspace_search_artifact"};
+                                         "workspace_search_artifact", "workspace_read_artifact"};
     require(!ownedKinds.contains(kind), "Run transitions and report references must be committed by the history owner");
     auto* db = database_->handle;
     Transaction transaction(db);
@@ -2754,13 +2891,14 @@ QVector<HistoryTurn> HistoryStore::turns(const QString& conversationId, HistoryT
 {
     auto* db = database_->handle;
     Statement query(db, R"sql(SELECT t.id,r.id,r.attempt,t.prompt,t.provider,t.model,t.endpoint,
-        r.status,r.text,t.mode,t.preset,i.name,i.mime_type,i.sha256 FROM runs r JOIN tasks t ON r.task=t.id
-        LEFT JOIN task_image_snapshots_v1 i ON i.task=t.id AND ?
-        WHERE r.conversation=? AND (? OR t.mode<>'goal') ORDER BY r.rowid)sql");
+        r.status,r.text,t.mode,t.preset,i.name,i.mime_type,i.sha256,
+        (?1 AND EXISTS(SELECT 1 FROM workspace_read_artifact_refs_v1 artifact WHERE artifact.run=r.id)),c.archived,c.workspace
+        FROM runs r JOIN tasks t ON r.task=t.id JOIN conversations c ON c.id=r.conversation
+        LEFT JOIN task_image_snapshots_v1 i ON i.task=t.id AND ?1
+        WHERE r.conversation=?2 AND (?1 OR t.mode<>'goal') ORDER BY r.rowid)sql");
     const auto transcript = qint64(scope == HistoryTurnScope::Transcript);
     query.bind(1, transcript);
     query.bind(2, conversationId);
-    query.bind(3, transcript);
     QVector<HistoryTurn> result;
     while (query.next()) {
         HistoryTurn turn{query.string(0), query.string(1), query.string(2), query.string(3), query.string(4),
@@ -2774,6 +2912,9 @@ QVector<HistoryTurn> HistoryStore::turns(const QString& conversationId, HistoryT
         }
         const HistoryImage image{query.string(11), {}, query.string(12), query.bytes(13)};
         if (validImageMetadata(image) && hexDigest(image.sha256)) turn.image = image;
+        if (query.number(14))
+            turn.hasWorkspaceReadArtifact = workspaceReadArtifact(conversationId, turn.runId, query.number(15) != 0,
+                                                                 query.string(16)).has_value();
         result.push_back(std::move(turn));
     }
     return result;

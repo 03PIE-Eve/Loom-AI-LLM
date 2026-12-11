@@ -1352,7 +1352,8 @@ void child(const QStringList& original, const QString& phase, const QString& dir
                            phase.startsWith("recurring-") ||
                            phase == "run-media-preview" || phase == "image-attach";
     const auto timeout = phase == "live-agent-workspace-query" ? 415000 :
-        (phase == "live-agent-workspace-search" || phase == "live-agent-workspace-read" ||
+        (phase == "live-agent-workspace-search" || phase == "live-agent-workspace-read" || phase == "live-read-artifact-reuse" ||
+         phase == "reopen-read-artifact-reuse" ||
          phase == "live-agent-workspace-artifact") ? 235000 : phase.startsWith("goal-") ? 155000 :
         phase == "reminder-management" ? 220000 : phase == "image-attach" || phase.startsWith("image-reuse-") ? 175000 :
         phase.startsWith("auto-compaction-") ? 210000 : phase == "auto-title-live" ? 100000 :
@@ -1438,6 +1439,7 @@ int main(int argc, char** argv)
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
                 live == "live-agent-workspace-search" || live == "legacy-agent-workspace-search" ||
                 live == "live-agent-workspace-query" || live == "live-agent-workspace-read" ||
+                live == "live-read-artifact-reuse" || live == "reopen-read-artifact-reuse" ||
                 live == "workspace-query-upgrade" || live == "default-history" || live == "image-attach" ||
                 live == QStringLiteral("live") || live == QStringLiteral("live-tool")
                 || live == QStringLiteral("live-plan") || live == QStringLiteral("live-summary") || live == QStringLiteral("live-catalog"),
@@ -1568,6 +1570,12 @@ int main(int argc, char** argv)
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated Agent workspace read trial");
                 child(arguments, live, shared);
                 child(arguments, "reopen-agent-workspace-read", shared);
+                return 0;
+            }
+            if (live.endsWith("-read-artifact-reuse")) {
+                const auto shared = qEnvironmentVariable("LOOM_AI_READ_ARTIFACT_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated read artifact reuse trial");
+                child(arguments, live, shared);
                 return 0;
             }
             if (live == "live-workspace-review") {
@@ -1765,6 +1773,35 @@ int main(int argc, char** argv)
             if (phase.endsWith("-agent-workspace-query")) exerciseAgentWorkspaceQuery(host, root, input.evidence, reopen);
             else if (phase.endsWith("-agent-workspace-read")) exerciseAgentWorkspaceRead(host, root, input.evidence, reopen);
             else exerciseAgentWorkspaceSearch(host, root, input.evidence, phase);
+            host.close();
+        }
+        else if (phase.endsWith("-read-artifact-reuse")) {
+            const QDir trial(root);
+            const auto files = QStringLiteral("org.loom.ai.tool.files");
+            const bool reopen = phase == "reopen-read-artifact-reuse";
+            InstalledHost host(input.runtime, trial.filePath("workspace"));
+            if (!reopen) {
+                install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+                host.showChat();
+                waitForDirectOnly(host);
+                install(host, qEnvironmentVariable("LOOM_AI_TEST_FILES_PACKAGE"), files);
+                install(host, input.harnessPackage, harness);
+                host.configureEntry("loom.ai.harness", {{"journalDir", trial.filePath("journal")}});
+                install(host, input.agentPackage, agent);
+            } else {
+                host.showChat();
+                waitForDirectOnly(host);
+                verify(host.published<ports::HarnessPort>(ports::harnessKey), "Harness did not reopen the saved artifact store");
+                until([&] { return !host.published<ports::WorkspaceFilesPort>(ports::workspaceFilesKey); },
+                      "cold local artifact view unexpectedly had a Files provider");
+            }
+            exerciseReadArtifactReuse(host, root, input.evidence, reopen);
+            if (!reopen) {
+                host.setEnabled(agent, false);
+                host.setEnabled(files, false);
+                waitForDirectOnly(host);
+            }
             host.close();
         }
         else if (phase.startsWith("workspace-query-")) {

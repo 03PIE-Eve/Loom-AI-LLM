@@ -4,6 +4,7 @@
 #include <loom_ai/conversation_goal.hpp>
 #include <loom_ai/scheduled_workflow.hpp>
 #include <loom_ai/scheduled_workflow_calendar.hpp>
+#include <loom_ai/workspace_read_artifact.hpp>
 #include <loom_ai/workspace_search_artifact.hpp>
 
 #include <QByteArray>
@@ -39,6 +40,12 @@ struct HistoryWorkspaceSearchReference {
 struct HistoryWorkspaceSearchRecord {
     QString metadata;
     std::optional<HistoryWorkspaceSearchReference> artifact;
+};
+
+struct HistoryWorkspaceReadReference {
+    QString historyOwner, workspaceId, relativeFile;
+    QByteArray scopeSha256;
+    ports::WorkspaceReadArtifactKey key;
 };
 
 enum class HistorySearchKind { Prompt, Answer };
@@ -92,6 +99,7 @@ struct HistoryTurn {
     QString mode;
     QString presetId;
     std::optional<HistoryImage> image; // Transcript metadata only. Preview and retry load bytes on demand.
+    bool hasWorkspaceReadArtifact = false;
 };
 
 struct HistoryEvent {
@@ -285,7 +293,8 @@ public:
     bool requestCancel(const QString& runId);
     bool finish(const QString& runId, const QString& attemptId, HistoryOutcome outcome, const QString& text,
                 const QStringList& references = {}, const ModelUsage& usage = {}, const QString& reviewMetadata = {},
-                const QString& searchMetadata = {}, const std::optional<HistoryWorkspaceSearchReference>& artifact = {});
+                const QString& searchMetadata = {}, const std::optional<HistoryWorkspaceSearchReference>& artifact = {},
+                const std::optional<HistoryWorkspaceReadReference>& readArtifact = {});
     std::optional<QString> firstTurnTitlePrompt(const HistoryAdmission&, const QString& model, const QString& endpoint) const;
     // An empty or invalid result consumes the candidate and keeps the fallback.
     bool applyFirstTurnTitle(const HistoryAdmission&, const QString& model, const QString& endpoint, const QString& title,
@@ -302,6 +311,8 @@ public:
     QVector<HistoryEvent> eventsAfter(const QString& conversationId, qint64 cursor) const;
     QVector<HistoryDelegatedReview> delegatedReviews(const QString& conversationId) const;
     std::optional<HistoryWorkspaceSearchRecord> workspaceSearchRecord(const QString& conversationId, const QString& runId) const;
+    std::optional<HistoryWorkspaceReadReference> workspaceReadArtifact(
+        const QString& conversationId, const QString& runId, bool archived, const QString& workspaceId) const;
     QString reminderScope() const;
     bool recordReminder(const QString& scope, const HistoryReminder& reminder);
     QVector<HistoryReminder> reminderInbox(const QString& conversationId = {}) const;

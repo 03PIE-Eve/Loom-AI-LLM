@@ -1,12 +1,14 @@
 #pragma once
 #include "workspace_browser.hpp"
 #include <loom_ai/workspace_read_tool.hpp>
+#include <loom_ai/workspace_read_artifact.hpp>
 #include <loom_ai/workspace_search_artifact.hpp>
 #include <plugin_runtime/qt/scheduler.hpp>
 #include <QPointer>
 #include <optional>
 
 namespace loom_ai {
+class ModelDispatch;
 // Independent optional binding. It cannot enumerate files, accept materials or call the model.
 class WorkspaceSearchConnection final : public QObject {
 public:
@@ -16,15 +18,20 @@ public:
     void detach();
     void attach(plugin_runtime::ServiceRef<ports::WorkspaceReadToolPort>, plugin_runtime::CancellationToken);
     void attach(plugin_runtime::ServiceRef<ports::WorkspaceSearchArtifactPort>, plugin_runtime::CancellationToken);
+    void attach(plugin_runtime::ServiceRef<ports::WorkspaceReadArtifactPort>, plugin_runtime::CancellationToken);
     void detachQuery();
     void detachRead();
     void detachArtifact();
+    void detachReadArtifact();
     void bind(loom::ai::ui::WorkspaceBrowser* panel);
     bool available() const;
     bool queryAvailable() const;
     bool readAvailable() const;
     bool artifactAvailable() const;
+    bool readArtifactAvailable() const;
     std::optional<ports::WorkspaceSearchArtifact> openArtifact(const ports::WorkspaceSearchArtifactKey&) const;
+    std::optional<QByteArray> openReadArtifact(ModelDispatch&, const ports::WorkspaceReadArtifactKey&) const;
+    plugin_runtime::CancellationToken readArtifactLifetime() const { return readArtifact_.lifetime; }
     plugin_runtime::CancellationToken lifetime() const { return literal_.lifetime; }
     plugin_runtime::CancellationToken queryLifetime() const { return query_.lifetime; }
     plugin_runtime::CancellationToken readLifetime() const { return read_.lifetime; }
@@ -48,6 +55,7 @@ private:
     Binding<ports::WorkspaceQueryPort> query_;
     Binding<ports::WorkspaceReadToolPort> read_;
     Binding<ports::WorkspaceSearchArtifactPort> artifact_;
+    Binding<ports::WorkspaceReadArtifactPort> readArtifact_;
     int pending_ = 0;
 };
 }
