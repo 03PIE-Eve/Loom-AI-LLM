@@ -254,6 +254,11 @@ void WorkbenchView::buildPage()
     scheduledWorkflowButton_->hide();
     header->addWidget(scheduledWorkflowButton_);
     connect(scheduledWorkflowButton_, &QPushButton::clicked, this, &WorkbenchView::openScheduledWorkflows);
+    workflowSchedulesButton_ = new QPushButton(tr("工作流预约"), main);
+    workflowSchedulesButton_->setObjectName(QStringLiteral("loomAiWorkflowSchedules"));
+    workflowSchedulesButton_->hide();
+    header->addWidget(workflowSchedulesButton_);
+    connect(workflowSchedulesButton_, &QPushButton::clicked, this, &WorkbenchView::openWorkflowSchedules);
     goalButton_ = new QPushButton(tr("目标"), main);
     goalButton_->setObjectName("loomAiGoal");
     goalButton_->hide();
@@ -622,6 +627,7 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
         setPlanReview(std::nullopt);
         setUserQuestion(std::nullopt);
         closeWorkflowForm();
+        closeWorkflowSchedules();
         workflowDisclosures_.clear();
         closeReportPreview();
     }
@@ -756,6 +762,9 @@ void WorkbenchView::setHistoryRequired(bool required, bool canChoose)
         dismissWorkspaceSearchArtifact();
         dismissWorkspaceReadArtifact();
         dismissScheduledWorkflows();
+        closeWorkflowSchedules();
+        closeWorkflowForm();
+        workflowFormDrafts_.clear();
         closeHistoryImage();
         const auto origins = drafts_.keys();
         for (const auto& origin : origins)
@@ -1997,6 +2006,7 @@ void WorkbenchView::setHistoryImageScope(const QString& conversation, const QStr
         historyImageScope_->archived == archived) return;
     historyImageScope_ = HistoryImageScope{conversation, workspace, archived};
     closeWorkflowForm();
+    closeWorkflowSchedules();
     setPlanReview(std::nullopt);
     setUserQuestion(std::nullopt);
     closeReportPreview();

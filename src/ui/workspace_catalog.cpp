@@ -181,6 +181,8 @@ void WorkbenchView::buildWorkspaceSelector(QVBoxLayout& layout, QWidget* sidebar
         closeHistoryImage();
         if (selectedWorkspace_ != id || allWorkspaces_ != all) {
             closeReportPreview();
+            closeWorkflowScheduleEditor();
+            closeWorkflowSchedules();
             dismissWorkspaceReadArtifact();
             revokeHistoryAttachmentApproval(activeId_);
             updateControls();
@@ -525,6 +527,8 @@ void WorkbenchView::setWorkspaces(const QVector<WorkspaceSummary>& groups, const
     if (groups != workspaces_ || scopeChanged) sessionCatalogDirty_ = true;
     if (scopeChanged) {
         closeReportPreview();
+        closeWorkflowScheduleEditor();
+        closeWorkflowSchedules();
         closeHistorySearch();
         closeHistoryImage();
         dismissWorkspaceReadArtifact();

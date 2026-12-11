@@ -1389,7 +1389,8 @@ void child(const QStringList& original, const QString& phase, const QString& dir
                process.exitStatus() == QProcess::CrashExit, "did not interrupt the held model reply in the installed host");
         return;
     }
-    const bool liveModel = phase.startsWith("live") || phase == "workflow-retry" || phase == "workflow-template-resume" || phase == "scheduled-deliver" ||
+    const bool liveModel = phase.startsWith("live") || phase == "workflow-retry" || phase == "workflow-template-resume" ||
+                           phase == "workflow-template-schedule-create" || phase == "workflow-template-schedule-deliver" || phase == "scheduled-deliver" ||
                            phase.startsWith("recurring-") ||
                            phase == "run-media-preview" || phase == "image-attach";
     const auto timeout = phase == "live-agent-workspace-query" ? 415000 :
@@ -1463,7 +1464,8 @@ int main(int argc, char** argv)
             const QStringList planReviewPhases{"plan-review-init", "plan-review-draft", "plan-review-decide", "plan-review-reopen"};
             const QStringList userQuestionPhases{"user-question-init", "user-question-draft", "user-question-resolve", "user-question-reopen"};
             const QStringList workflowTemplatePhases{"workflow-template-init", "workflow-template-start", "workflow-template-resume",
-                "workflow-template-cancel", "workflow-template-reopen", "workflow-template-standalone"};
+                "workflow-template-cancel", "workflow-template-reopen", "workflow-template-standalone", "workflow-template-schedule-init",
+                "workflow-template-schedule-create", "workflow-template-schedule-deliver", "workflow-template-schedule-reopen"};
             const QStringList directoryReferencePhases{"directory-reference-init", "directory-reference-reopen",
                                                        "directory-reference-replaced-root"};
 #ifdef LOOM_AI_TEST_AGENT_CONTEXT
@@ -2064,6 +2066,20 @@ int main(int argc, char** argv)
             }
             host.showChat();
             if (phase != "user-question-init") exerciseInstalledUserQuestion(host, phase, input.evidence);
+            host.close();
+        }
+        else if (phase.startsWith("workflow-template-schedule-")) {
+            const QDir trial(root);
+            InstalledHost host(input.runtime, trial.filePath("workspace"));
+            if (phase == "workflow-template-schedule-init") {
+                install(host, input.agentPackage, agent);
+                install(host, input.harnessPackage, harness);
+                host.configureEntry("loom.ai.harness", {{"journalDir", trial.absoluteFilePath("journal")}});
+                install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+                host.configureEntry("loom.ai.agent", {{"workflowDir", trial.absoluteFilePath("agent-workflows")}});
+                host.showChat();
+            } else exerciseInstalledWorkflowSchedule(host, phase, input.evidence);
             host.close();
         }
         else if (phase.startsWith("workflow-template-")) {

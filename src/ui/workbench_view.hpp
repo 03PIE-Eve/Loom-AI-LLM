@@ -4,6 +4,7 @@
 #include "goal_editor.hpp"
 #include "scheduled_workflow_dialog.hpp"
 #include "user_question_card.hpp"
+#include "workflow_schedule_view.hpp"
 #include <loom_ai/agent_presets.hpp>
 #include <loom_ai/plan_review.hpp>
 #include <loom_ai/workflow_template.hpp>
@@ -26,6 +27,7 @@
 class QCheckBox;
 class QComboBox;
 class QFrame;
+class QListWidget;
 class QFileDialog;
 class QHBoxLayout;
 class QDialog;
@@ -220,6 +222,9 @@ public:
     void setAgentAvailable(bool available, const QString& reason = {});
     void setPresets(const QVector<PresetChoice>& choices, const QString& selectedId);
     void setWorkflowTemplates(const QVector<loom_ai::ports::WorkflowTemplateDefinition>& templates);
+    void setWorkflowScheduleAccess(bool manage, bool once, bool recurring);
+    void showWorkflowSchedules(const QString& conversation, const QString& workspace, const QVector<WorkflowScheduleRow>& rows);
+    void invalidateWorkflowScheduleApproval();
     void setApproval(const Approval& approval);
     void setPlanReview(std::optional<PlanReviewView> review);
     void setUserQuestion(std::optional<UserQuestionView> current, QVector<UserQuestionView> earlier = {});
@@ -305,6 +310,9 @@ Q_SIGNALS:
     void workflowRequested(const QString& templateId, const QVector<loom_ai::ports::WorkflowTextField>& fields);
     void workflowResumeRequested(const loom_ai::ports::WorkflowRunIdentity& identity);
     void workflowCancelRequested(const loom_ai::ports::WorkflowRunIdentity& identity);
+    void workflowScheduleRequested(const QString& conversation, const QString& workspace, const WorkflowScheduleDraft& draft);
+    void workflowSchedulesRequested(const QString& conversation, const QString& workspace);
+    void workflowScheduleCancelRequested(const QString& conversation, const QString& workspace, const QString& id);
     void stopRequested();
     void modelSettingsRequested(const QString& provider, const QString& model,
                                 const QString& endpoint, const QString& apiKey, bool clearApiKey, bool imageInputEnabled,
@@ -418,6 +426,16 @@ private:
     void closeWorkflowForm();
     void updateWorkflowControls();
     void addWorkflowRun(QVBoxLayout& layout, const Message& message);
+    bool canScheduleTemplate() const;
+    bool workflowScheduleOwnerCurrent(const QString& conversation, const QString& workspace) const;
+    void openWorkflowScheduleEditor(const loom_ai::ports::WorkflowTemplateDefinition& definition,
+                                    QVector<loom_ai::ports::WorkflowTextField> fields);
+    void openWorkflowScheduleApproval(const QString& conversation, const QString& workspace,
+                                      const loom_ai::ports::WorkflowTemplateDefinition& definition, WorkflowScheduleDraft draft);
+    void closeWorkflowScheduleEditor();
+    void openWorkflowSchedules();
+    void closeWorkflowSchedules();
+    void updateWorkflowScheduleControls();
     void chooseMaterial();
     void chooseImage();
     void clearComposerAttachment(const QString& origin);
@@ -615,6 +633,13 @@ private:
     QPointer<QDialog> workflowForm_;
     QPointer<QMenu> workflowMenu_;
     QVector<loom_ai::ports::WorkflowTemplateDefinition> workflowTemplates_;
+    QHash<QString, QVector<loom_ai::ports::WorkflowTextField>> workflowFormDrafts_;
+    QPushButton* workflowSchedulesButton_ = nullptr;
+    QPointer<QPushButton> workflowScheduleAction_;
+    QPointer<QDialog> workflowScheduleEditor_, workflowScheduleApproval_, workflowSchedulesDialog_;
+    QPointer<QListWidget> workflowScheduleRows_;
+    QPointer<QPushButton> workflowScheduleRevoke_;
+    bool workflowScheduleManage_ = false, workflowScheduleOnce_ = false, workflowScheduleRecurring_ = false;
     struct WorkflowDisclosure {
         loom_ai::ports::WorkflowStatus status;
         bool open;

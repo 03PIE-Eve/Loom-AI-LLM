@@ -208,6 +208,12 @@ SessionController::SessionController(QString directory, std::shared_ptr<ModelDis
       scheduler_(std::make_shared<pr::qt::QtScheduler>(this))
 {
     reminders_.setModel(model_);
+    schedules_.setTemplateCallbacks({
+        [this](const QString& id) { return workflows_.offersSchedule(id); },
+        [this](HistoryWorkflow run) { return workflows_.startScheduled(std::move(run)); },
+        [this](const ports::WorkflowRunIdentity& identity) { workflows_.revokeScheduled(identity); },
+        [this](const QVector<HistoryTemplateSchedule>& rows) { renderWorkflowSchedules(rows); }
+    });
     timer_.setInterval(20);
     connect(&timer_, &QTimer::timeout, this, [this] { poll(); });
     if (!directory.isEmpty()) openDirectory(directory);
@@ -355,6 +361,7 @@ std::unique_ptr<QWidget> SessionController::createPage()
         [this, owner = view.get()](const ports::WorkflowRunIdentity& identity) {
             if (page_ == owner) workflows_.cancel(identity);
         });
+    bindWorkflowSchedules(view.get());
     connect(page_, &View::planStepCheckRequested, this,
             [this](const QString& conversation, const QString& id, const QString& step, bool checked) {
         if (stopping_ || !open_ || conversation.isEmpty() || selected_ != conversation) return;
@@ -642,8 +649,10 @@ void SessionController::openDirectory(const QString& directory, bool remember)
         const auto reminderScope = db->reminderScope();
         const auto scheduleScope = db->scheduledWorkflowScope();
         const auto recurringScope = db->recurringWorkflowScope();
+        const auto templateScope = db->templateScheduleScope();
+        const auto templateCalendarScope = db->templateScheduleScope(true);
         return [this, directory, remember, settings, conversations, workspace, indexed, catalogMode, collapsed, catalogOrder,
-                reminderScope, scheduleScope, recurringScope] {
+                reminderScope, scheduleScope, recurringScope, templateScope, templateCalendarScope] {
             opening_ = false;
             if (stopping_) return;
             open_ = true;
@@ -662,6 +671,7 @@ void SessionController::openDirectory(const QString& directory, bool remember)
             }
             reminders_.setScope(reminderScope);
             schedules_.setScope(scheduleScope, recurringScope);
+            schedules_.setTemplateScopes(templateScope, templateCalendarScope);
             const auto ordered = catalogOrder_.visibleOrder(conversations, sessionCatalogMode_ == "flat");
             load(ordered.isEmpty() ? QString{} : ordered.first().id);
             if (remember && !saveHistoryLocation(historyChoice_, directory))
@@ -684,7 +694,10 @@ void SessionController::saveSettings(QString provider, QString model, QString en
     const bool routeChanged = settings_.provider != provider || settings_.model != model.trimmed() ||
         settings_.endpoint != url.toString() || !key.isEmpty() || clearKey;
     const bool imageRouteChanged = routeChanged || settings_.imageInputEnabled != images;
-    if (routeChanged) workflows_.interrupt();
+    if (routeChanged) {
+        workflows_.interrupt();
+        if (page_) page_->invalidateWorkflowScheduleApproval();
+    }
     if (imageRouteChanged || autoCompactContext != settings_.autoCompactContext) revokeHistoryAttachmentReferences();
     if (routeChanged || !autoCompactContext || settings_.imageInputEnabled != images) {
         for (const auto& run : admitting_)
@@ -698,6 +711,7 @@ void SessionController::saveSettings(QString provider, QString model, QString en
     if (clearKey) error = clearModelCredential(url);
     else if (!key.isEmpty()) error = saveModelCredential(url, key);
     if (!error.isEmpty()) { showError(error); return; }
+    if (routeChanged) schedules_.invalidateTemplateRoute();
     if (imageRouteChanged) model_->invalidateContextMeasurements();
     QSettings prefs(prefsFile(directory_), QSettings::IniFormat);
     prefs.setValue("provider", provider);
@@ -1092,7 +1106,7 @@ void SessionController::retry(const QString& taskId)
 {
     if (!open_ || !historyReady_ || stopping_ || runs_.contains(selected_) || admitting_.contains(selected_) ||
         goalAgent_.busyFor(selected_) || planReviews_.busyFor(selected_) || userQuestions_.busyFor(selected_) ||
-        userQuestions_.waitingFor(selected_) || workflows_.busyFor(selected_)) return;
+        userQuestions_.waitingFor(selected_) || workflows_.busyFor(selected_) || schedules_.busyFor(selected_)) return;
     auto existing = std::find_if(turns_.crbegin(), turns_.crend(), [&](const auto& t) { return t.taskId == taskId; });
     if (existing == turns_.crend() || existing->status == "completed" || existing->mode == "goal") return;
     const auto original = *existing;
@@ -2040,6 +2054,7 @@ void SessionController::poll()
     if (!stopping_ && lifetime_.isCancellationRequested()) stop();
     if (agent_ && agentLifetime_.isCancellationRequested()) detachAgent();
     goalAgent_.poll();
+    workflows_.pollExpiry();
     for (const auto& run : admitting_.values()) pollCompaction(run);
     for (const auto& run : runs_.values()) {
         if (run->scheduledExpiry && !scheduledWorkflowCurrent(*run)) run->stop.requestCancel();

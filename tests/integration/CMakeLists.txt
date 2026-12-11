@@ -25,6 +25,7 @@ option(LOOM_AI_TEST_DIAGNOSTIC_CODES "Verify run diagnostic codes and the instal
 option(LOOM_AI_TEST_PLAN_REVIEW "Verify installed LLM and Agent plan review across cold starts" OFF)
 option(LOOM_AI_TEST_USER_QUESTION "Verify installed LLM and released Agent user questions across cold starts" OFF)
 option(LOOM_AI_TEST_WORKFLOW_TEMPLATE "Verify a manual workflow with the installed LLM and released Agent" OFF)
+option(LOOM_AI_TEST_WORKFLOW_TEMPLATE_SCHEDULE "Verify scheduled workflows with the installed LLM and released Agent and Harness" OFF)
 option(LOOM_AI_TEST_DIRECTORY_REFERENCE "Verify composer directory references with installed LLM and Files packages" OFF)
 option(LOOM_AI_TEST_DELEGATED_REVIEW "Verify installed delegated-review providers and cold report recovery" OFF)
 option(LOOM_AI_TEST_SKILLS "Verify installed Wuwe skills, command activation and current-text model scope" OFF)
@@ -185,6 +186,15 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/workflow_template_wire.py" $<TARGET_FILE:loom_ai_installed_test>
             "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "${LOOM_AI_TEST_AGENT}" "" "" "${CMAKE_BINARY_DIR}/artifacts")
         set_tests_properties(ai.installed_workflow_template PROPERTIES TIMEOUT 310 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endif()
+    if(LOOM_AI_TEST_WORKFLOW_TEMPLATE_SCHEDULE)
+        if(NOT EXISTS "${LOOM_AI_TEST_AGENT}" OR NOT EXISTS "${LOOM_AI_TEST_HARNESS}")
+            message(FATAL_ERROR "Scheduled template acceptance requires the released Agent and Harness packages")
+        endif()
+        add_test(NAME ai.installed_workflow_template_schedule COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/workflow_template_schedule_wire.py" $<TARGET_FILE:loom_ai_installed_test>
+            "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "${LOOM_AI_TEST_AGENT}" "${LOOM_AI_TEST_HARNESS}" "" "${CMAKE_BINARY_DIR}/artifacts")
+        set_tests_properties(ai.installed_workflow_template_schedule PROPERTIES TIMEOUT 240 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endif()
     if(LOOM_AI_TEST_DIRECTORY_REFERENCE)
         if(NOT EXISTS "${LOOM_AI_TEST_FILES}")

@@ -466,6 +466,40 @@ CREATE TRIGGER IF NOT EXISTS revoke_workflow_on_conversation_scope_v1
     END;
 )sql";
 
+constexpr const char* TemplateScheduleSchema = R"sql(
+CREATE TABLE IF NOT EXISTS template_schedule_grants_v1(
+    scope TEXT NOT NULL, id TEXT NOT NULL,
+    conversation TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE, workspace TEXT NOT NULL,
+    due_ms INTEGER NOT NULL, calendar_rule BLOB NOT NULL,
+    title TEXT NOT NULL, template TEXT NOT NULL,
+    provider TEXT NOT NULL, model TEXT NOT NULL, endpoint TEXT NOT NULL,
+    fields BLOB NOT NULL, input_digest BLOB NOT NULL CHECK(typeof(input_digest)='blob' AND length(input_digest)=64),
+    approved_ms INTEGER NOT NULL CHECK(approved_ms>0), expires_ms INTEGER NOT NULL CHECK(expires_ms>approved_ms),
+    max_admitted INTEGER NOT NULL CHECK(max_admitted>0),
+    state TEXT NOT NULL CHECK(state IN ('arming','armed','cancelled','expired','exhausted','route_changed',
+                                        'scope_changed','invalid_rule','missed')),
+    CHECK((due_ms>0 AND length(calendar_rule)=0 AND max_admitted=1) OR (due_ms=0 AND length(calendar_rule)>0)),
+    PRIMARY KEY(scope,id)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS template_schedule_occurrences_v1(
+    scope TEXT NOT NULL, schedule TEXT NOT NULL, due_ms INTEGER NOT NULL CHECK(due_ms>0),
+    disposition TEXT NOT NULL CHECK(disposition IN ('admitted','skipped')),
+    run TEXT UNIQUE REFERENCES workflow_template_runs_v1(run) ON DELETE SET NULL,
+    acknowledged INTEGER NOT NULL DEFAULT 0 CHECK(acknowledged IN (0,1)),
+    dispatch_started INTEGER NOT NULL DEFAULT 0 CHECK(dispatch_started IN (0,1)),
+    CHECK(disposition='admitted' OR (run IS NULL AND dispatch_started=0 AND acknowledged=0)),
+    CHECK(dispatch_started=0 OR acknowledged=1),
+    PRIMARY KEY(scope,schedule,due_ms),
+    FOREIGN KEY(scope,schedule) REFERENCES template_schedule_grants_v1(scope,id) ON DELETE CASCADE) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS template_schedule_conversation_v1 ON template_schedule_grants_v1(conversation);
+CREATE TRIGGER IF NOT EXISTS revoke_template_schedule_on_conversation_scope_v1
+    AFTER UPDATE OF workspace,archived ON conversations
+    WHEN NEW.workspace IS NOT OLD.workspace OR NEW.archived IS NOT OLD.archived
+    BEGIN
+        UPDATE template_schedule_grants_v1 SET state='scope_changed',fields=X''
+            WHERE conversation=NEW.id AND state IN ('arming','armed','exhausted');
+    END;
+)sql";
+
 // A title job is scoped to this open history and never restarts after reopening it.
 // Invalidate even an explicit rename to the unchanged fallback, and workspace removal via ON DELETE SET NULL.
 constexpr const char* PendingTitleSchema = R"sql(
@@ -841,7 +875,7 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
     if (version == 0 && application == 0 && scalar(db, "SELECT count(*) FROM sqlite_schema") == 0) {
         execute(db, Schema);
     } else {
-        require(version >= 1 && version <= 10 && application == 1280266061, "Unsupported history database");
+        require(version >= 1 && version <= 11 && application == 1280266061, "Unsupported history database");
     }
     if (version < 2) execute(db, CatalogMigration);
     if (version < 3) execute(db, UsageMigration);
@@ -867,6 +901,7 @@ HistoryStore::HistoryStore(const QString& directory) : database_(std::make_uniqu
     execute(db, PlanReviewSchema);
     execute(db, UserQuestionSchema);
     execute(db, WorkflowTemplateSchema);
+    execute(db, TemplateScheduleSchema);
     execute(db, PendingTitleSchema);
     execute(db, "INSERT INTO events(run,kind,text) SELECT id,'interrupted','' FROM runs"
                 " WHERE status IN ('running','cancelling');"
@@ -2524,6 +2559,7 @@ bool moveQuestionRun(sqlite3* db, const QString& run, const char* from, const ch
 
 using WorkflowStatus = ports::WorkflowStatus;
 constexpr auto extractionStage = "extract-requirements";
+constexpr char templateScheduleRequestPrefix[] = "template-schedule/";
 constexpr int maxWorkflowFieldsBytes = 8 * 1024 * 1024;
 constexpr int maxWorkflowStageBytes = 1024 * 1024;
 constexpr int maxWorkflowStagesBytes = 256 * 1024;
@@ -2583,6 +2619,20 @@ QByteArray encodeWorkflowFields(const QVector<ports::WorkflowTextField>& fields)
     return QJsonDocument(rows).toJson(QJsonDocument::Compact);
 }
 
+std::optional<QVector<ports::WorkflowTextField>> readWorkflowFields(const QByteArray& bytes)
+{
+    const auto document = QJsonDocument::fromJson(bytes);
+    if (!document.isArray() || bytes.size() > maxWorkflowFieldsBytes) return {};
+    QVector<ports::WorkflowTextField> fields;
+    for (const auto& field : document.array()) {
+        const auto values = field.toArray();
+        if (values.size() != 2 || !values.at(0).isString() || !values.at(1).isString()) return {};
+        fields.append({values.at(0).toString(), values.at(1).toString()});
+    }
+    if (encodeWorkflowFields(fields) != bytes) return {};
+    return fields;
+}
+
 QByteArray encodeWorkflowStages(const QVector<ports::WorkflowStageState>& stages)
 {
     if (stages.size() > 64) return {};
@@ -2636,16 +2686,10 @@ std::optional<HistoryWorkflow> readWorkflowRecord(const Statement& row, const QS
     const auto run = row.string(0);
     const auto task = row.string(1);
     ports::WorkflowRunIdentity identity{{history, conversation, row.string(6), task, run}, row.string(7), row.bytes(8), row.bytes(9)};
-    ports::WorkflowRunRequest request{identity, {}};
-    const auto fieldBytes = row.bytes(10);
-    const auto fields = QJsonDocument::fromJson(fieldBytes);
-    if (!fields.isArray() || fieldBytes.size() > maxWorkflowFieldsBytes) return {};
-    for (const auto& field : fields.array()) {
-        const auto values = field.toArray();
-        if (values.size() != 2 || !values.at(0).isString() || !values.at(1).isString()) return {};
-        request.fields.append({values.at(0).toString(), values.at(1).toString()});
-    }
-    if (!ports::validWorkflowRequest(request) || encodeWorkflowFields(request.fields) != fieldBytes ||
+    auto fields = readWorkflowFields(row.bytes(10));
+    if (!fields) return {};
+    ports::WorkflowRunRequest request{identity, std::move(*fields)};
+    if (!ports::validWorkflowRequest(request) ||
         workflowRouteDigest(identity, row.string(3), row.string(4), row.string(5)) != identity.modelBindingSha256) return {};
 
     const auto publicStatus = row.string(14);
@@ -2663,9 +2707,17 @@ std::optional<HistoryWorkflow> readWorkflowRecord(const Statement& row, const QS
     }
     auto report = *status == WorkflowStatus::Completed ? row.string(15) : QString{};
     if (*status == WorkflowStatus::Completed && report.trimmed().isEmpty()) return {};
+    const auto timingScope = row.string(17);
+    const bool hasSchedule = !timingScope.isEmpty();
+    if (hasSchedule != (row.number(22) != 0)) return {};
+    std::optional<HistoryWorkflowSchedule> schedule;
+    if (hasSchedule) {
+        if (row.string(18).isEmpty() || row.number(19) <= 0 || row.number(20) <= row.number(19)) return {};
+        schedule = HistoryWorkflowSchedule{{timingScope, row.string(18), row.number(19)}, row.number(20), row.number(21) != 0};
+    }
     return HistoryWorkflow{{task, run, row.string(2), false, conversation, row.string(16)}, std::move(request),
         {std::move(identity), *status, std::move(*stages), std::move(report)},
-        row.string(3), row.string(4), row.string(5), revoked};
+        row.string(3), row.string(4), row.string(5), revoked, std::move(schedule)};
 }
 
 QVector<HistoryWorkflow> readWorkflows(sqlite3* db, const QString& history, const QString& conversation,
@@ -2673,9 +2725,16 @@ QVector<HistoryWorkflow> readWorkflows(sqlite3* db, const QString& history, cons
 {
     if (history.isEmpty() || conversation.isEmpty()) return {};
     Statement row(db, R"sql(SELECT r.id,r.task,r.attempt,t.provider,t.model,t.endpoint,w.workspace,w.template,
-        w.input_digest,w.binding_digest,w.fields,w.stages,w.status,w.revoked,r.status,r.text,d.code
+        w.input_digest,w.binding_digest,w.fields,w.stages,w.status,w.revoked,r.status,r.text,d.code,
+        o.scope,o.schedule,o.due_ms,g.expires_ms,o.dispatch_started,
+        CASE WHEN o.scope IS NULL THEN EXISTS(SELECT 1 FROM admissions a WHERE a.conversation=r.conversation
+            AND a.request_key GLOB 'template-schedule/*' AND a.run=r.id)
+        ELSE EXISTS(SELECT 1 FROM admissions a WHERE a.conversation=r.conversation
+            AND a.request_key='template-schedule/'||o.scope||'/'||o.schedule||'/'||o.due_ms AND a.run=r.id) END
         FROM workflow_template_runs_v1 w JOIN runs r ON r.id=w.run JOIN conversations c ON c.id=r.conversation
         JOIN tasks t ON t.id=r.task AND t.conversation=r.conversation LEFT JOIN run_diagnostic_codes_v1 d ON d.run=r.id
+        LEFT JOIN template_schedule_occurrences_v1 o ON o.run=r.id
+        LEFT JOIN template_schedule_grants_v1 g ON g.scope=o.scope AND g.id=o.schedule
         WHERE c.id=?1 AND c.archived=?2 AND ifnull(c.workspace,'')=?3 AND w.workspace=?3 AND w.history_id=?4
           AND (?5='' OR r.id=?5) AND t.mode='agent' AND t.preset='workflow-template' ORDER BY r.rowid DESC)sql");
     row.bind(1, conversation);
@@ -2717,6 +2776,290 @@ bool updateWorkflowPublicRun(sqlite3* db, const QString& run, WorkflowStatus pre
     if (previous != next && (!workflowExecuting(previous) || !workflowExecuting(next)))
         storeEvent(db, run, nextStatus, report);
     return true;
+}
+
+bool claimInterruptedWorkflowRun(sqlite3* db, HistoryWorkflow& record)
+{
+    const auto& identity = record.request.identity;
+    if (record.snapshot.status != WorkflowStatus::Interrupted ||
+        !scheduledConversationIdle(db, identity.owner.conversationId)) return false;
+    Statement claim(db, "UPDATE workflow_template_runs_v1 SET status='running' WHERE run=? AND status='interrupted' AND revoked=0");
+    claim.bind(1, identity.owner.runId);
+    claim.next();
+    if (sqlite3_changes(db) != 1 ||
+        !updateWorkflowPublicRun(db, identity.owner.runId, WorkflowStatus::Interrupted, WorkflowStatus::Running)) return false;
+    record.snapshot.status = WorkflowStatus::Running;
+    return true;
+}
+
+bool cancelWorkflowRun(sqlite3* db, const HistoryWorkflow& record)
+{
+    const auto before = record.snapshot.status;
+    if (before == WorkflowStatus::Cancelled) return true;
+    if (workflowTerminal(before)) return false;
+    auto stages = record.snapshot.stages;
+    for (auto& stage : stages) {
+        if (stage.status == WorkflowStatus::Running || stage.status == WorkflowStatus::Interrupted)
+            stage.status = WorkflowStatus::Cancelled;
+        for (auto& member : stage.members)
+            if (member.status == WorkflowStatus::Running || member.status == WorkflowStatus::Interrupted)
+                member.status = WorkflowStatus::Cancelled;
+    }
+    const auto& run = record.request.identity.owner.runId;
+    Statement cancel(db, "UPDATE workflow_template_runs_v1 SET status='cancelled',stages=? WHERE run=? AND status=? AND revoked=0");
+    cancel.bind(1, encodeWorkflowStages(stages));
+    cancel.bind(2, run);
+    cancel.bind(3, workflowStatusName(before));
+    cancel.next();
+    if (sqlite3_changes(db) != 1 || !updateWorkflowPublicRun(db, run, before, WorkflowStatus::Cancelled)) return false;
+    Statement close(db, "UPDATE workflow_stage_attempts_v1 SET closed=1 WHERE run=? AND response IS NULL AND closed=0");
+    close.bind(1, run);
+    close.next();
+    writeRunUsage(db, run, accumulatedUsage(db, run), true);
+    return true;
+}
+
+bool validWorkflowSubmission(const HistorySubmission& input)
+{
+    return !input.requestKey.isEmpty() && !input.prompt.trimmed().isEmpty() && input.prompt.isValidUtf16() &&
+        input.mode == "agent" && input.presetId == "workflow-template" && input.materials.isEmpty() &&
+        !input.image && !input.reviewFiles && validWorkflowRoute(input.provider, input.model, input.endpoint);
+}
+
+std::optional<HistoryWorkflow> submitWorkflowRun(sqlite3* db, const QString& history, const QString& conversation,
+    const HistorySubmission& input, QString templateId, QVector<ports::WorkflowTextField> fields,
+    const QByteArray& inputDigest, const QByteArray& fieldBytes)
+{
+    auto admission = submitInConversation(db, input, conversation, digest(fingerprint(input) + ':' + inputDigest));
+    ports::WorkflowRunIdentity identity{{history, conversation, input.workspaceId, admission.taskId, admission.runId},
+                                        std::move(templateId), inputDigest, {}};
+    identity.modelBindingSha256 = workflowRouteDigest(identity, input.provider, input.model, input.endpoint);
+    if (admission.replayed) {
+        auto existing = readAuthorizedWorkflow(db, identity, history);
+        if (existing) existing->admission.replayed = true;
+        return existing;
+    }
+    if (!ports::validWorkflowIdentity(identity)) return {};
+    Statement save(db, R"sql(INSERT INTO workflow_template_runs_v1(run,history_id,workspace,template,
+        input_digest,binding_digest,fields,status) VALUES(?,?,?,?,?,?,?,'pending'))sql");
+    save.bind(1, admission.runId);
+    save.bind(2, history);
+    save.bind(3, input.workspaceId);
+    save.bind(4, identity.templateId);
+    save.bind(5, identity.inputSha256);
+    save.bind(6, identity.modelBindingSha256);
+    save.bind(7, fieldBytes);
+    save.next();
+    return HistoryWorkflow{std::move(admission), {identity, std::move(fields)},
+        {std::move(identity), WorkflowStatus::Pending, {}, {}}, input.provider, input.model, input.endpoint};
+}
+
+using TemplateScheduleState = HistoryTemplateScheduleState;
+constexpr char scheduledTemplateId[] = "requirements-coverage/v1";
+
+bool validScheduledTemplateFields(const QVector<ports::WorkflowTextField>& fields)
+{
+    return fields.size() == 2 && fields.at(0).id == "requirements" && fields.at(1).id == "proposal" &&
+        std::all_of(fields.cbegin(), fields.cend(), [](const auto& field) {
+            if (field.text.size() > maxWorkflowFieldsBytes || field.text.trimmed().isEmpty() || !field.text.isValidUtf16()) return false;
+            for (int i = 0; i < field.text.size(); ++i) {
+                const auto ch = field.text.at(i);
+                if (ch == '\n' || ch == '\t' || (ch == '\r' && i + 1 < field.text.size() && field.text.at(i + 1) == '\n')) continue;
+                if (ch.category() == QChar::Other_Control || ch.category() == QChar::Separator_Line ||
+                    ch.category() == QChar::Separator_Paragraph) return false;
+            }
+            return true;
+        });
+}
+
+QString templateTimingScope(const QString& history, bool recurring)
+{
+    if (history.isEmpty()) return {};
+    const auto domain = recurring ? QByteArrayLiteral("loom.ai.template-schedule-calendar/v1:") :
+                                    QByteArrayLiteral("loom.ai.template-schedule-once/v1:");
+    return QString::fromLatin1(digest(domain + history.toLatin1()));
+}
+
+struct TemplateTiming {
+    QString scope, id, conversation;
+    qint64 dueAtUtcMs = 0;
+    QByteArray calendar;
+};
+
+TemplateTiming templateTiming(const TemplateScheduleDefinition& definition)
+{
+    if (const auto* once = std::get_if<ScheduledDefinition>(&definition))
+        return {once->scope, once->id, once->conversationId, once->dueAtUtcMs, {}};
+    const auto& recurring = std::get<RecurringDefinition>(definition);
+    return {recurring.scope, recurring.id, recurring.conversationId, 0, recurringRuleBytes(recurring.rule)};
+}
+
+bool templateDefinitionValid(const TemplateScheduleDefinition& definition, const QString& history)
+{
+    if (const auto* once = std::get_if<ScheduledDefinition>(&definition))
+        return scheduledDefinitionValid(*once, templateTimingScope(history, false));
+    return recurringDefinitionValid(std::get<RecurringDefinition>(definition), templateTimingScope(history, true));
+}
+
+QString templateScheduleStateName(TemplateScheduleState state)
+{
+    switch (state) {
+    case TemplateScheduleState::Arming: return QStringLiteral("arming");
+    case TemplateScheduleState::Armed: return QStringLiteral("armed");
+    case TemplateScheduleState::Cancelled: return QStringLiteral("cancelled");
+    case TemplateScheduleState::Expired: return QStringLiteral("expired");
+    case TemplateScheduleState::Exhausted: return QStringLiteral("exhausted");
+    case TemplateScheduleState::RouteChanged: return QStringLiteral("route_changed");
+    case TemplateScheduleState::ScopeChanged: return QStringLiteral("scope_changed");
+    case TemplateScheduleState::InvalidRule: return QStringLiteral("invalid_rule");
+    case TemplateScheduleState::Missed: return QStringLiteral("missed");
+    }
+    return {};
+}
+
+TemplateScheduleState readTemplateScheduleState(const QString& name)
+{
+    static const QHash<QString, TemplateScheduleState> states{
+        {"arming", TemplateScheduleState::Arming}, {"armed", TemplateScheduleState::Armed},
+        {"cancelled", TemplateScheduleState::Cancelled}, {"expired", TemplateScheduleState::Expired},
+        {"exhausted", TemplateScheduleState::Exhausted}, {"route_changed", TemplateScheduleState::RouteChanged},
+        {"scope_changed", TemplateScheduleState::ScopeChanged}, {"invalid_rule", TemplateScheduleState::InvalidRule},
+        {"missed", TemplateScheduleState::Missed}};
+    const auto found = states.constFind(name);
+    require(found != states.cend(), "Invalid template schedule state");
+    return *found;
+}
+
+bool templateGrantMayAuthorize(TemplateScheduleState state)
+{
+    return state == TemplateScheduleState::Arming || state == TemplateScheduleState::Armed ||
+        state == TemplateScheduleState::Exhausted;
+}
+
+constexpr char templateScheduleProjection[] = R"sql(
+    SELECT g.scope,g.id,g.conversation,g.workspace,g.due_ms,g.calendar_rule,g.title,g.template,
+        g.provider,g.model,g.endpoint,g.fields,g.input_digest,g.approved_ms,g.expires_ms,g.max_admitted,g.state,
+        (SELECT count(*) FROM template_schedule_occurrences_v1 o WHERE o.scope=g.scope AND o.schedule=g.id
+            AND o.disposition='admitted'),
+        EXISTS(SELECT 1 FROM template_schedule_occurrences_v1 o JOIN workflow_template_runs_v1 w ON w.run=o.run
+            WHERE o.scope=g.scope AND o.schedule=g.id AND o.disposition='admitted'
+                AND w.status IN ('pending','running','interrupted') AND w.revoked=0)
+    FROM template_schedule_grants_v1 g )sql";
+
+struct StoredTemplateSchedule {
+    HistoryTemplateSchedule view;
+    QByteArray fields, digest;
+    qint64 approvedAtUtcMs = 0;
+};
+
+StoredTemplateSchedule readTemplateSchedule(const Statement& row, bool includeFields = false)
+{
+    TemplateScheduleDefinition definition = row.number(4) > 0 ?
+        TemplateScheduleDefinition{ScheduledDefinition{row.string(1), row.string(0), row.string(2), row.number(4)}} :
+        TemplateScheduleDefinition{RecurringDefinition{row.string(1), row.string(0), row.string(2), recurringRule(row.bytes(5))}};
+    return {{std::move(definition), row.string(3), row.string(6), row.string(7),
+        {row.string(8), row.string(9), row.string(10)}, row.number(14),
+        int(row.number(15)), int(row.number(17)), readTemplateScheduleState(row.string(16)), row.number(18) != 0},
+        includeFields ? row.bytes(11) : QByteArray{}, row.bytes(12), row.number(13)};
+}
+
+std::optional<StoredTemplateSchedule> findTemplateSchedule(sqlite3* db, const QString& scope, const QString& id,
+                                                           bool includeFields = false)
+{
+    const auto sql = QByteArray(templateScheduleProjection) + "WHERE g.scope=? AND g.id=?";
+    Statement find(db, sql.constData());
+    find.bind(1, scope);
+    find.bind(2, id);
+    return find.next() ? std::optional<StoredTemplateSchedule>{readTemplateSchedule(find, includeFields)} : std::nullopt;
+}
+
+bool sameTemplateTiming(const TemplateTiming& a, const TemplateTiming& b)
+{
+    return a.scope == b.scope && a.id == b.id && a.conversation == b.conversation &&
+        a.dueAtUtcMs == b.dueAtUtcMs && a.calendar == b.calendar;
+}
+
+bool validTemplateOccurrence(const TemplateScheduleOccurrence& key, const QString& history)
+{
+    const auto scope = key.scope;
+    return !scope.isEmpty() && (scope == templateTimingScope(history, false) || scope == templateTimingScope(history, true)) &&
+        !key.scheduleId.isEmpty() && key.dueAtUtcMs > 0 && key.dueAtUtcMs <= lastScheduleUtcMs;
+}
+
+void bindTemplateOccurrence(Statement& statement, const TemplateScheduleOccurrence& key)
+{
+    statement.bind(1, key.scope);
+    statement.bind(2, key.scheduleId);
+    statement.bind(3, key.dueAtUtcMs);
+}
+
+void recordTemplateOccurrence(sqlite3* db, const TemplateScheduleOccurrence& key, const QString& run = {})
+{
+    Statement insert(db, R"sql(INSERT INTO template_schedule_occurrences_v1
+        (scope,schedule,due_ms,disposition,run) VALUES(?,?,?,?,?))sql");
+    bindTemplateOccurrence(insert, key);
+    insert.bind(4, run.isEmpty() ? QStringLiteral("skipped") : QStringLiteral("admitted"));
+    if (run.isEmpty()) insert.bindNull(5);
+    else insert.bind(5, run);
+    insert.next();
+}
+
+bool workflowExecutionAllowed(sqlite3* db, const HistoryWorkflow& record,
+                              const std::optional<HistoryWorkflowExecution>& execution, bool requireDispatch = true)
+{
+    if (!record.schedule) return true;
+    const auto& identity = record.request.identity;
+    const auto& key = record.schedule->occurrence;
+    if (!execution || (requireDispatch && !record.schedule->dispatchStarted) ||
+        !validTemplateOccurrence(key, identity.owner.historyId) ||
+        execution->nowUtcMs < key.dueAtUtcMs || execution->nowUtcMs >= record.schedule->expiresAtUtcMs ||
+        !sameScheduledRoute({record.provider, record.model, record.endpoint}, execution->route)) return false;
+    Statement live(db, R"sql(SELECT 1 FROM template_schedule_occurrences_v1 o
+        JOIN template_schedule_grants_v1 g ON g.scope=o.scope AND g.id=o.schedule
+        WHERE o.scope=?1 AND o.schedule=?2 AND o.due_ms=?3 AND o.run=?4 AND o.disposition='admitted'
+            AND o.acknowledged=1 AND g.state IN ('armed','exhausted') AND g.conversation=?5 AND g.workspace=?6
+            AND g.template=?7 AND g.input_digest=?8 AND g.provider=?9 AND g.model=?10 AND g.endpoint=?11)sql");
+    bindTemplateOccurrence(live, key);
+    live.bind(4, identity.owner.runId);
+    live.bind(5, identity.owner.conversationId);
+    live.bind(6, identity.owner.workspaceId);
+    live.bind(7, identity.templateId);
+    live.bind(8, identity.inputSha256);
+    live.bind(9, record.provider);
+    live.bind(10, record.model);
+    live.bind(11, record.endpoint);
+    return live.next();
+}
+
+void setTemplateScheduleState(sqlite3* db, const TemplateTiming& timing, TemplateScheduleState state, bool clearFields)
+{
+    Statement change(db, "UPDATE template_schedule_grants_v1 SET state=?,fields=CASE WHEN ? THEN X'' ELSE fields END WHERE scope=? AND id=?");
+    change.bind(1, templateScheduleStateName(state));
+    change.bind(2, qint64(clearFields));
+    change.bind(3, timing.scope);
+    change.bind(4, timing.id);
+    change.next();
+}
+
+QVector<ports::WorkflowRunIdentity> terminateTemplateSchedule(sqlite3* db, const QString& history,
+    const HistoryTemplateSchedule& grant, TemplateScheduleState state)
+{
+    const auto timing = templateTiming(grant.definition);
+    setTemplateScheduleState(db, timing, state, true);
+    Statement unfinished(db, R"sql(SELECT o.run FROM template_schedule_occurrences_v1 o
+        JOIN workflow_template_runs_v1 w ON w.run=o.run
+        WHERE o.scope=? AND o.schedule=? AND w.status IN ('pending','running','interrupted') AND w.revoked=0)sql");
+    unfinished.bind(1, timing.scope);
+    unfinished.bind(2, timing.id);
+    QStringList runs;
+    while (unfinished.next()) runs.append(unfinished.string(0));
+
+    QVector<ports::WorkflowRunIdentity> stopped;
+    for (const auto& run : runs) {
+        const auto records = readWorkflows(db, history, timing.conversation, false, grant.workspaceId, run);
+        if (!records.isEmpty() && cancelWorkflowRun(db, records.front())) stopped.append(records.front().request.identity);
+    }
+    return stopped;
 }
 
 QByteArray workflowStageReceiptDigest(const ports::WorkflowRunIdentity& identity, const QString& stage,
@@ -3142,16 +3485,12 @@ bool HistoryStore::finishUserQuestion(const ports::UserQuestionScope& scope, His
 std::optional<HistoryWorkflow> HistoryStore::startWorkflow(HistorySubmission input, QString templateId,
                                                             QVector<ports::WorkflowTextField> fields)
 {
-    if (input.requestKey.isEmpty() || input.prompt.trimmed().isEmpty() || !input.prompt.isValidUtf16() ||
-        input.mode != "agent" || input.presetId != "workflow-template" || !input.materials.isEmpty() ||
-        input.image || input.reviewFiles || !validWorkflowRoute(input.provider, input.model, input.endpoint) ||
+    if (!validWorkflowSubmission(input) || input.requestKey.startsWith(QLatin1String(templateScheduleRequestPrefix)) ||
         std::any_of(fields.cbegin(), fields.cend(), [](const auto& field) { return !field.text.isValidUtf16(); })) return {};
     const auto inputDigest = ports::workflowInputDigest(templateId, fields);
     const auto fieldBytes = encodeWorkflowFields(fields);
     const auto history = reminderScope();
     if (history.isEmpty() || inputDigest.isEmpty() || fieldBytes.size() > maxWorkflowFieldsBytes) return {};
-    const auto key = digest(fingerprint(input) + ':' + inputDigest);
-
     auto* db = database_->handle;
     Transaction transaction(db);
     auto conversation = input.conversationId;
@@ -3172,32 +3511,11 @@ std::optional<HistoryWorkflow> HistoryStore::startWorkflow(HistorySubmission inp
     }
     const auto current = this->conversation(conversation);
     if (!current || current->archived || current->workspaceId != input.workspaceId) return {};
-
-    auto admission = submitInConversation(db, input, conversation, key);
-    ports::WorkflowRunIdentity identity{{history, conversation, current->workspaceId, admission.taskId, admission.runId},
-                                        std::move(templateId), inputDigest, {}};
-    identity.modelBindingSha256 = workflowRouteDigest(identity, input.provider, input.model, input.endpoint);
-    if (admission.replayed) {
-        auto existing = readAuthorizedWorkflow(db, identity, history);
-        if (!existing) return {};
-        existing->admission.replayed = true;
-        transaction.commit();
-        return existing;
-    }
-    if (!ports::validWorkflowIdentity(identity)) return {};
-    Statement save(db, R"sql(INSERT INTO workflow_template_runs_v1(run,history_id,workspace,template,
-        input_digest,binding_digest,fields,status) VALUES(?,?,?,?,?,?,?,'pending'))sql");
-    save.bind(1, admission.runId);
-    save.bind(2, history);
-    save.bind(3, current->workspaceId);
-    save.bind(4, identity.templateId);
-    save.bind(5, identity.inputSha256);
-    save.bind(6, identity.modelBindingSha256);
-    save.bind(7, fieldBytes);
-    save.next();
+    auto admitted = submitWorkflowRun(db, history, conversation, input, std::move(templateId),
+                                      std::move(fields), inputDigest, fieldBytes);
+    if (!admitted) return {};
     transaction.commit();
-    return HistoryWorkflow{std::move(admission), {identity, std::move(fields)},
-        {std::move(identity), WorkflowStatus::Pending, {}, {}}, input.provider, input.model, input.endpoint};
+    return admitted;
 }
 
 QVector<HistoryWorkflow> HistoryStore::workflows(const QString& conversation, bool archived, const QString& actualWorkspace) const
@@ -3205,21 +3523,22 @@ QVector<HistoryWorkflow> HistoryStore::workflows(const QString& conversation, bo
     return readWorkflows(database_->handle, reminderScope(), conversation, archived, actualWorkspace);
 }
 
-std::optional<HistoryWorkflow> HistoryStore::claimWorkflow(const ports::WorkflowRunIdentity& identity)
+std::optional<HistoryWorkflow> HistoryStore::claimWorkflow(const ports::WorkflowRunIdentity& identity,
+                                                            const std::optional<HistoryWorkflowExecution>& execution)
 {
     auto* db = database_->handle;
     Transaction transaction(db);
     auto record = readAuthorizedWorkflow(db, identity, reminderScope());
-    if (!record || record->snapshot.status != WorkflowStatus::Interrupted ||
-        !scheduledConversationIdle(db, identity.owner.conversationId)) return {};
-    Statement claim(db, "UPDATE workflow_template_runs_v1 SET status='running' WHERE run=? AND status='interrupted' AND revoked=0");
-    claim.bind(1, identity.owner.runId);
-    claim.next();
-    if (sqlite3_changes(db) != 1 ||
-        !updateWorkflowPublicRun(db, identity.owner.runId, WorkflowStatus::Interrupted, WorkflowStatus::Running)) return {};
-    record->snapshot.status = WorkflowStatus::Running;
+    if (!record || !workflowExecutionAllowed(db, *record, execution) || !claimInterruptedWorkflowRun(db, *record)) return {};
     transaction.commit();
     return record;
+}
+
+bool HistoryStore::canExecuteWorkflow(const ports::WorkflowRunIdentity& identity, const HistoryWorkflowExecution& execution) const
+{
+    auto* db = database_->handle;
+    const auto record = readAuthorizedWorkflow(db, identity, reminderScope());
+    return record && workflowExecutionAllowed(db, *record, execution);
 }
 
 bool HistoryStore::saveWorkflowSnapshot(const ports::WorkflowRunSnapshot& snapshot, bool inspectedTerminal)
@@ -3295,29 +3614,7 @@ bool HistoryStore::cancelWorkflow(const ports::WorkflowRunIdentity& identity)
     auto* db = database_->handle;
     Transaction transaction(db);
     const auto record = readAuthorizedWorkflow(db, identity, reminderScope());
-    if (!record) return false;
-    const auto before = record->snapshot.status;
-    if (before == WorkflowStatus::Cancelled) return true;
-    if (workflowTerminal(before)) return false;
-    auto stages = record->snapshot.stages;
-    for (auto& stage : stages) {
-        if (stage.status == WorkflowStatus::Running || stage.status == WorkflowStatus::Interrupted)
-            stage.status = WorkflowStatus::Cancelled;
-        for (auto& member : stage.members)
-            if (member.status == WorkflowStatus::Running || member.status == WorkflowStatus::Interrupted)
-                member.status = WorkflowStatus::Cancelled;
-    }
-    Statement cancel(db, "UPDATE workflow_template_runs_v1 SET status='cancelled',stages=? WHERE run=? AND status=? AND revoked=0");
-    cancel.bind(1, encodeWorkflowStages(stages));
-    cancel.bind(2, identity.owner.runId);
-    cancel.bind(3, workflowStatusName(before));
-    cancel.next();
-    if (sqlite3_changes(db) != 1 ||
-        !updateWorkflowPublicRun(db, identity.owner.runId, before, WorkflowStatus::Cancelled)) return false;
-    Statement close(db, "UPDATE workflow_stage_attempts_v1 SET closed=1 WHERE run=? AND response IS NULL AND closed=0");
-    close.bind(1, identity.owner.runId);
-    close.next();
-    writeRunUsage(db, identity.owner.runId, accumulatedUsage(db, identity.owner.runId), true);
+    if (!record || !cancelWorkflowRun(db, *record)) return false;
     transaction.commit();
     return true;
 }
@@ -3344,13 +3641,14 @@ bool HistoryStore::workflowHasAttempts(const ports::WorkflowRunIdentity& identit
 }
 
 std::optional<HistoryWorkflowStageAdmission> HistoryStore::reserveWorkflowStage(
-    const ports::WorkflowRunIdentity& identity, const QString& stageId, int attempt, const QByteArray& payloadDigest)
+    const ports::WorkflowRunIdentity& identity, const QString& stageId, int attempt, const QByteArray& payloadDigest,
+    const std::optional<HistoryWorkflowExecution>& execution)
 {
     if (!ports::validWorkflowId(stageId) || attempt < 1 || !hexDigest(payloadDigest)) return {};
     auto* db = database_->handle;
     Transaction transaction(db);
     const auto record = readAuthorizedWorkflow(db, identity, reminderScope());
-    if (!record || !workflowExecuting(record->snapshot.status)) return {};
+    if (!record || !workflowExecuting(record->snapshot.status) || !workflowExecutionAllowed(db, *record, execution)) return {};
     Statement live(db, "SELECT 1 FROM runs WHERE id=? AND status='running'");
     live.bind(1, identity.owner.runId);
     if (!live.next()) return {};
@@ -3389,7 +3687,8 @@ std::optional<HistoryWorkflowStageAdmission> HistoryStore::reserveWorkflowStage(
 }
 
 bool HistoryStore::finishWorkflowStage(const ports::WorkflowRunIdentity& identity, const QString& stageId, int attempt,
-                                        const QByteArray& payloadDigest, QJsonObject output, const ModelUsage& usage)
+                                        const QByteArray& payloadDigest, QJsonObject output, const ModelUsage& usage,
+                                        const std::optional<HistoryWorkflowExecution>& execution)
 {
     if (!ports::validWorkflowId(stageId) || attempt < 1 || !hexDigest(payloadDigest) || output.isEmpty()) return false;
     const auto encoded = QJsonDocument(output).toJson(QJsonDocument::Compact);
@@ -3397,7 +3696,7 @@ bool HistoryStore::finishWorkflowStage(const ports::WorkflowRunIdentity& identit
     auto* db = database_->handle;
     Transaction transaction(db);
     const auto record = readAuthorizedWorkflow(db, identity, reminderScope());
-    if (!record || !workflowExecuting(record->snapshot.status)) return false;
+    if (!record || !workflowExecuting(record->snapshot.status) || !workflowExecutionAllowed(db, *record, execution)) return false;
     Statement save(db, R"sql(UPDATE workflow_stage_attempts_v1 SET response=?1,response_digest=?2
         WHERE run=?3 AND stage=?4 AND attempt=?5 AND payload_digest=?6 AND response IS NULL AND closed=0
           AND EXISTS(SELECT 1 FROM runs WHERE id=?3 AND status='running')
@@ -3413,6 +3712,298 @@ bool HistoryStore::finishWorkflowStage(const ports::WorkflowRunIdentity& identit
     writeRunUsage(db, identity.owner.runId, accumulatedUsage(db, identity.owner.runId, usage), false);
     transaction.commit();
     return true;
+}
+
+QString HistoryStore::templateScheduleScope(bool recurring) const
+{
+    return templateTimingScope(reminderScope(), recurring);
+}
+
+std::optional<HistoryTemplateSchedule> HistoryStore::saveTemplateSchedule(const HistoryTemplateScheduleGrant& grant,
+                                                                         qint64 nowUtcMs)
+{
+    const auto history = reminderScope();
+    if (!templateDefinitionValid(grant.definition, history) || grant.templateId != QLatin1String(scheduledTemplateId) ||
+        !scheduledText(grant.title, 160) || !localModelRouteValid(grant.route) || !validScheduledTemplateFields(grant.fields) ||
+        grant.expiresAtUtcMs > lastScheduleUtcMs || grant.maxAdmitted <= 0 || nowUtcMs <= 0 || nowUtcMs > lastScheduleUtcMs) return {};
+    const auto fieldBytes = encodeWorkflowFields(grant.fields);
+    const auto inputDigest = ports::workflowInputDigest(grant.templateId, grant.fields);
+    const auto timing = templateTiming(grant.definition);
+    if (inputDigest.isEmpty() || fieldBytes.size() > maxWorkflowFieldsBytes ||
+        (timing.dueAtUtcMs && (grant.maxAdmitted != 1 || timing.dueAtUtcMs >= grant.expiresAtUtcMs))) return {};
+
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto target = conversation(timing.conversation);
+    if (!target || target->archived || target->workspaceId != grant.workspaceId) return {};
+    if (const auto existing = findTemplateSchedule(db, timing.scope, timing.id)) {
+        const auto& saved = existing->view;
+        if (!sameTemplateTiming(timing, templateTiming(saved.definition)) || saved.workspaceId != grant.workspaceId ||
+            saved.title != grant.title || saved.templateId != grant.templateId || existing->digest != inputDigest ||
+            !sameScheduledRoute(saved.route, grant.route) || saved.expiresAtUtcMs != grant.expiresAtUtcMs ||
+            saved.maxAdmitted != grant.maxAdmitted) return {};
+        transaction.commit();
+        return saved;
+    }
+    if (findTemplateSchedule(db, templateTimingScope(history, timing.dueAtUtcMs > 0), timing.id)) return {};
+    if (nowUtcMs >= grant.expiresAtUtcMs || (timing.dueAtUtcMs && timing.dueAtUtcMs <= nowUtcMs)) return {};
+    Statement insert(db, R"sql(INSERT INTO template_schedule_grants_v1(scope,id,conversation,workspace,due_ms,calendar_rule,
+        title,template,provider,model,endpoint,fields,input_digest,approved_ms,expires_ms,max_admitted,state)
+        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'arming'))sql");
+    insert.bind(1, timing.scope);
+    insert.bind(2, timing.id);
+    insert.bind(3, timing.conversation);
+    insert.bind(4, grant.workspaceId);
+    insert.bind(5, timing.dueAtUtcMs);
+    insert.bind(6, timing.calendar);
+    insert.bind(7, grant.title);
+    insert.bind(8, grant.templateId);
+    insert.bind(9, grant.route.provider);
+    insert.bind(10, grant.route.model);
+    insert.bind(11, grant.route.endpoint);
+    insert.bind(12, fieldBytes);
+    insert.bind(13, inputDigest);
+    insert.bind(14, nowUtcMs);
+    insert.bind(15, grant.expiresAtUtcMs);
+    insert.bind(16, qint64(grant.maxAdmitted));
+    insert.next();
+    // Earlier LLM builds can read manual workflows but cannot enforce this grant.
+    // Fence downgrade when the first template schedule is approved.
+    execute(db, "PRAGMA user_version=11");
+    transaction.commit();
+    return HistoryTemplateSchedule{grant.definition, grant.workspaceId, grant.title, grant.templateId,
+                                   grant.route, grant.expiresAtUtcMs, grant.maxAdmitted};
+}
+
+QVector<HistoryTemplateSchedule> HistoryStore::templateSchedules(const QString& conversation) const
+{
+    const auto sql = QByteArray(templateScheduleProjection) +
+        "WHERE g.scope IN (?1,?2) AND (?3='' OR g.conversation=?3) ORDER BY g.approved_ms DESC,g.id";
+    Statement rows(database_->handle, sql.constData());
+    rows.bind(1, templateScheduleScope());
+    rows.bind(2, templateScheduleScope(true));
+    rows.bind(3, conversation);
+    QVector<HistoryTemplateSchedule> result;
+    while (rows.next()) result.append(readTemplateSchedule(rows).view);
+    return result;
+}
+
+bool HistoryStore::markTemplateScheduleArmed(const TemplateScheduleDefinition& definition)
+{
+    if (!templateDefinitionValid(definition, reminderScope())) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto timing = templateTiming(definition);
+    const auto saved = findTemplateSchedule(db, timing.scope, timing.id);
+    if (!saved || !sameTemplateTiming(timing, templateTiming(saved->view.definition)) ||
+        (saved->view.state != TemplateScheduleState::Arming && saved->view.state != TemplateScheduleState::Armed)) return false;
+    setTemplateScheduleState(db, timing, TemplateScheduleState::Armed, false);
+    transaction.commit();
+    return true;
+}
+
+bool HistoryStore::markTemplateScheduleUnavailable(const TemplateScheduleDefinition& definition, TemplateScheduleState state)
+{
+    if ((state != TemplateScheduleState::InvalidRule && state != TemplateScheduleState::Missed) ||
+        !templateDefinitionValid(definition, reminderScope())) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto timing = templateTiming(definition);
+    const auto saved = findTemplateSchedule(db, timing.scope, timing.id);
+    if (!saved || !sameTemplateTiming(timing, templateTiming(saved->view.definition)) || saved->view.admittedCount ||
+        (saved->view.state != state && saved->view.state != TemplateScheduleState::Arming &&
+         saved->view.state != TemplateScheduleState::Armed)) return false;
+    setTemplateScheduleState(db, timing, state, true);
+    transaction.commit();
+    return true;
+}
+
+TemplateScheduleResolution HistoryStore::resolveTemplateSchedule(const TemplateScheduleEntry& entry, const HistoryScheduledRoute& route,
+                                                                 bool mayAdmit, qint64 nowUtcMs)
+{
+    using Decision = TemplateScheduleResolution::Decision;
+    const auto history = reminderScope();
+    const auto* recurring = std::get_if<RecurringEntry>(&entry);
+    if (recurring ? !recurringPending(*recurring, templateTimingScope(history, true), nowUtcMs) :
+                    !scheduledPending(std::get<ScheduledEntry>(entry), templateTimingScope(history, false), nowUtcMs)) return {};
+    const auto definition = std::visit([](const auto& value) -> TemplateScheduleDefinition { return value.definition; }, entry);
+    const auto timing = templateTiming(definition);
+    const auto due = std::visit([](const auto& value) { return value.pendingAtUtcMs; }, entry);
+    const TemplateScheduleOccurrence key{timing.scope, timing.id, due};
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto saved = findTemplateSchedule(db, timing.scope, timing.id, true);
+    if (!saved || !sameTemplateTiming(timing, templateTiming(saved->view.definition)) ||
+        due <= saved->approvedAtUtcMs || (recurring && recurring->firstAtUtcMs <= saved->approvedAtUtcMs)) return {};
+    const auto& grant = saved->view;
+
+    Statement known(db, "SELECT 1 FROM template_schedule_occurrences_v1 WHERE scope=? AND schedule=? AND due_ms=?");
+    bindTemplateOccurrence(known, key);
+    if (known.next()) {
+        transaction.commit();
+        return {Decision::AckExisting, key};
+    }
+    const auto skip = [&] {
+        recordTemplateOccurrence(db, key);
+        transaction.commit();
+        return TemplateScheduleResolution{Decision::AckSkipped, key};
+    };
+    if (grant.state != TemplateScheduleState::Arming && grant.state != TemplateScheduleState::Armed) return skip();
+    const auto owner = conversation(timing.conversation);
+    if (!owner || owner->archived || owner->workspaceId != grant.workspaceId) {
+        terminateTemplateSchedule(db, history, grant, TemplateScheduleState::ScopeChanged);
+        return skip();
+    }
+    if (nowUtcMs >= grant.expiresAtUtcMs) {
+        terminateTemplateSchedule(db, history, grant, TemplateScheduleState::Expired);
+        return skip();
+    }
+    if (!sameScheduledRoute(grant.route, route)) {
+        terminateTemplateSchedule(db, history, grant, TemplateScheduleState::RouteChanged);
+        return skip();
+    }
+    if (grant.admittedCount >= grant.maxAdmitted) {
+        setTemplateScheduleState(db, timing, TemplateScheduleState::Exhausted, true);
+        return skip();
+    }
+    if (recurring) {
+        Statement newer(db, "SELECT 1 FROM template_schedule_occurrences_v1 WHERE scope=? AND schedule=? AND due_ms>?");
+        bindTemplateOccurrence(newer, key);
+        if ((recurring->nextAtUtcMs && recurring->nextAtUtcMs <= nowUtcMs) || newer.next()) return skip();
+    }
+    if (!mayAdmit || !scheduledConversationIdle(db, timing.conversation)) return {};
+    auto fields = readWorkflowFields(saved->fields);
+    require(fields && ports::workflowInputDigest(grant.templateId, *fields) == saved->digest,
+            "Template schedule input no longer matches its approval");
+    const auto requestKey = QLatin1String(templateScheduleRequestPrefix) +
+        QStringLiteral("%1/%2/%3").arg(timing.scope, timing.id).arg(due);
+    HistorySubmission submission{timing.conversation, requestKey, grant.title, route.provider, route.model, route.endpoint,
+                                 {}, "agent", "workflow-template"};
+    submission.workspaceId = grant.workspaceId;
+    const auto admitted = submitWorkflowRun(db, history, timing.conversation, submission, grant.templateId, std::move(*fields),
+                                            saved->digest, saved->fields);
+    require(admitted && !admitted->admission.replayed, "Template Run admission is missing its occurrence");
+    recordTemplateOccurrence(db, key, admitted->admission.runId);
+    const bool exhausted = grant.admittedCount + 1 == grant.maxAdmitted;
+    setTemplateScheduleState(db, timing, exhausted ? TemplateScheduleState::Exhausted : TemplateScheduleState::Armed, exhausted);
+    transaction.commit();
+    return {Decision::AckAdmitted, key};
+}
+
+QVector<PendingTemplateScheduleDispatch> HistoryStore::pendingTemplateScheduleDispatches() const
+{
+    Statement rows(database_->handle, R"sql(SELECT o.scope,o.schedule,o.due_ms,o.acknowledged
+        FROM template_schedule_occurrences_v1 o JOIN template_schedule_grants_v1 g ON g.scope=o.scope AND g.id=o.schedule
+        JOIN workflow_template_runs_v1 w ON w.run=o.run JOIN conversations c ON c.id=g.conversation
+        WHERE o.scope IN (?,?) AND o.dispatch_started=0 AND g.state IN ('armed','exhausted')
+            AND w.status IN ('pending','running','interrupted') AND w.revoked=0
+            AND c.archived=0 AND ifnull(c.workspace,'')=g.workspace ORDER BY o.due_ms)sql");
+    rows.bind(1, templateScheduleScope());
+    rows.bind(2, templateScheduleScope(true));
+    QVector<PendingTemplateScheduleDispatch> result;
+    while (rows.next()) result.append({{rows.string(0), rows.string(1), rows.number(2)}, rows.number(3) != 0});
+    return result;
+}
+
+bool HistoryStore::confirmTemplateScheduleAck(const TemplateScheduleOccurrence& key)
+{
+    if (!validTemplateOccurrence(key, reminderScope())) return false;
+    auto* db = database_->handle;
+    Statement confirm(db, "UPDATE template_schedule_occurrences_v1 SET acknowledged=1 "
+                          "WHERE scope=? AND schedule=? AND due_ms=? AND disposition='admitted'");
+    bindTemplateOccurrence(confirm, key);
+    confirm.next();
+    return sqlite3_changes(db) == 1;
+}
+
+std::optional<HistoryWorkflow> HistoryStore::claimTemplateScheduleDispatch(const TemplateScheduleOccurrence& key,
+    const HistoryScheduledRoute& route, qint64 nowUtcMs)
+{
+    const auto history = reminderScope();
+    if (!validTemplateOccurrence(key, history)) return {};
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    Statement due(db, R"sql(SELECT o.run,g.conversation,g.workspace FROM template_schedule_occurrences_v1 o
+        JOIN template_schedule_grants_v1 g ON g.scope=o.scope AND g.id=o.schedule
+        WHERE o.scope=? AND o.schedule=? AND o.due_ms=? AND o.acknowledged=1 AND o.dispatch_started=0 AND o.run IS NOT NULL)sql");
+    bindTemplateOccurrence(due, key);
+    if (!due.next()) return {};
+    auto records = readWorkflows(db, history, due.string(1), false, due.string(2), due.string(0));
+    if (records.isEmpty()) return {};
+    auto& record = records.front();
+    if (record.revoked || !record.schedule || !workflowExecutionAllowed(db, record, HistoryWorkflowExecution{route, nowUtcMs}, false)) return {};
+    if (record.snapshot.status == WorkflowStatus::Interrupted) {
+        if (!claimInterruptedWorkflowRun(db, record)) return {};
+    } else {
+        if (record.snapshot.status != WorkflowStatus::Pending) return {};
+        Statement start(db, R"sql(UPDATE workflow_template_runs_v1 SET status='running' WHERE run=?1 AND status='pending' AND revoked=0
+            AND EXISTS(SELECT 1 FROM runs own WHERE own.id=?1 AND own.status='running' AND NOT EXISTS(
+                SELECT 1 FROM runs other WHERE other.conversation=own.conversation AND other.id<>own.id
+                    AND other.status IN ('running','cancelling','awaiting_input'))))sql");
+        start.bind(1, record.admission.runId);
+        start.next();
+        if (sqlite3_changes(db) != 1) return {};
+        record.snapshot.status = WorkflowStatus::Running;
+    }
+    Statement claim(db, "UPDATE template_schedule_occurrences_v1 SET dispatch_started=1 "
+                        "WHERE scope=? AND schedule=? AND due_ms=? AND acknowledged=1 AND dispatch_started=0");
+    bindTemplateOccurrence(claim, key);
+    claim.next();
+    if (sqlite3_changes(db) != 1) return {};
+    record.schedule->dispatchStarted = true;
+    transaction.commit();
+    return std::move(record);
+}
+
+std::optional<QVector<ports::WorkflowRunIdentity>> HistoryStore::revokeTemplateSchedule(
+    const QString& conversationId, const QString& actualWorkspace, const QString& id)
+{
+    if (conversationId.isEmpty() || id.isEmpty()) return {};
+    const auto history = reminderScope();
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto owner = conversation(conversationId);
+    if (!owner || owner->archived || owner->workspaceId != actualWorkspace) return {};
+    for (bool recurring : {false, true}) {
+        const auto saved = findTemplateSchedule(db, templateTimingScope(history, recurring), id);
+        if (!saved || saved->view.workspaceId != actualWorkspace ||
+            templateTiming(saved->view.definition).conversation != conversationId) continue;
+        const auto state = saved->view.state;
+        if (state != TemplateScheduleState::Cancelled && !templateGrantMayAuthorize(state)) return {};
+        auto stopped = terminateTemplateSchedule(db, history, saved->view, TemplateScheduleState::Cancelled);
+        transaction.commit();
+        return stopped;
+    }
+    return {};
+}
+
+QVector<ports::WorkflowRunIdentity> HistoryStore::expireTemplateSchedules(qint64 nowUtcMs)
+{
+    if (nowUtcMs <= 0 || nowUtcMs > lastScheduleUtcMs) return {};
+    const auto history = reminderScope();
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    QVector<ports::WorkflowRunIdentity> stopped;
+    for (const auto& grant : templateSchedules()) {
+        if (nowUtcMs >= grant.expiresAtUtcMs && templateGrantMayAuthorize(grant.state))
+            stopped += terminateTemplateSchedule(db, history, grant, TemplateScheduleState::Expired);
+    }
+    transaction.commit();
+    return stopped;
+}
+
+QVector<ports::WorkflowRunIdentity> HistoryStore::invalidateTemplateScheduleRoutes(const std::optional<HistoryScheduledRoute>& current)
+{
+    const auto history = reminderScope();
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    QVector<ports::WorkflowRunIdentity> stopped;
+    for (const auto& grant : templateSchedules()) {
+        if ((!current || !sameScheduledRoute(*current, grant.route)) && templateGrantMayAuthorize(grant.state))
+            stopped += terminateTemplateSchedule(db, history, grant, TemplateScheduleState::RouteChanged);
+    }
+    transaction.commit();
+    return stopped;
 }
 
 std::optional<QString> HistoryStore::firstTurnTitlePrompt(const HistoryAdmission& admission, const QString& model,
