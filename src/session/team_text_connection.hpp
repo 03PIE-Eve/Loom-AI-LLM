@@ -7,6 +7,7 @@
 namespace loom_ai {
 
 class SessionController;
+enum class HistoryTeamStop;
 
 class TeamTextConnection final : public ports::TeamTextModelPort {
 public:
@@ -32,6 +33,8 @@ private:
     using CallPtr = std::shared_ptr<Call>;
 
     bool canSend(const OperationPtr&) const;
+    void requestStop(const OperationPtr&, HistoryTeamStop);
+    void recordStop(const OperationPtr&);
     void submitToAgent(const OperationPtr&);
     void finish(const OperationPtr&);
     void clear(const OperationPtr&, const QString& error = {});

@@ -2,9 +2,12 @@ cmake_minimum_required(VERSION 3.21)
 project(LoomAiInstalledIntegration LANGUAGES CXX)
 
 option(LOOM_AI_TEST_AGENT_CONTEXT "Verify installed Agent context measurement and measured generation" OFF)
+option(LOOM_AI_TEST_TEAM_RETIREMENT "Verify installed team cancellation and provider retirement with released Agent 0.17" OFF)
 find_package(WorkbenchHost CONFIG REQUIRED)
 find_package(PluginRuntime CONFIG REQUIRED COMPONENTS Ui)
-if(LOOM_AI_TEST_AGENT_CONTEXT)
+if(LOOM_AI_TEST_TEAM_RETIREMENT)
+    find_package(LoomAiContracts 1.29 CONFIG REQUIRED)
+elseif(LOOM_AI_TEST_AGENT_CONTEXT)
     find_package(LoomAiContracts 1.24 CONFIG REQUIRED)
 else()
     find_package(LoomAiContracts 1.20 CONFIG REQUIRED)
@@ -74,6 +77,9 @@ target_sources(loom_ai_installed_test PRIVATE installed_session_order.cpp instal
 target_sources(loom_ai_installed_test PRIVATE installed_diagnostic_codes.cpp)
 target_sources(loom_ai_installed_test PRIVATE installed_plan_review.cpp installed_user_question.cpp installed_workflow_template.cpp)
 target_sources(loom_ai_installed_test PRIVATE installed_team_text.cpp)
+if(LOOM_AI_TEST_TEAM_RETIREMENT)
+    target_compile_definitions(loom_ai_installed_test PRIVATE LOOM_AI_TEST_TEAM_RETIREMENT)
+endif()
 if(LOOM_AI_TEST_AGENT_CONTEXT)
     target_sources(loom_ai_installed_test PRIVATE installed_agent_context.cpp)
     target_compile_definitions(loom_ai_installed_test PRIVATE LOOM_AI_TEST_AGENT_CONTEXT)
@@ -116,7 +122,7 @@ if(BUILD_TESTING)
        LOOM_AI_TEST_INDEXED_HISTORY_SEARCH OR LOOM_AI_TEST_SESSION_CATALOG OR LOOM_AI_TEST_SESSION_ORDER OR
        LOOM_AI_TEST_DIRECTORY_REFERENCE OR LOOM_AI_TEST_AGENT_CONTEXT OR LOOM_AI_TEST_READ_ARTIFACT_REUSE OR
         LOOM_AI_TEST_REPORT_PDF OR LOOM_AI_TEST_DIAGNOSTIC_CODES OR LOOM_AI_TEST_PLAN_REVIEW OR LOOM_AI_TEST_USER_QUESTION OR
-        LOOM_AI_TEST_WORKFLOW_TEMPLATE OR LOOM_AI_TEST_TEAM_TEXT)
+        LOOM_AI_TEST_WORKFLOW_TEMPLATE OR LOOM_AI_TEST_TEAM_TEXT OR LOOM_AI_TEST_TEAM_RETIREMENT)
         find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     endif()
     if(LOOM_AI_TEST_AUTO_COMPACTION)
@@ -188,6 +194,16 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/team_text_wire.py" $<TARGET_FILE:loom_ai_installed_test>
             "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "${LOOM_AI_TEST_AGENT}" "" "" "${CMAKE_BINARY_DIR}/artifacts")
         set_tests_properties(ai.installed_team_text PROPERTIES TIMEOUT 220 ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
+            RESOURCE_LOCK loom_ai_local_model)
+    endif()
+    if(LOOM_AI_TEST_TEAM_RETIREMENT)
+        if(NOT EXISTS "${LOOM_AI_TEST_AGENT}")
+            message(FATAL_ERROR "Team retirement acceptance requires the released Agent 0.17.0 package")
+        endif()
+        add_test(NAME ai.installed_team_retirement COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/team_text_retirement_wire.py" $<TARGET_FILE:loom_ai_installed_test>
+            "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "${LOOM_AI_TEST_AGENT}" "" "" "${CMAKE_BINARY_DIR}/artifacts")
+        set_tests_properties(ai.installed_team_retirement PROPERTIES TIMEOUT 240 ENVIRONMENT "QT_QPA_PLATFORM=offscreen"
             RESOURCE_LOCK loom_ai_local_model)
     endif()
     if(LOOM_AI_TEST_WORKFLOW_TEMPLATE)

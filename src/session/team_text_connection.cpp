@@ -44,6 +44,7 @@ struct TeamTextConnection::Operation {
     HistoryAdmission admission;
     TeamTextIdentity identity;
     pr::CancellationSource stop;
+    std::optional<HistoryTeamStop> stopReason;
     int roleCalls = 0;
     bool agentSettled = false;
     bool finishQueued = false;
@@ -98,7 +99,7 @@ bool TeamTextConnection::cancelling(const QString& conversation) const
 
 void TeamTextConnection::cancelFor(const QString& conversation)
 {
-    if (const auto operation = active_.value(conversation)) operation->stop.requestCancel();
+    if (const auto operation = active_.value(conversation)) requestStop(operation, HistoryTeamStop::Cancelled);
 }
 
 void TeamTextConnection::interrupt(const QString& conversation, const QString& workspace)
@@ -106,8 +107,27 @@ void TeamTextConnection::interrupt(const QString& conversation, const QString& w
     for (const auto& operation : active_) {
         if ((conversation.isEmpty() && workspace.isEmpty()) ||
             (!conversation.isEmpty() && operation->conversation == conversation) ||
-            (!workspace.isEmpty() && operation->workspace == workspace)) operation->stop.requestCancel();
+            (!workspace.isEmpty() && operation->workspace == workspace)) requestStop(operation, HistoryTeamStop::Interrupted);
     }
+}
+
+void TeamTextConnection::requestStop(const OperationPtr& operation, HistoryTeamStop reason)
+{
+    if (operation->stopReason || operation->finishQueued) return;
+    operation->stopReason = reason;
+    operation->stop.requestCancel();
+    recordStop(operation);
+}
+
+void TeamTextConnection::recordStop(const OperationPtr& operation)
+{
+    if (!operation->stopReason || operation->admission.runId.isEmpty()) return;
+    const auto identity = operation->identity;
+    const auto reason = *operation->stopReason;
+    owner_.lane_.post([identity, reason](HistoryLane::Storage& db) {
+        if (db) db->requestTeamTextStop(identity, reason);
+        return HistoryLane::Delivered{};
+    }, [operation](const QString& error) { operation->error = error; });
 }
 
 void TeamTextConnection::start(const QString& text, const QString& submissionId)
@@ -163,6 +183,7 @@ void TeamTextConnection::start(const QString& text, const QString& submissionId)
             }
             operation->identity = identity;
             operation->admission = admission;
+            recordStop(operation);
             if (operation->conversation != admission.conversationId) {
                 active_.remove(operation->conversation);
                 operation->conversation = admission.conversationId;
@@ -178,22 +199,25 @@ void TeamTextConnection::start(const QString& text, const QString& submissionId)
 void TeamTextConnection::submitToAgent(const OperationPtr& operation)
 {
     if (!canSend(operation)) {
+        requestStop(operation, HistoryTeamStop::Interrupted);
         operation->agentSettled = true;
         finish(operation);
         return;
     }
     const auto identity = operation->identity;
     const auto stop = operation->stop.token();
+    const auto binding = binding_;
     auto output = std::make_shared<TeamTextResult>();
-    service_->invoke([identity, stop, output](TeamTextPort& port) {
-        if (stop.isCancellationRequested()) return pr::failedTask(cancelled());
+    service_->invoke([identity, stop, binding, output](TeamTextPort& port) {
+        if (stop.isCancellationRequested() || binding.isCancellationRequested()) return pr::failedTask(cancelled());
         return port.start(identity, stop, output);
     }).thenOn(owner_.scheduler_, [this, operation, output](const pr::Result<void>& result) {
         operation->agentSettled = true;
+        if (operation->roleCalls || !available() || owner_.lifetime_.isCancellationRequested())
+            requestStop(operation, HistoryTeamStop::Interrupted);
         if (result.hasValue() && validTeamTextResult(operation->identity, *output)) operation->result = std::move(*output);
-        else if (!operation->stop.token().isCancellationRequested())
+        else if (!operation->stopReason)
             operation->error = QObject::tr("并行审阅与摘要未能完成。");
-        if (operation->roleCalls) operation->stop.requestCancel();
         finish(operation);
     });
 }
@@ -202,9 +226,12 @@ void TeamTextConnection::finish(const OperationPtr& operation)
 {
     if (!operation->agentSettled || operation->roleCalls || operation->finishQueued) return;
     operation->finishQueued = true;
-    owner_.lane_.post([this, operation](HistoryLane::Storage& db) {
-        const auto& identity = operation->identity;
-        bool saved = db && operation->result && db->finishTeamText(identity, *operation->result);
+    const auto identity = operation->identity;
+    const auto reason = operation->stopReason;
+    auto result = std::move(operation->result);
+    owner_.lane_.post([this, operation, identity, reason, result = std::move(result)](HistoryLane::Storage& db) {
+        if (db && reason) db->requestTeamTextStop(identity, *reason);
+        bool saved = db && !reason && result && db->finishTeamText(identity, *result);
         if (!saved && db) saved = db->interruptTeamText(identity);
         return [this, operation, saved] {
             clear(operation, saved ? operation->error : QObject::tr("无法保存审阅与摘要的结果。"));
@@ -265,14 +292,21 @@ void TeamTextConnection::runModel(const OperationPtr& operation, const CallPtr& 
 
 void TeamTextConnection::settleModel(const OperationPtr& operation, const CallPtr& call, std::optional<pr::ErrorInfo> error)
 {
+    if (!canSend(operation)) {
+        requestStop(operation, HistoryTeamStop::Interrupted);
+        completeCall(operation, call, cancelled());
+        return;
+    }
+    if (call->caller.isCancellationRequested()) error = cancelled();
     TeamTextRoleResult role{call->request.child, TeamTextRoleStatus::Completed, TeamTextRoleError::None, call->verified->text};
     if (error) {
         const bool stopped = error->code == pr::ErrorCode::OperationCancelled;
         role = {role.child, stopped ? TeamTextRoleStatus::Cancelled : TeamTextRoleStatus::Failed,
             stopped ? TeamTextRoleError::None : roleError(error->code), {}};
     }
-    owner_.lane_.post([this, operation, call, role = std::move(role), error = std::move(error)](HistoryLane::Storage& db) {
-        const bool saved = db && db->settleTeamTextRole(role, *call->usage);
+    const auto usage = error ? ModelUsage{} : *call->usage;
+    owner_.lane_.post([this, operation, call, role = std::move(role), usage, error = std::move(error)](HistoryLane::Storage& db) {
+        const bool saved = db && db->settleTeamTextRole(role, usage);
         return [this, operation, call, error, saved] {
             completeCall(operation, call, saved ? error : std::optional<pr::ErrorInfo>(historyFailure()));
         };
