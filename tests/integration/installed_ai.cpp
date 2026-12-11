@@ -7,6 +7,7 @@
 #include "installed_indexed_history.hpp"
 #include "installed_session_catalog.hpp"
 #include "installed_session_order.hpp"
+#include "installed_report_pdf.hpp"
 #include "installed_skills.hpp"
 #include "installed_reminders.hpp"
 #include "installed_files.hpp"
@@ -1416,6 +1417,7 @@ int main(int argc, char** argv)
                                             "session-catalog-reopen", "session-catalog-move"};
             const QStringList orderPhases{"session-order-init", "session-order-arrange",
                                           "session-order-reopen", "session-order-reset"};
+            const QStringList pdfPhases{"report-pdf-init", "report-pdf-export", "report-pdf-reopen"};
             const QStringList directoryReferencePhases{"directory-reference-init", "directory-reference-reopen",
                                                        "directory-reference-replaced-root"};
 #ifdef LOOM_AI_TEST_AGENT_CONTEXT
@@ -1433,7 +1435,7 @@ int main(int argc, char** argv)
                                              "legacy-agent-workspace-artifact", "restore-agent-workspace-artifact"};
             verify(live.isEmpty() || compactionPhases.contains(live) || titlePhases.contains(live) || indexedHistoryPhases.contains(live) ||
                 catalogPhases.contains(live) || orderPhases.contains(live) || directoryReferencePhases.contains(live) ||
-                agentContextPhases.contains(live) || imageReusePhases.contains(live) ||
+                agentContextPhases.contains(live) || imageReusePhases.contains(live) || pdfPhases.contains(live) ||
                 artifactPhases.contains(live) || workflowPhases.contains(live) || scheduledPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
@@ -1508,6 +1510,12 @@ int main(int argc, char** argv)
             if (orderPhases.contains(live)) {
                 const auto shared = qEnvironmentVariable("LOOM_AI_SESSION_ORDER_TRIAL");
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated session order trial");
+                child(arguments, live, shared);
+                return 0;
+            }
+            if (pdfPhases.contains(live)) {
+                const auto shared = qEnvironmentVariable("LOOM_AI_REPORT_PDF_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated report PDF trial");
                 child(arguments, live, shared);
                 return 0;
             }
@@ -1926,6 +1934,20 @@ int main(int argc, char** argv)
             host.showChat();
             waitForDirectOnly(host);
             exerciseInstalledSessionOrder(host, phase);
+            host.close();
+        }
+        else if (phase.startsWith("report-pdf-")) {
+            QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+            const QDir trial(root);
+            InstalledHost host(input.runtime, trial.filePath("workspace"));
+            if (phase == "report-pdf-init") {
+                install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+            }
+            host.showChat();
+            waitForDirectOnly(host);
+            if (phase != "report-pdf-init")
+                exerciseInstalledReportPdf(host, trial, QDir(input.evidence), phase == "report-pdf-reopen");
             host.close();
         }
         else if (phase.startsWith("directory-reference-")) {

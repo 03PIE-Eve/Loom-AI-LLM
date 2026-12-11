@@ -1,6 +1,7 @@
 #include "workbench_view.hpp"
 #include "conversation_diagnostics_dialog.hpp"
 #include "local_markdown_browser.hpp"
+#include "report_pdf.hpp"
 #include "../history/history_store.hpp"
 #include "../image_input_limits.hpp"
 #include "../model/model_gateway.hpp"
@@ -59,6 +60,29 @@ QLabel* plainLabel(const QString& text, QWidget* parent = nullptr)
     label->setWordWrap(true);
     label->setTextInteractionFlags(Qt::TextSelectableByMouse);
     return label;
+}
+
+QString reportMarkdown(const Message& message)
+{
+    QString markdown = message.text;
+    if (!markdown.endsWith('\n')) markdown += '\n';
+    if (!message.references.isEmpty()) {
+        markdown += QStringLiteral("\n## ") + WorkbenchView::tr("引用资料") + QStringLiteral("\n\n");
+        for (const auto& ref : message.references) {
+            // Indented literals preserve filenames as text even if they contain Markdown syntax.
+            markdown += QStringLiteral("    ") + ref.label.simplified();
+            if (!ref.materialId.isEmpty()) markdown += QStringLiteral(" · ") + ref.materialId.simplified();
+            markdown += '\n';
+        }
+    }
+    return markdown;
+}
+
+bool saveMarkdownReport(const QString& path, const QString& markdown)
+{
+    QSaveFile file(path);
+    const auto bytes = markdown.toUtf8();
+    return file.open(QIODevice::WriteOnly) && file.write(bytes) == bytes.size() && file.commit();
 }
 
 class MarkdownView final : public LocalMarkdownBrowser {
@@ -187,6 +211,7 @@ void WorkbenchView::buildPage()
     };
     connect(search, &QLineEdit::textChanged, this, filter);
     connect(archived, &QCheckBox::toggled, this, [this, filter] {
+        closeReportPreview();
         closeHistorySearch();
         closeHistoryImage();
         dismissWorkspaceReadArtifact();
@@ -562,6 +587,7 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
 {
     const auto previous = activeId_;
     const bool changed = previous != activeId;
+    if (changed) closeReportPreview();
     activeId_ = activeId;
     if (changed) revokeHistoryAttachmentApproval(previous);
     if (changed) invalidateWorkspaceBrowserSelection();
@@ -623,6 +649,7 @@ void WorkbenchView::setTranscript(const QVector<Message>& messages, const QStrin
     transcriptSession_ = activeId_;
     if (switched || !sameTranscript(messages_, messages)) {
         messages_ = messages;
+        if (reportPreview_ && !reportPreviewCurrent()) closeReportPreview();
         delegatedReviewsMenu_->close();
         if (pendingDelegatedReview_ && !delegatedReviewCurrent(pendingDelegatedReview_->conversation, pendingDelegatedReview_->run,
                                                                pendingDelegatedReview_->childId))
@@ -684,6 +711,7 @@ void WorkbenchView::setHistoryRequired(bool required, bool canChoose)
 {
     const bool changed = historyRequired_ != required;
     if (required) {
+        closeReportPreview();
         dismissWorkspaceSearchArtifact();
         dismissWorkspaceReadArtifact();
         dismissScheduledWorkflows();
@@ -809,12 +837,17 @@ void WorkbenchView::setHistoryLoading(bool loading)
 {
     if (historyLoading_ == loading) return;
     if (loading) {
+        closeReportExportPicker();
         dismissWorkspaceSearchArtifact();
         dismissWorkspaceReadArtifact();
         closeHistoryImage();
         delegatedReviewsMenu_->close();
     }
     historyLoading_ = loading;
+    if (reportPreview_ && reportPreview_->dialog) {
+        reportPreview_->dialog->findChild<QPushButton*>(QStringLiteral("loomAiExport"))->setEnabled(!loading);
+        reportPreview_->dialog->findChild<QPushButton*>(QStringLiteral("loomAiExportPdf"))->setEnabled(!loading);
+    }
     updateDirectoryCompletionAvailability();
     setConversationStatistics({}, {});
     updateDelegatedReviewActions();
@@ -1467,7 +1500,9 @@ TranscriptEntry WorkbenchView::addMessage(const Message& message, int index)
         if (checklist) parts->addWidget(checklist);
         auto* report = new QPushButton(tr("预览或导出 Markdown…"), body);
         report->setObjectName(QStringLiteral("loomAiReport"));
-        connect(report, &QPushButton::clicked, this, [this, message] { showReport(message); });
+        connect(report, &QPushButton::clicked, this, [this, message, conversation = activeId_] {
+            if (conversation == activeId_) showReport(message);
+        });
         auto* actions = new QHBoxLayout;
         actions->addWidget(report);
         if (hasDelegatedReview(message)) {
@@ -1615,6 +1650,7 @@ void WorkbenchView::requestDelegatedReview(const QString& conversation, const QS
         pendingDelegatedReview_.reset();
         return;
     }
+    closeReportPreview();
     const int parentScroll = delegatedReview_ ? delegatedReview_->parentScroll : scroll_->verticalScrollBar()->value();
     pendingDelegatedReview_ = DelegatedReviewSelection{conversation, run, childId,
         origin == delegatedReviewCatalogButton_ ? nullptr : origin, parentScroll};
@@ -1638,9 +1674,8 @@ void WorkbenchView::closeDelegatedReview()
 void WorkbenchView::retireDelegatedReviewPage(QWidget* page)
 {
     if (!page) return;
+    closeReportPreview(page);
     page->hide();
-    for (auto* preview : page->findChildren<QDialog*>(QStringLiteral("loomAiReportPreview"), Qt::FindDirectChildrenOnly))
-        preview->reject();
     conversationStack_->removeWidget(page);
     page->setObjectName({});
     page->deleteLater();
@@ -1669,6 +1704,7 @@ void WorkbenchView::showDelegatedReview(const QString& conversation, const QStri
         pendingDelegatedReview_->run != run || pendingDelegatedReview_->childId != childId ||
         !delegatedReviewCurrent(conversation, run, childId) || prompt.trimmed().isEmpty() || report.trimmed().isEmpty()) return;
 
+    closeReportPreview();
     const auto previous = delegatedReviewPage_;
     auto* page = new QWidget(conversationStack_);
     delegatedReviewPage_ = page;
@@ -1718,9 +1754,9 @@ void WorkbenchView::showDelegatedReview(const QString& conversation, const QStri
     result->setAccessibleName(tr("审阅结果"));
     result->showMarkdown(report);
     box->addWidget(result, 1);
-    auto* exportReport = new QPushButton(tr("预览或导出 Markdown…"), page);
+    auto* exportReport = new QPushButton(tr("预览或导出报告…"), page);
     exportReport->setObjectName(QStringLiteral("loomAiExportDelegatedReview"));
-    connect(exportReport, &QPushButton::clicked, page, [this, page, report] { showMarkdownReport(report, page); });
+    connect(exportReport, &QPushButton::clicked, page, [this, page, report, run] { showMarkdownReport(report, page, run); });
     box->addWidget(exportReport, 0, Qt::AlignRight);
 
     ++scrollRevision_;
@@ -1785,6 +1821,7 @@ void WorkbenchView::setHistoryImageScope(const QString& conversation, const QStr
     if (historyImageScope_ && historyImageScope_->conversation == conversation && historyImageScope_->workspace == workspace &&
         historyImageScope_->archived == archived) return;
     historyImageScope_ = HistoryImageScope{conversation, workspace, archived};
+    closeReportPreview();
     closeHistoryImage();
     dismissWorkspaceReadArtifact();
     const auto draft = drafts_.constFind(conversation);
@@ -1917,34 +1954,66 @@ void WorkbenchView::closeHistoryImage()
 
 void WorkbenchView::showReport(const Message& message, QWidget* owner)
 {
-    QString markdown = message.text;
-    if (!message.references.isEmpty()) {
-        if (!markdown.endsWith('\n')) markdown += '\n';
-        markdown += QStringLiteral("\n## ") + tr("引用资料") + QStringLiteral("\n\n");
-        for (const auto& ref : message.references) {
-            // Indented literals preserve filenames as text even if they contain Markdown syntax.
-            markdown += QStringLiteral("    ") + ref.label.simplified();
-            if (!ref.materialId.isEmpty()) markdown += QStringLiteral(" · ") + ref.materialId.simplified();
-            markdown += '\n';
-        }
-    }
-    showMarkdownReport(std::move(markdown), owner ? owner : this);
+    showMarkdownReport(reportMarkdown(message), owner ? owner : this, message.runId);
 }
 
-void WorkbenchView::showMarkdownReport(QString markdown, QWidget* owner)
+bool WorkbenchView::reportSourceCurrent(const QWidget* owner, const QString& run, const QString& markdown) const
+{
+    if (historyRequired_ || activeId_ != transcriptSession_) return false;
+    if (delegatedReviewPage_) {
+        return owner == delegatedReviewPage_ && delegatedReview_ && delegatedReview_->run == run &&
+            delegatedReviewCurrent(activeId_, run, delegatedReview_->childId);
+    }
+    if (owner != this && owner != deliverablesDialog_) return false;
+    return std::any_of(messages_.cbegin(), messages_.cend(), [&](const Message& message) {
+        return message.kind == Message::Kind::Assistant && message.runId == run && reportMarkdown(message) == markdown;
+    });
+}
+
+bool WorkbenchView::reportPreviewCurrent() const
+{
+    return reportPreview_ && reportPreview_->dialog && reportPreview_->conversation == activeId_ &&
+        reportSourceCurrent(reportPreview_->dialog->parentWidget(), reportPreview_->run, reportPreview_->markdown);
+}
+
+void WorkbenchView::closeReportPreview(QWidget* owner)
+{
+    if (!reportPreview_ || !reportPreview_->dialog ||
+        (owner && reportPreview_->dialog->parentWidget() != owner)) return;
+    reportPreview_->dialog->reject();
+}
+
+void WorkbenchView::closeReportExportPicker()
+{
+    if (!reportPreview_ || !reportPreview_->picker) return;
+    const auto picker = reportPreview_->picker;
+    reportPreview_->picker.clear();
+    picker->reject();
+}
+
+void WorkbenchView::showMarkdownReport(QString markdown, QWidget* owner, const QString& run)
 {
     if (!markdown.endsWith('\n')) markdown += '\n';
+    if (historyLoading_ || !reportSourceCurrent(owner, run, markdown)) return;
+    closeReportPreview();
     auto* dialog = new QDialog(owner);
-    if (auto* parentDialog = qobject_cast<QDialog*>(owner))
-        connect(parentDialog, &QDialog::finished, dialog, &QDialog::reject);
+    reportPreview_ = ReportPreview{dialog, {}, activeId_, run, std::move(markdown)};
     dialog->setAttribute(Qt::WA_DeleteOnClose);
     dialog->setObjectName("loomAiReportPreview");
-    dialog->setWindowTitle(tr("Markdown 报告"));
+    connect(dialog, &QDialog::finished, this, [this, dialog] {
+        dialog->setObjectName({});
+        if (!reportPreview_ || reportPreview_->dialog != dialog) return;
+        closeReportExportPicker();
+        reportPreview_.reset();
+    });
+    if (auto* parentDialog = qobject_cast<QDialog*>(owner))
+        connect(parentDialog, &QDialog::finished, dialog, &QDialog::reject);
+    dialog->setWindowTitle(tr("报告预览"));
     dialog->resize(640, 440);
     auto* box = new QVBoxLayout(dialog);
     auto* scroll = new QScrollArea(dialog);
     scroll->setWidgetResizable(true);
-    scroll->setWidget(new MarkdownView(markdown));
+    scroll->setWidget(new MarkdownView(reportPreview_->markdown));
     box->addWidget(scroll, 1);
     auto* status = plainLabel({}, dialog);
     status->setObjectName("loomAiExportStatus");
@@ -1952,31 +2021,42 @@ void WorkbenchView::showMarkdownReport(QString markdown, QWidget* owner)
     auto* actions = new QDialogButtonBox(QDialogButtonBox::Close, dialog);
     auto* save = actions->addButton(tr("导出 Markdown…"), QDialogButtonBox::ActionRole);
     save->setObjectName("loomAiExport");
+    auto* savePdf = actions->addButton(tr("导出 PDF…"), QDialogButtonBox::ActionRole);
+    savePdf->setObjectName("loomAiExportPdf");
     box->addWidget(actions);
     connect(actions, &QDialogButtonBox::rejected, dialog, &QDialog::reject);
-    connect(save, &QPushButton::clicked, dialog, [dialog, status, markdown] {
-        auto* picker = new QFileDialog(dialog, tr("导出 Markdown"));
+    auto choosePath = [this, dialog, status](bool pdf) {
+        if (historyLoading_ || !reportPreviewCurrent() || reportPreview_->dialog != dialog ||
+            reportPreview_->picker || !dialog->isVisible()) return;
+        auto* picker = new QFileDialog(dialog, pdf ? tr("导出 PDF") : tr("导出 Markdown"));
+        reportPreview_->picker = picker;
         picker->setAttribute(Qt::WA_DeleteOnClose);
-        picker->setObjectName("loomAiExportPath");
+        picker->setObjectName(pdf ? QStringLiteral("loomAiExportPdfPath") : QStringLiteral("loomAiExportPath"));
         picker->setAcceptMode(QFileDialog::AcceptSave);
         picker->setFileMode(QFileDialog::AnyFile);
-        picker->setNameFilter(tr("Markdown (*.md)"));
-        picker->setDefaultSuffix("md");
-        picker->selectFile(tr("回答.md"));
-        connect(dialog, &QDialog::finished, picker, &QDialog::reject);
-        connect(picker, &QFileDialog::fileSelected, dialog, [dialog, status, markdown](const QString& path) {
-            if (!dialog->isVisible()) return;
-            QSaveFile file(path);
-            const auto bytes = markdown.toUtf8();
-            if (!QFileInfo(path).isAbsolute() || !file.open(QIODevice::WriteOnly)
-                || file.write(bytes) != bytes.size() || !file.commit()) {
+        picker->setNameFilter(pdf ? tr("PDF (*.pdf)") : tr("Markdown (*.md)"));
+        picker->setDefaultSuffix(pdf ? QStringLiteral("pdf") : QStringLiteral("md"));
+        picker->selectFile(pdf ? tr("回答.pdf") : tr("回答.md"));
+        connect(picker, &QFileDialog::finished, dialog, [this, dialog, picker] {
+            picker->setObjectName({});
+            if (reportPreview_ && reportPreview_->dialog == dialog && reportPreview_->picker == picker)
+                reportPreview_->picker.clear();
+        });
+        connect(picker, &QFileDialog::fileSelected, dialog, [this, dialog, picker, status, pdf](const QString& path) {
+            if (historyLoading_ || !reportPreviewCurrent() || reportPreview_->dialog != dialog ||
+                reportPreview_->picker != picker || !dialog->isVisible()) return;
+            reportPreview_->picker.clear();
+            if (!QFileInfo(path).isAbsolute() || !(pdf ? saveReportPdf(path, reportPreview_->markdown)
+                                                      : saveMarkdownReport(path, reportPreview_->markdown))) {
                 status->setText(tr("导出失败。请选择可写的位置后重试。"));
                 return;
             }
             status->setText(tr("已导出到 %1").arg(QDir::toNativeSeparators(path)));
         });
         picker->open();
-    });
+    };
+    connect(save, &QPushButton::clicked, dialog, [choosePath] { choosePath(false); });
+    connect(savePdf, &QPushButton::clicked, dialog, [choosePath] { choosePath(true); });
     dialog->open();
 }
 
