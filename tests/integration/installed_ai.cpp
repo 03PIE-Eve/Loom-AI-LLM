@@ -120,6 +120,9 @@ void waitForAgentWithoutHarness(InstalledHost& host)
     QStringList independent{QStringLiteral("plan-review")};
     if (llmVersion >= QVersionNumber(0, 42, 0) && agentVersion >= QVersionNumber(0, 12, 0))
         independent.append(QStringLiteral("user-question"));
+    if (llmVersion >= QVersionNumber(0, 45, 0) && agentVersion >= QVersionNumber(0, 16, 0))
+        independent.append(QStringLiteral("team-text"));
+    independent.sort();
     until([&] {
         QStringList enabled;
         for (int i = 0; i < presets->count(); ++i)
