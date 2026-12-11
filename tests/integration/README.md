@@ -42,6 +42,10 @@ ctest --preset msvc-release --no-tests=error
 
 使用已安装的 Contracts 1.24 SDK、LLM 和 Materials 插件包，启用 `-DLOOM_AI_TEST_AGENT_CONTEXT=ON` 后运行 `ctest --preset msvc-release -R '^ai\.installed_agent_context$' --no-tests=error`。用例通过测试 Agent 发起真实的回环请求和资料审批，逐字段比较 `/tokenize` 与生成所用的模型、消息和工具定义。测试覆盖旧问答省略、最近问答和本轮资料回执保留、满预算、无效或重复的凭据，以及不支持计量时的离线 `ModelPort` 回退。回复由本地合成端点提供。可用 `LOOM_AI_AGENT_CONTEXT_LLM_SHA256` 和 `LOOM_AI_AGENT_CONTEXT_MATERIALS_SHA256` 固定验收包摘要。
 
+### 保留大型读取结果并分段引用
+
+使用真实的 LLM、Agent、Harness 和 Files 包，启用 `-DLOOM_AI_TEST_READ_ARTIFACT_REUSE=ON` 后运行 `ctest --preset msvc-release -R '^ai\.installed_read_artifact_reuse$' --no-tests=error`。用例在本机 WSL vLLM 核对搜索、读取、回答各自的计量和生成请求。显式勾选保留后，完整内容由本地 Harness 存储。停用 Files 和 Agent、移除源文件并重启后，测试验证通过当前工作区重新授权查看原文，取消和过长选择不会进入草稿，短片段经独立审批后只随当前问题发送。运行环境可通过 `LOOM_AI_TEST_READ_ARTIFACT_SYNTHETIC=1` 使用合成回环回复，可用 `LOOM_AI_READ_ARTIFACT_REUSE_SHA256` 固定 LLM 包摘要。
+
 ## 委派文字审阅的安装验证
 
 安装支持 `delegated-review` 的 LLM、Agent 和 Harness，在本目录的 CMake 配置中添加 `-DLOOM_AI_TEST_DELEGATED_REVIEW=ON -DLOOM_AI_TEST_LIVE_VLLM=ON`，然后执行 `ctest --preset msvc-release -R installed_delegated_review --no-tests=error`。此项默认关闭，旧版本的四包和五包组合可继续复测。

@@ -33,6 +33,7 @@ option(LOOM_AI_TEST_GOAL_ROUNDS "Verify installed Wuwe work rounds and cold reco
 option(LOOM_AI_TEST_AGENT_WORKSPACE_SEARCH "Verify installed Wuwe workspace search and scoped local vLLM tool traffic" OFF)
 option(LOOM_AI_TEST_AGENT_WORKSPACE_QUERY "Verify installed Wuwe path and regex tools and their scoped local vLLM traffic" OFF)
 option(LOOM_AI_TEST_AGENT_WORKSPACE_READ "Verify installed same-Run search and separately approved file reads" OFF)
+option(LOOM_AI_TEST_READ_ARTIFACT_REUSE "Verify an installed Agent's retained full read and a second-turn approved selection" OFF)
 option(LOOM_AI_TEST_AGENT_WORKSPACE_ARTIFACT "Verify installed local full results and legacy Harness fallback" OFF)
 set(LOOM_AI_TEST_ARTIFACT_PRIOR_HARNESS "" CACHE FILEPATH "Harness 0.7.0 without the full workspace result service")
 option(LOOM_AI_TEST_WORKSPACE_QUERY "Verify installed glob and regex queries with a legacy Files upgrade" OFF)
@@ -103,7 +104,7 @@ if(BUILD_TESTING)
        LOOM_AI_TEST_SCHEDULED_WORKFLOW OR LOOM_AI_TEST_RECURRING_WORKFLOW OR LOOM_AI_TEST_IMAGE_ATTACHMENT OR LOOM_AI_TEST_HISTORY_IMAGE_REUSE OR
        LOOM_AI_TEST_REMINDER_MANAGEMENT OR LOOM_AI_TEST_AUTO_COMPACTION OR LOOM_AI_TEST_AUTO_TITLE OR
        LOOM_AI_TEST_INDEXED_HISTORY_SEARCH OR LOOM_AI_TEST_SESSION_CATALOG OR LOOM_AI_TEST_SESSION_ORDER OR
-       LOOM_AI_TEST_DIRECTORY_REFERENCE OR LOOM_AI_TEST_AGENT_CONTEXT)
+       LOOM_AI_TEST_DIRECTORY_REFERENCE OR LOOM_AI_TEST_AGENT_CONTEXT OR LOOM_AI_TEST_READ_ARTIFACT_REUSE)
         find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     endif()
     if(LOOM_AI_TEST_AUTO_COMPACTION)
@@ -167,6 +168,16 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/history_image_reuse_wire.py" $<TARGET_FILE:loom_ai_installed_test>
             "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "" "" "" "${CMAKE_BINARY_DIR}/artifacts")
         set_tests_properties(ai.installed_history_image_reuse PROPERTIES TIMEOUT 375 RESOURCE_LOCK loom_ai_local_model)
+    endif()
+    if(LOOM_AI_TEST_READ_ARTIFACT_REUSE)
+        if(NOT EXISTS "${LOOM_AI_TEST_FILES}" OR NOT EXISTS "${LOOM_AI_TEST_AGENT}" OR NOT EXISTS "${LOOM_AI_TEST_HARNESS}")
+            message(FATAL_ERROR "Retained workspace read acceptance requires Agent, Harness, and Files packages")
+        endif()
+        add_test(NAME ai.installed_read_artifact_reuse COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/read_artifact_reuse_wire.py" "${LOOM_AI_TEST_FILES}"
+            $<TARGET_FILE:loom_ai_installed_test> "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}"
+            "${LOOM_AI_TEST_AGENT}" "${LOOM_AI_TEST_HARNESS}" "" "${CMAKE_BINARY_DIR}/artifacts")
+        set_tests_properties(ai.installed_read_artifact_reuse PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 410)
     endif()
     if(LOOM_AI_TEST_WORKSPACE_QUERY)
         if(NOT EXISTS "${LOOM_AI_TEST_FILES}" OR NOT EXISTS "${LOOM_AI_TEST_QUERY_PRIOR_FILES}")

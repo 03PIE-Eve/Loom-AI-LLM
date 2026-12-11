@@ -4,6 +4,7 @@
 
 #include <loom_ai/workspace_read_tool.hpp>
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
 #include <QDir>
@@ -17,7 +18,9 @@
 #include <QTreeWidget>
 #include <QPlainTextEdit>
 #include <QPushButton>
+#include <QPointer>
 #include <QSaveFile>
+#include <QTextDocument>
 #include <algorithm>
 
 namespace {
@@ -96,19 +99,21 @@ void expectCompleted(InstalledHost& host)
                control<QPushButton>(host, "loomAiOpenWorkspaceSearchResults")->isEnabled();
     }, "same-Run workspace read did not deliver the scoped final answer and result card", 65000);
 }
-void reopenWorkspaceRead(InstalledHost& host)
+void reopenWorkspaceRead(InstalledHost& host, bool searchCard = true)
 {
     selectInstalledWorkspace(host, workspace);
     auto* sessions = control<QTreeWidget>(host, "loomAiSessions");
     until([&] { return sessions->topLevelItemCount() == 1; }, "cold workspace reopen did not restore one read conversation");
     sessions->setCurrentItem(sessions->topLevelItem(0));
-    expectCompleted(host);
+    if (searchCard) expectCompleted(host);
+    else until([&] { return answersWith(host, code) == 1 && control<QPushButton>(host, "loomAiStop")->isHidden(); },
+               "cold workspace did not restore the original bounded answer");
 }
 
-void runWorkspaceRead(InstalledHost& host, const QDir& trial, const QDir& screenshots, bool artifact = false)
+void runWorkspaceRead(InstalledHost& host, const QDir& trial, const QDir& screenshots, bool artifact = false, bool retainRead = false)
 {
     const auto capture = [&](const QString& label) {
-        host.capture(screenshots.filePath((artifact ? "agent-artifact-" : "agent-read-") + label + ".png"));
+        host.capture(screenshots.filePath((retainRead ? "read-artifact-reuse-" : artifact ? "agent-artifact-" : "agent-read-") + label + ".png"));
     };
     until([&] { return host.published<WorkspaceReadToolPort>(workspaceReadToolKey); },
           "Harness did not publish the installed workspace read service");
@@ -130,11 +135,16 @@ void runWorkspaceRead(InstalledHost& host, const QDir& trial, const QDir& screen
     send->click();
     auto* consent = control<QDialog>(host, "loomAiWorkspaceSearchConsent");
     verify(displays(*consent, {"north", model, endpoint}), "search consent lost its selected scope or the local endpoint");
+    if (retainRead) markApproval(trial, "search-scope-allowed");
     control<QPushButton>(host, "loomAiConfirmWorkspaceSearch")->click();
 
     auto* approval = control<QFrame>(host, "loomAiApproval");
     until([&] { return displays(*approval, {needle, "north", model, endpoint}); },
           "local model did not request the expected search approval", 65000);
+    if (retainRead) {
+        const auto* retain = host.chat()->findChild<QCheckBox*>("loomAiRetainWorkspaceReadArtifact");
+        verify(!retain || !retain->isVisible(), "the search approval offered retention of a full file");
+    }
     observeQuiet();
     const auto initial = receipt(trial, workspaceSearchToolName);
     verify(initial.value("status") == "awaiting" && initial.value("harnessApproved") == false &&
@@ -159,6 +169,15 @@ void runWorkspaceRead(InstalledHost& host, const QDir& trial, const QDir& screen
            proposed.value("action") != searched.value("action") &&
            (artifact || proposed.value("wireCallId") != searched.value("wireCallId")),
            "read checkout, approval or receipt was not independent of the search receipt");
+    if (retainRead) {
+        auto* retain = control<QCheckBox>(host, "loomAiRetainWorkspaceReadArtifact");
+        const QDir stored(trial.filePath("journal/workspace-read-artifacts"));
+        verify(retain->isVisible() && retain->isEnabled() && !retain->isChecked() && stored.entryList(QDir::Files).isEmpty(),
+               "retention was missing, selected by default, or saved before the read decision");
+        retain->click();
+        verify(retain->isChecked() && stored.entryList(QDir::Files).isEmpty(),
+               "toggling retention alone read or persisted a file");
+    }
     capture("file-approval");
     markApproval(trial, "read-allowed");
     control<QPushButton>(host, "loomAiAllow")->click();
@@ -252,4 +271,104 @@ void exerciseAgentWorkspaceArtifact(InstalledHost& host, const QString& root, co
         }, "the restored artifact opened replacement bytes instead of rejecting a stale digest");
         host.capture(screenshots.filePath("restored-agent-workspace-artifact-stale.png"));
     }
+}
+
+namespace {
+const auto artifactSnippet = QStringLiteral("冷启动选定行：Snippet code: 72843109.");
+const auto snippetAnswer = QStringLiteral("72843109");
+const auto snippetQuestion = QStringLiteral("Reply with exactly the digits after Snippet code in the selected material.");
+
+QDialog* openRetainedRead(InstalledHost& host, const QDir& trial)
+{
+    auto* affordance = control<QPushButton>(host, "loomAiOpenWorkspaceReadArtifact");
+    verify(affordance->isVisible() && affordance->isEnabled(), "the completed parent Run lacked its local read card");
+    affordance->click();
+    QDialog* dialog = nullptr;
+    QPlainTextEdit* editor = nullptr;
+    const auto expected = readText(trial.filePath("original-snapshot.txt"));
+    until([&] {
+        for (auto* candidate : host.chat()->findChildren<QDialog*>("loomAiWorkspaceReadArtifact")) {
+            if (!candidate->isVisible()) continue;
+            dialog = candidate;
+            editor = dialog->findChild<QPlainTextEdit*>("loomAiWorkspaceReadArtifactText");
+            return editor && editor->isReadOnly() && editor->isVisible() && editor->toPlainText().trimmed() == expected;
+        }
+        return false;
+    }, "local read card did not recover the exact original snapshot from its authorization");
+    return dialog;
+}
+
+void chooseSnippet(QDialog& dialog)
+{
+    auto* editor = dialog.findChild<QPlainTextEdit*>("loomAiWorkspaceReadArtifactText");
+    auto* use = dialog.findChild<QPushButton*>("loomAiUseWorkspaceReadExcerpt");
+    verify(editor && use && !use->isEnabled(), "local artifact could be sent without selecting a section");
+    editor->selectAll();
+    verify(!use->isEnabled(), "full oversized artifact could be sent as a selection");
+    const auto selection = editor->document()->find(artifactSnippet, 0, QTextDocument::FindCaseSensitively);
+    verify(selection.hasSelection() && selection.selectedText() == artifactSnippet, "cold preview lost its exact UTF-8 section");
+    editor->setTextCursor(selection);
+    until([&] { return use->isEnabled(); }, "the bounded local selection could not be marked as material");
+}
+}
+
+void exerciseReadArtifactReuse(InstalledHost& host, const QString& root, const QString& evidence, bool reopen)
+{
+    const QDir trial(root);
+    const QDir screenshots(evidence);
+    if (!reopen) {
+        runWorkspaceRead(host, trial, screenshots, false, true);
+        until([&] {
+            const auto* card = host.chat()->findChild<QPushButton*>("loomAiOpenWorkspaceReadArtifact");
+            return card && card->isVisible() && card->isEnabled();
+        }, "explicit retained read did not create a local result card");
+        return;
+    }
+
+    verify(!QFileInfo::exists(trial.filePath("records/" + file)), "the original source was still present after cold restart");
+    reopenWorkspaceRead(host, false);
+    auto* draft = control<QLabel>(host, "loomAiMaterial");
+    auto* input = control<QPlainTextEdit>(host, "loomAiPrompt");
+    auto* consent = control<QCheckBox>(host, "loomAiAllowMaterialUpload");
+    auto* send = control<QPushButton>(host, "loomAiSend");
+    auto* cancelled = openRetainedRead(host, trial);
+    chooseSnippet(*cancelled);
+    cancelled->reject();
+    verify(!draft->isVisible() && !consent->isVisible(), "closing a selection attached local content to the draft");
+
+    selectInstalledWorkspace(host, QStringLiteral("Separate root"));
+    until([&] {
+        const auto* card = host.chat()->findChild<QPushButton*>("loomAiOpenWorkspaceReadArtifact");
+        return control<QComboBox>(host, "loomAiWorkspace")->currentText() == QStringLiteral("Separate root") &&
+               (!card || !card->isVisible()) && !draft->isVisible();
+    }, "another workspace acquired the retained read or a draft reference");
+    reopenWorkspaceRead(host, false);
+    QPointer<QDialog> preview(openRetainedRead(host, trial));
+    verify(preview->grab().save(screenshots.filePath("read-artifact-reuse-cold-preview.png")),
+           "could not capture the freshly authorized retained read");
+    chooseSnippet(*preview);
+    preview->findChild<QPushButton*>("loomAiUseWorkspaceReadExcerpt")->click();
+    until([&] {
+        return (!preview || !preview->isVisible()) && draft->isVisible() && consent->isVisible();
+    }, "the exact excerpt did not enter the current direct-answer draft");
+    input->setPlainText(snippetQuestion);
+    verify(!consent->isChecked() && !send->isEnabled(), "the tool's previous approval authorized a new direct send");
+    send->click();
+    verify(input->toPlainText() == snippetQuestion && control<QPushButton>(host, "loomAiStop")->isHidden(),
+           "an unapproved excerpt created a direct Run");
+    consent->click();
+    verify(send->isEnabled(), "independently approved selection did not permit direct send");
+    markApproval(trial, "snippet-allowed");
+    send->click();
+    for (auto* history : host.chat()->findChildren<QDialog*>("loomAiHistoryConsent")) {
+        if (!history->isVisible()) continue;
+        auto* omit = history->findChild<QPushButton*>("loomAiOmitHistory");
+        verify(omit && omit->isEnabled(), "could not omit earlier conversation content");
+        omit->click();
+        break;
+    }
+    until([&] {
+        return answersWith(host, snippetAnswer) == 1 && control<QPushButton>(host, "loomAiStop")->isHidden() &&
+               !draft->isVisible() && !consent->isVisible();
+    }, "the independently approved short excerpt did not complete and consume its draft", 65000);
 }

@@ -158,7 +158,7 @@ class WorkspaceReadHandler(AuditHandler):
         return lines
 
 
-def verify_history(root, audit):
+def verify_history(root, audit, source=SOURCE):
     uri = (root / "history/history.sqlite3").as_uri() + "?mode=ro"
     with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
         runs = db.execute("""SELECT r.id,t.prompt,r.status,t.mode,t.preset
@@ -199,7 +199,7 @@ def verify_history(root, audit):
                 or not row["generation"] or row["resultSha256"] != sha(audit.bodies[phase])):
             raise AssertionError(f"The {phase} receipt did not bind the exact authorized model result")
     scope = journal[SEARCH]["scopeSha256"]
-    file_sha = sha(SOURCE)
+    file_sha = sha(source)
     if (not re.fullmatch(r"[\da-f]{64}", scope) or journal[READ]["fileSha256"] != file_sha
             or journal[READ]["selectionSha256"] != sha(compact([scope, PATH, file_sha, 3]))):
         raise AssertionError("The read receipt did not verify the discovered digest, path, scope and starting line")

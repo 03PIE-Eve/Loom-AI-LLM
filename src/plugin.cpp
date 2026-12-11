@@ -83,10 +83,13 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
         auto query = context.provide<WorkspaceQueryAuthorizationPort>({workspaceQueryAuthorizationKey}, session->model());
         if (!query.hasValue()) return pr::failedTask(query.error());
         auto read = context.provide<WorkspaceReadAuthorizationPort>({workspaceReadAuthorizationKey}, session->model());
-        return read.hasValue() ? pr::completedTask() : pr::failedTask(read.error());
+        if (!read.hasValue()) return pr::failedTask(read.error());
+        auto readArtifact = context.provide<WorkspaceReadArtifactAuthorizationPort>({workspaceReadArtifactAuthorizationKey}, session->model());
+        return readArtifact.hasValue() ? pr::completedTask() : pr::failedTask(readArtifact.error());
     }, {}, {pr::ServiceOutput::of<WorkspaceSearchAuthorizationPort>({workspaceSearchAuthorizationKey}),
             pr::ServiceOutput::of<WorkspaceQueryAuthorizationPort>({workspaceQueryAuthorizationKey}),
-            pr::ServiceOutput::of<WorkspaceReadAuthorizationPort>({workspaceReadAuthorizationKey})});
+            pr::ServiceOutput::of<WorkspaceReadAuthorizationPort>({workspaceReadAuthorizationKey}),
+            pr::ServiceOutput::of<WorkspaceReadArtifactAuthorizationPort>({workspaceReadArtifactAuthorizationKey})});
     const auto searchAuthorizationChild = root.inject(searchAuthorization);
     if (!searchAuthorizationChild.hasValue()) return pr::Result<void>::failure(searchAuthorizationChild.error());
 
@@ -152,6 +155,9 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     const auto searchArtifact = mountConnection<WorkspaceSearchArtifactPort>(root, session, workspaceSearchArtifactKey,
         &SessionController::fileSearch, &loom_ai::WorkspaceSearchConnection::detachArtifact);
     if (!searchArtifact.hasValue()) return searchArtifact;
+    const auto readArtifact = mountConnection<WorkspaceReadArtifactPort>(root, session, workspaceReadArtifactKey,
+        &SessionController::fileSearch, &loom_ai::WorkspaceSearchConnection::detachReadArtifact);
+    if (!readArtifact.hasValue()) return readArtifact;
     const auto reviewFiles = mountConnection<WorkspaceReviewPort>(root, session, workspaceReviewKey, &SessionController::fileReview);
     if (!reviewFiles.hasValue()) return reviewFiles;
     const auto media = mountConnection<WorkspaceMediaPort>(root, session, workspaceMediaKey, &SessionController::fileMedia);

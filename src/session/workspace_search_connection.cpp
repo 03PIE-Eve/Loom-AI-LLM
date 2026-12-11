@@ -1,4 +1,5 @@
 #include "workspace_search_connection.hpp"
+#include "model_dispatch.hpp"
 
 namespace loom_ai {
 namespace pr = plugin_runtime;
@@ -11,6 +12,17 @@ bool WorkspaceSearchConnection::available() const { return literal_.available();
 bool WorkspaceSearchConnection::queryAvailable() const { return query_.available(); }
 bool WorkspaceSearchConnection::readAvailable() const { return read_.available(); }
 bool WorkspaceSearchConnection::artifactAvailable() const { return artifact_.available(); }
+bool WorkspaceSearchConnection::readArtifactAvailable() const { return readArtifact_.available(); }
+
+std::optional<QByteArray> WorkspaceSearchConnection::openReadArtifact(ModelDispatch& owner,
+    const ports::WorkspaceReadArtifactKey& key) const
+{
+    if (!readArtifactAvailable()) return {};
+    const auto ref = *readArtifact_.ref;
+    const auto lifetime = readArtifact_.lifetime;
+    auto result = owner.openWorkspaceReadArtifact(ref, key);
+    return lifetime.isCancellationRequested() ? std::nullopt : std::move(result);
+}
 
 std::optional<ports::WorkspaceSearchArtifact> WorkspaceSearchConnection::openArtifact(
     const ports::WorkspaceSearchArtifactKey& key) const
@@ -57,6 +69,13 @@ void WorkspaceSearchConnection::attach(pr::ServiceRef<ports::WorkspaceSearchArti
     changed_();
 }
 
+void WorkspaceSearchConnection::attach(pr::ServiceRef<ports::WorkspaceReadArtifactPort> ref, pr::CancellationToken lifetime)
+{
+    readArtifact_.ref = std::move(ref);
+    readArtifact_.lifetime = lifetime;
+    changed_();
+}
+
 void WorkspaceSearchConnection::detach()
 {
     literal_.cancel();
@@ -80,6 +99,12 @@ void WorkspaceSearchConnection::detachRead()
 void WorkspaceSearchConnection::detachArtifact()
 {
     artifact_.ref.reset();
+    changed_();
+}
+
+void WorkspaceSearchConnection::detachReadArtifact()
+{
+    readArtifact_.ref.reset();
     changed_();
 }
 

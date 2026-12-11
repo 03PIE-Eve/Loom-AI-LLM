@@ -2,6 +2,7 @@
 
 #include <loom_ai/workspace_query_tool.hpp>
 #include <loom_ai/workspace_read_tool.hpp>
+#include <loom_ai/workspace_read_artifact.hpp>
 #include <loom_ai/workspace_search_artifact.hpp>
 #include <QHash>
 #include <optional>
@@ -21,6 +22,13 @@ struct WorkspaceQuerySearchResult {
     ports::WorkspaceQueryResult matches;
 };
 
+struct RetainedWorkspaceRead {
+    ports::WorkspaceReadSelection selection;
+    ports::WorkspaceReadArtifactKey key;
+};
+
+bool sameWorkspaceReadArtifact(const ports::WorkspaceReadArtifactKey&, const ports::WorkspaceReadArtifactKey&);
+
 class WorkspaceSearchAdmission {
 public:
     WorkspaceSearchAdmission(ports::WorkspaceSearchScope, std::function<bool()> current,
@@ -36,6 +44,7 @@ public:
     std::optional<WorkspaceSearchResult> result() const;
     std::optional<WorkspaceQuerySearchResult> queryResult() const;
     std::optional<ports::WorkspaceSearchArtifactKey> artifactKey() const;
+    std::optional<RetainedWorkspaceRead> retainedRead() const;
 
     plugin_runtime::Result<ports::WorkspaceSearchTicket> prepare(const ports::WorkspaceSearchAction&, const QJsonArray& modelCalls);
     plugin_runtime::Result<ports::WorkspaceSearchScope> checkout(const ports::WorkspaceSearchAction&, const QString& ticket);
@@ -49,7 +58,12 @@ public:
     plugin_runtime::Result<ports::WorkspaceReadSelection> checkout(const ports::WorkspaceReadAction&, const QString& ticket);
     plugin_runtime::Result<void> complete(const ports::WorkspaceReadReceipt&, const QString& ticket, const ports::WorkspaceText&);
     void discard(const ports::WorkspaceReadAction&, const QString& ticket);
-    bool approve(const QString& actionId, bool allow);
+    bool readApproval(const QString& actionId) const;
+    bool approve(const QString& actionId, bool allow, bool retainOriginal = false);
+    plugin_runtime::Result<bool> retain(const ports::WorkspaceReadAction&, const ports::WorkspaceReadTicket&,
+                                        const ports::WorkspaceReadSelection&) const;
+    plugin_runtime::Result<void> publish(const ports::WorkspaceReadReceipt&, const QString& ticket,
+                                         const ports::WorkspaceReadArtifactKey&);
     QString approvalLabel(const QString& actionId, const QString& model, const QString& endpoint) const;
 
     static bool validScope(const ports::WorkspaceSearchScope&);
@@ -63,7 +77,10 @@ private:
         ports::WorkspaceReadAction action;
         ports::WorkspaceReadSelection selection;
         ports::WorkspaceReadTicket ticket;
-        QByteArray resultDigest;
+        QByteArray resultDigest, fileDigest;
+        bool retainOriginal = false;
+        bool oversized = false;
+        std::optional<ports::WorkspaceReadArtifactKey> artifact;
     };
     struct Action {
         QString run, local, wire, tool, generation, pattern, include;

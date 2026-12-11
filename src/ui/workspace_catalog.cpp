@@ -180,7 +180,8 @@ void WorkbenchView::buildWorkspaceSelector(QVBoxLayout& layout, QWidget* sidebar
         closeHistorySearch();
         closeHistoryImage();
         if (selectedWorkspace_ != id || allWorkspaces_ != all) {
-            revokeHistoryImageApproval(activeId_);
+            dismissWorkspaceReadArtifact();
+            revokeHistoryAttachmentApproval(activeId_);
             updateControls();
         }
         emit workspaceRequested(id, all);
@@ -504,7 +505,8 @@ void WorkbenchView::setCatalogFilter(const QString& title, bool archived)
     if (archiveChanged) {
         closeHistorySearch();
         closeHistoryImage();
-        revokeHistoryImageApproval(activeId_);
+        dismissWorkspaceReadArtifact();
+        revokeHistoryAttachmentApproval(activeId_);
         closeDelegatedReview();
         closeDeliverables();
         closeConversationStatistics();
@@ -522,7 +524,8 @@ void WorkbenchView::setWorkspaces(const QVector<WorkspaceSummary>& groups, const
     if (scopeChanged) {
         closeHistorySearch();
         closeHistoryImage();
-        revokeHistoryImageApproval(activeId_);
+        dismissWorkspaceReadArtifact();
+        revokeHistoryAttachmentApproval(activeId_);
         closeDelegatedReview();
         closeDeliverables();
         closeConversationStatistics();

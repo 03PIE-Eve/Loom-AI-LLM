@@ -127,7 +127,10 @@ struct SessionController::Run {
     QPointer<View> directoryPage;
     pr::CancellationToken directoryScope;
     std::optional<ui::HistoryImageReference> historyImage;
-    QPointer<View> historyImagePage;
+    std::optional<ui::WorkspaceReadArtifactExcerpt> readExcerpt;
+    std::optional<HistoryWorkspaceReadReference> readExcerptSource;
+    QPointer<View> historyAttachmentPage;
+    pr::CancellationToken readArtifactLifetime;
     QByteArray workspaceBytes;
     WorkspaceReviewConnection::Job review;
     ports::WorkspaceSearchScope searchScope;
@@ -135,6 +138,7 @@ struct SessionController::Run {
     std::optional<pr::CancellationToken> searchPatternBinding, searchReadBinding;
     QString searchMetadata;
     std::optional<HistoryWorkspaceSearchReference> searchArtifact;
+    std::optional<RetainedWorkspaceRead> retainedRead;
     CatalogFilter originFilter;
     ModelDispatch::WorkflowTask workflow;
     qint64 scheduledExpiry = 0;
@@ -171,6 +175,7 @@ SessionController::SessionController(QString directory, std::shared_ptr<ModelDis
           if (stopping_ || !open_) return;
           fileReview_.invalidate(expected.id);
           revokeWorkspaceSearch(expected.id);
+          revokeHistoryAttachmentReferences({}, expected.id);
           lane_.post([this, expected, root](HistoryLane::Storage& db) {
               db->changeWorkspaceRoot(expected, root.path, root.identity);
               return [this] { load(selected_); };
@@ -178,6 +183,7 @@ SessionController::SessionController(QString directory, std::shared_ptr<ModelDis
       }, [this](QString error) { showError(error); }),
       fileSearch_([this] {
           if (page_ && !fileSearch_.artifactAvailable()) page_->dismissWorkspaceSearchArtifact();
+          if (page_ && !fileSearch_.readArtifactAvailable()) page_->dismissWorkspaceReadArtifact();
           render();
       }), fileMedia_([this] { render(); }), fileReview_([this] { render(); }),
       summaries_(lane_, [this](const QString& id) { if (selected_ == id) { historyReady_ = false; render(); } },
@@ -205,17 +211,18 @@ std::unique_ptr<QWidget> SessionController::createPage()
     cancelHistorySearch();
     cancelDirectoryCandidates();
     if (page_) page_->closeHistorySearch();
-    revokeHistoryImageReferences();
+    revokeHistoryAttachmentReferences();
     for (const auto& run : admitting_)
         if (run->preparingBudget || !run->directories.isEmpty()) run->stop.requestCancel();
     auto view = std::make_unique<View>();
     page_ = view.get();
-    view->invalidateHistoryImageApproval(historyImageRouteRevision_);
+    view->invalidateHistoryImageApproval(historyAttachmentRouteRevision_);
+    view->invalidateWorkspaceReadArtifactApproval(historyAttachmentRouteRevision_);
     connect(view.get(), &QObject::destroyed, this, [this] {
         if (!page_) {
             cancelHistorySearch();
             cancelDirectoryCandidates();
-            revokeHistoryImageReferences();
+            revokeHistoryAttachmentReferences();
         }
         for (const auto& run : admitting_)
             if ((run->preparingBudget && run->compactionPage.isNull()) ||
@@ -272,6 +279,7 @@ std::unique_ptr<QWidget> SessionController::createPage()
         }
     });
     connect(page_, &View::workspaceSearchArtifactRequested, this, &SessionController::openWorkspaceSearchArtifact);
+    connect(page_, &View::workspaceReadArtifactRequested, this, &SessionController::openWorkspaceReadArtifact);
     connect(page_, &View::delegatedReviewRequested, this, &SessionController::openDelegatedReview);
     connect(page_, &View::historyImageRequested, this, &SessionController::openHistoryImage);
     connect(view.get(), &View::historyImageSendRequested, this,
@@ -279,7 +287,15 @@ std::unique_ptr<QWidget> SessionController::createPage()
             if (page_ == owner) submit(prompt, {}, approved, false, submissionId, {}, true);
         });
     connect(view.get(), &View::historyImageApprovalRevoked, this, [this, owner = view.get()](const QString& conversation) {
-        if (page_ == owner && !conversation.isEmpty()) revokeHistoryImageReferences(conversation);
+        if (page_ == owner && !conversation.isEmpty()) revokeHistoryAttachmentReferences(conversation);
+    });
+    connect(view.get(), &View::workspaceReadArtifactSendRequested, this,
+        [this, owner = view.get()](const QString& prompt, bool approved, const QString& submissionId) {
+            if (page_ == owner && page_->submittedWorkspaceReadArtifact(selected_, submissionId))
+                submit(prompt, {}, approved, false, submissionId, {});
+        });
+    connect(view.get(), &View::workspaceReadArtifactApprovalRevoked, this, [this, owner = view.get()](const QString& conversation) {
+        if (page_ == owner && !conversation.isEmpty()) revokeHistoryAttachmentReferences(conversation);
     });
     connect(page_, &View::conversationDiagnosticsRequested, this, &SessionController::openConversationDiagnostics);
     connect(page_, &View::retryRequested, this, &SessionController::retry);
@@ -313,7 +329,8 @@ std::unique_ptr<QWidget> SessionController::createPage()
         });
     connect(page_, &View::stopRequested, this, &SessionController::cancelSelected);
     connect(page_, &View::modelSettingsRequested, this, &SessionController::saveSettings);
-    connect(page_, &View::approvalRequested, this, &SessionController::decide);
+    connect(page_, &View::approvalRequested, this, [this](const QString& action, bool allow) { decide(action, allow); });
+    connect(page_, &View::workspaceReadApprovalRequested, this, &SessionController::decide);
     render();
     return view;
 }
@@ -337,6 +354,39 @@ void SessionController::openWorkspaceSearchArtifact(const QString& conversation,
         };
     }, [this, page, conversation](const QString& reason) {
         if (page && page == page_ && conversation == selected_) showError(reason);
+    });
+}
+
+void SessionController::openWorkspaceReadArtifact(const QString& conversation, const QString& run)
+{
+    if (!page_ || stopping_ || !historyReady_ || conversation.isEmpty() || conversation != selected_ ||
+        selectedWorkspaceId_.isEmpty() || !fileSearch_.readArtifactAvailable()) return;
+    const auto turn = std::find_if(turns_.cbegin(), turns_.cend(), [&](const auto& entry) {
+        return entry.runId == run && entry.hasWorkspaceReadArtifact;
+    });
+    if (turn == turns_.cend()) return;
+    const auto workspace = selectedWorkspaceId_;
+    const auto archived = filter_.archived;
+    const auto current = [this, page = page_, conversation, workspace, archived, refresh = refresh_,
+                          request = ++readArtifactPreviewGeneration_, lifetime = fileSearch_.readArtifactLifetime()] {
+        return page && page == page_ && !stopping_ && historyReady_ && refresh == refresh_ &&
+            request == readArtifactPreviewGeneration_ && conversation == selected_ && workspace == selectedWorkspaceId_ &&
+            archived == filter_.archived && !files_.changingRoot(workspace) && !lifetime.isCancellationRequested() &&
+            fileSearch_.readArtifactAvailable();
+    };
+    lane_.post([this, conversation, run, workspace, archived, current](HistoryLane::Storage& db) {
+        const auto reference = db ? db->workspaceReadArtifact(conversation, run, archived, workspace) : std::nullopt;
+        return [this, conversation, run, workspace, archived, current, reference] {
+            if (!current()) return;
+            const auto bytes = reference ? fileSearch_.openReadArtifact(*model_, reference->key) : std::nullopt;
+            if (!current()) return;
+            if (!bytes) return page_->showWorkspaceReadArtifact(conversation, run, std::nullopt);
+            page_->showWorkspaceReadArtifact(conversation, run,
+                ui::WorkspaceReadArtifactReference{conversation, run, workspace, reference->relativeFile, reference->key.fileSha256,
+                                                   archived, historyAttachmentRouteRevision_}, *bytes);
+        };
+    }, [this, conversation, run, current](const QString&) {
+        if (current()) page_->showWorkspaceReadArtifact(conversation, run, std::nullopt);
     });
 }
 
@@ -394,7 +444,7 @@ void SessionController::openHistoryImage(const QString& conversation, const QStr
 
     const auto filterWorkspace = filter_.workspace;
     auto reference = ui::HistoryImageReference{conversation, run, selectedWorkspaceId_, turn->image->name,
-                                              turn->image->mimeType, turn->image->sha256, filter_.archived, historyImageRouteRevision_};
+                                              turn->image->mimeType, turn->image->sha256, filter_.archived, historyAttachmentRouteRevision_};
     const auto request = ++imagePreviewGeneration_;
     const auto deliver = [this, page = page_, generation = refresh_, filterWorkspace, request, reference]
                          (const std::optional<HistoryImage>& image) {
@@ -402,7 +452,7 @@ void SessionController::openHistoryImage(const QString& conversation, const QStr
             filterWorkspace != filter_.workspace || !historyImageSourceCurrent(reference)) return;
         if (image && image->name == reference.name && image->mimeType == reference.mimeType && image->sha256 == reference.sha256) {
             auto current = reference;
-            current.routeRevision = historyImageRouteRevision_;
+            current.routeRevision = historyAttachmentRouteRevision_;
             page->showHistoryImage(reference.conversation, reference.run, image->name, image->content, current);
         } else {
             page->showHistoryImage(reference.conversation, reference.run, {}, {});
@@ -423,22 +473,35 @@ bool SessionController::historyImageSourceCurrent(const ui::HistoryImageReferenc
         });
 }
 
-bool SessionController::historyImageAdmissionCurrent(const Run& run, bool checkDraft) const
+bool SessionController::historyAttachmentAdmissionCurrent(const Run& run, bool checkDraft) const
 {
-    if (!run.historyImage) return true;
-    const auto& reference = *run.historyImage;
-    return open_ && !stopping_ && run.historyImagePage && run.historyImagePage == page_ && !run.stop.token().isCancellationRequested() &&
-        !reference.archived && reference.routeRevision == historyImageRouteRevision_ && historyImageSourceCurrent(reference) &&
-        filter_.workspace == run.originFilter.workspace && imageRouteMatches(settings_, run.input) &&
-        (!checkDraft || page_->historyImageApprovalCurrent(reference.conversation, run.input.requestKey));
+    if (!run.historyImage && !run.readExcerpt) return true;
+    if (!open_ || stopping_ || !run.historyAttachmentPage || run.historyAttachmentPage != page_ ||
+        run.stop.token().isCancellationRequested() || filter_.workspace != run.originFilter.workspace) return false;
+    if (run.historyImage) {
+        const auto& reference = *run.historyImage;
+        return !reference.archived && reference.routeRevision == historyAttachmentRouteRevision_ && historyImageSourceCurrent(reference) &&
+            imageRouteMatches(settings_, run.input) &&
+            (!checkDraft || page_->historyImageApprovalCurrent(reference.conversation, run.input.requestKey));
+    }
+    const auto& source = run.readExcerpt->source;
+    return !source.archived && !filter_.archived && source.routeRevision == historyAttachmentRouteRevision_ &&
+        source.conversation == selected_ && source.workspace == selectedWorkspaceId_ && !files_.changingRoot(source.workspace) &&
+        fileSearch_.readArtifactAvailable() && !run.readArtifactLifetime.isCancellationRequested() &&
+        usesEndpoint(settings_) && isLocalModelEndpoint(QUrl(settings_.endpoint)) &&
+        settings_.provider == run.input.provider && settings_.model == run.input.model && settings_.endpoint == run.input.endpoint &&
+        std::any_of(turns_.cbegin(), turns_.cend(), [&](const auto& turn) { return turn.runId == source.run && turn.hasWorkspaceReadArtifact; }) &&
+        (!checkDraft || page_->workspaceReadArtifactApprovalCurrent(source.conversation, run.input.requestKey));
 }
 
-void SessionController::revokeHistoryImageReferences(const QString& conversation, const QString& workspace)
+void SessionController::revokeHistoryAttachmentReferences(const QString& conversation, const QString& workspace)
 {
     const auto revoke = [&](const auto& active) {
         for (const auto& run : active) {
-            if (!run->historyImage || run->pending || (!conversation.isEmpty() && conversation != run->historyImage->conversation) ||
-                (!workspace.isEmpty() && workspace != run->historyImage->workspace)) continue;
+            if ((!run->historyImage && !run->readExcerpt) || run->pending ||
+                (!conversation.isEmpty() && conversation != run->input.conversationId)) continue;
+            const auto& owner = run->historyImage ? run->historyImage->workspace : run->readExcerpt->source.workspace;
+            if (!workspace.isEmpty() && workspace != owner) continue;
             run->stop.requestCancel();
         }
     };
@@ -446,11 +509,14 @@ void SessionController::revokeHistoryImageReferences(const QString& conversation
     revoke(runs_);
 }
 
-void SessionController::invalidateHistoryImageApproval()
+void SessionController::invalidateHistoryAttachmentApproval()
 {
-    revokeHistoryImageReferences();
-    ++historyImageRouteRevision_;
-    if (page_) page_->invalidateHistoryImageApproval(historyImageRouteRevision_);
+    revokeHistoryAttachmentReferences();
+    ++historyAttachmentRouteRevision_;
+    if (page_) {
+        page_->invalidateHistoryImageApproval(historyAttachmentRouteRevision_);
+        page_->invalidateWorkspaceReadArtifactApproval(historyAttachmentRouteRevision_);
+    }
 }
 
 void SessionController::openConversationDiagnostics(const QString& conversation, const QString& request)
@@ -560,7 +626,7 @@ void SessionController::saveSettings(QString provider, QString model, QString en
     const bool routeChanged = settings_.provider != provider || settings_.model != model.trimmed() ||
         settings_.endpoint != url.toString() || !key.isEmpty() || clearKey;
     const bool imageRouteChanged = routeChanged || settings_.imageInputEnabled != images;
-    if (imageRouteChanged || autoCompactContext != settings_.autoCompactContext) revokeHistoryImageReferences();
+    if (imageRouteChanged || autoCompactContext != settings_.autoCompactContext) revokeHistoryAttachmentReferences();
     if (routeChanged || !autoCompactContext || settings_.imageInputEnabled != images) {
         for (const auto& run : admitting_)
             if (run->preparingBudget) run->stop.requestCancel();
@@ -590,7 +656,7 @@ void SessionController::saveSettings(QString provider, QString model, QString en
     prefs.setValue("autoTitleEndpoint", saved.autoTitle ? saved.endpoint : QString{});
     prefs.sync();
     if (prefs.status() != QSettings::NoError) {
-        if (clearKey || !key.isEmpty()) invalidateHistoryImageApproval();
+        if (clearKey || !key.isEmpty()) invalidateHistoryAttachmentApproval();
         showError(tr("无法保存模型设置"));
         return;
     }
@@ -600,7 +666,7 @@ void SessionController::saveSettings(QString provider, QString model, QString en
     }
     const bool imageApprovalChanged = imageRouteChanged || settings_.autoCompactContext != saved.autoCompactContext;
     settings_ = saved;
-    if (imageApprovalChanged) invalidateHistoryImageApproval();
+    if (imageApprovalChanged) invalidateHistoryAttachmentApproval();
     lastError_.clear();
     render();
 }
@@ -614,11 +680,11 @@ void SessionController::load(const QString& id)
             filter_.archived != run.originFilter.archived;
     };
     for (const auto& run : admitting_) {
-        if ((run->preparingBudget || !run->directories.isEmpty() || run->historyImage) && changedScope(*run))
+        if ((run->preparingBudget || !run->directories.isEmpty() || run->historyImage || run->readExcerpt) && changedScope(*run))
             run->stop.requestCancel();
     }
     for (const auto& run : runs_)
-        if (run->historyImage && !run->pending && changedScope(*run)) run->stop.requestCancel();
+        if ((run->historyImage || run->readExcerpt) && !run->pending && changedScope(*run)) run->stop.requestCancel();
     historyReady_ = false;
     if (selected_ != id) {
         goalAgent_.revoke(selected_);
@@ -722,6 +788,7 @@ void SessionController::render()
     const bool statisticsReady = open_ && historyReady_ && !stopping_ && !selected_.isEmpty();
     page_->setConversationStatistics(statisticsReady ? selected_ : QString{}, statistics_);
     page_->setAgentAvailable(agent_.has_value() && !agentLifetime_.isCancellationRequested());
+    page_->setWorkspaceReadArtifactAvailable(!stopping_ && fileSearch_.readArtifactAvailable());
     QVector<ui::PresetChoice> choices;
     for (const auto& preset : presets_->choices()) {
         if (preset.id == ports::workspaceSearchPreset &&
@@ -736,7 +803,9 @@ void SessionController::render()
         (admitting && admitting->preparingBudget && admitting->stop.token().isCancellationRequested()) ||
         (run && (run->stop.token().isCancellationRequested() ||
         (run->settling && run->review && run->review->stop.token().isCancellationRequested()))));
-    page_->setApproval(run ? run->approval : ui::Approval{});
+    auto approval = run ? run->approval : ui::Approval{};
+    if (approval.canRetainReadArtifact && !fileSearch_.readArtifactAvailable()) approval.canRetainReadArtifact = false;
+    page_->setApproval(approval);
     QString status = lastError_;
     if (status.isEmpty() && admitting && admitting->preparingBudget)
         status = tr("正在检查上下文预算，必要时压缩较早的问答…");
@@ -775,13 +844,17 @@ void SessionController::submit(const QString& text, const QString& path, bool up
     const bool withExcerpt = !excerpt.runId.isEmpty();
     const auto file = page_ ? page_->submittedFile(before, submissionId) : ui::WorkspaceFileDraft{};
     const bool withFile = !file.digest.isEmpty();
+    const auto readExcerpt = page_ ? page_->submittedWorkspaceReadArtifact(before, submissionId) : std::nullopt;
     const auto historyImage = image && path.isEmpty() && page_ ? page_->submittedHistoryImage(before, submissionId) : std::nullopt;
     if (image && ((!historyImage && (path.isEmpty() || sourceSha256.size() != 32)) || !upload || agentMode || !imageRoute(settings_)))
         return reject(tr("请为当前本机模型启用图片输入，并确认本轮图片的发送范围。"));
-    if (historyImage && (historyImage->archived || historyImage->routeRevision != historyImageRouteRevision_ ||
+    if (historyImage && (historyImage->archived || historyImage->routeRevision != historyAttachmentRouteRevision_ ||
         !historyImageSourceCurrent(*historyImage) || !page_->historyImageApprovalCurrent(before, submissionId)))
         return reject(tr("历史图片引用或本轮发送许可已失效，草稿已保留。"));
-    const bool withAttachment = !path.isEmpty() || historyImage.has_value();
+    if (readExcerpt && (image || agentMode || !path.isEmpty() || !upload || !usesEndpoint(settings_) ||
+        !isLocalModelEndpoint(QUrl(settings_.endpoint))))
+        return reject(tr("请确认当前模型和本轮节录的发送许可。"));
+    const bool withAttachment = !path.isEmpty() || historyImage.has_value() || readExcerpt.has_value();
     const bool withMaterial = withExcerpt || withFile || withAttachment;
     if ((withExcerpt && withFile) || (withAttachment && (withExcerpt || withFile))) return reject(tr("每次可选择一个文件或一段历史回答"));
     const bool workspaceSearch = agentMode && presetId == ports::workspaceSearchPreset;
@@ -792,10 +865,12 @@ void SessionController::submit(const QString& text, const QString& path, bool up
     run->attachesImage = image;
     run->imageSourceSha256 = sourceSha256;
     run->historyImage = historyImage;
-    if (historyImage) {
-        run->historyImagePage = page_;
+    run->readExcerpt = readExcerpt;
+    if (historyImage || readExcerpt) {
+        run->historyAttachmentPage = page_;
         run->originFilter = filter_;
     }
+    if (readExcerpt) run->readArtifactLifetime = fileSearch_.readArtifactLifetime();
     run->input = {before, submissionId, text, settings_.provider, settings_.model,
         usesEndpoint(settings_) ? settings_.endpoint : QStringLiteral("local:replay"), {}, agentMode ? "agent" : "direct"};
     if (before.isEmpty()) run->input.workspaceId = filter_.workspace.value_or(QString{});
@@ -824,6 +899,8 @@ void SessionController::submit(const QString& text, const QString& path, bool up
         run->input.reviewFiles = true;
     }
     run->settings = settings_;
+    if (!historyAttachmentAdmissionCurrent(*run))
+        return reject(tr("来源或本轮发送许可已失效，草稿已保留。"));
     run->acceptsMaterials = acceptsMaterials;
     run->presetId = agentMode ? presetId : QString{};
     run->input.presetId = run->presetId;
@@ -864,10 +941,10 @@ void SessionController::submit(const QString& text, const QString& path, bool up
         const auto bytes = content.toUtf8();
         if (bytes.size() > 4 * 1024 * 1024) return reject(tr("请选择不超过 4 MiB 的历史片段"));
         run->input.materials.append({excerpt.materialName(), bytes, true, run->input.endpoint, {}, {}});
-    } else if (!usesOnlyCurrentText(run->presetId)) {
+    } else if (!readExcerpt && !usesOnlyCurrentText(run->presetId)) {
         run->previous = summaries_.messagesForRun();
     }
-    if (!usesOnlyCurrentText(run->presetId) && !withExcerpt && usesEndpoint(run->settings) && std::any_of(turns_.begin(), turns_.end(), [&](const HistoryTurn& turn) {
+    if (!readExcerpt && !usesOnlyCurrentText(run->presetId) && !withExcerpt && usesEndpoint(run->settings) && std::any_of(turns_.begin(), turns_.end(), [&](const HistoryTurn& turn) {
         return turn.status == "completed" && (!turn.materials.isEmpty() || turn.image || turn.endpoint != settings_.endpoint);
     })) {
         const auto historyText = summaries_.usesStoredSummary() ? tr("已应用的会话摘要及后续问答") : tr("本会话以前已完成的问答文字");
@@ -882,7 +959,7 @@ void SessionController::submit(const QString& text, const QString& path, bool up
                     !historyReady_ || runs_.contains(before) || admitting_.contains(before) ||
                     settings_.model != run->settings.model || settings_.provider != run->settings.provider ||
                     settings_.endpoint != run->settings.endpoint || (run->attachesImage && !imageRoute(settings_)) ||
-                    !historyImageAdmissionCurrent(*run)) {
+                    !historyAttachmentAdmissionCurrent(*run)) {
                     if (page) page->rejectSend(before, submissionId);
                     return;
                 }
@@ -958,7 +1035,7 @@ void SessionController::retry(const QString& taskId)
 void SessionController::admit(std::shared_ptr<Run> run, const QString& path, bool upload, const QString& retryTask)
 {
     const QString before = run->input.conversationId;
-    if (goalAgent_.busyFor(before) || schedules_.busyFor(before) || !historyImageAdmissionCurrent(*run)) {
+    if (goalAgent_.busyFor(before) || schedules_.busyFor(before) || !historyAttachmentAdmissionCurrent(*run)) {
         if (page_ && retryTask.isEmpty()) page_->rejectSend(before, run->input.requestKey);
         return;
     }
@@ -1012,6 +1089,7 @@ void SessionController::verifyDirectoryReferences(std::shared_ptr<Run> run, cons
 
 void SessionController::prepareAdmission(std::shared_ptr<Run> run, const QString& path, bool upload, const QString& retryTask)
 {
+    if (run->readExcerpt && !run->readExcerptSource) return resolveWorkspaceReadExcerpt(run, path, upload);
     const auto before = run->input.conversationId;
     const bool attached = !path.isEmpty() || !run->file.digest.isEmpty() || !run->input.materials.isEmpty() || run->historyImage;
     std::optional<QVector<ContextSummaryTurn>> budgetTurns;
@@ -1053,6 +1131,32 @@ void SessionController::prepareAdmission(std::shared_ptr<Run> run, const QString
     });
 }
 
+void SessionController::resolveWorkspaceReadExcerpt(std::shared_ptr<Run> run, const QString& path, bool upload)
+{
+    const auto reject = [this, run] {
+        rejectAdmission(run->input.conversationId, run->input.requestKey,
+                        tr("文件读取产物或节录许可已失效，草稿已保留。"));
+    };
+    if (!upload || !historyAttachmentAdmissionCurrent(*run)) return reject();
+    const auto source = run->readExcerpt->source;
+    lane_.post([this, run, path, upload, source, reject](HistoryLane::Storage& db) {
+        const auto reference = db ? db->workspaceReadArtifact(source.conversation, source.run, source.archived, source.workspace) :
+                                    std::nullopt;
+        return [this, run, path, upload, source, reject, reference] {
+            if (!reference || reference->relativeFile != source.name || reference->key.fileSha256 != source.fileSha256 ||
+                !historyAttachmentAdmissionCurrent(*run)) return reject();
+            const auto bytes = fileSearch_.openReadArtifact(*model_, reference->key);
+            if (!bytes || !historyAttachmentAdmissionCurrent(*run)) return reject();
+            const auto text = run->readExcerpt->textFrom(*bytes).toUtf8();
+            if (text.isEmpty() || text.size() > ports::maxWorkspaceToolResultBytes) return reject();
+            run->readExcerptSource = reference;
+            run->input.materials.append({tr("工作区读取结果片段"), text, true, run->input.endpoint, {}, {}});
+            prepareAdmission(run, path, upload, {});
+        };
+    }, [reject](const QString&) { reject(); });
+    render();
+}
+
 void SessionController::captureAdmissionInput(HistoryStore& db, Run& run, const QString& path, bool upload)
 {
     if (run.historyImage) {
@@ -1087,7 +1191,7 @@ void SessionController::captureAdmissionInput(HistoryStore& db, Run& run, const 
 
 bool SessionController::compactionCurrent(const Run& run) const
 {
-    return run.preparingBudget && run.compactionPage && directoryReferencesCurrent(run) && historyImageAdmissionCurrent(run) &&
+    return run.preparingBudget && run.compactionPage && directoryReferencesCurrent(run) && historyAttachmentAdmissionCurrent(run) &&
         run.compactionPage == page_ && !stopping_ && !run.stop.token().isCancellationRequested() &&
         selected_ == run.input.conversationId && admitting_.value(selected_).get() == &run &&
         filter_.workspace == run.originFilter.workspace && filter_.archived == run.originFilter.archived &&
@@ -1107,9 +1211,12 @@ void SessionController::startCompaction(const std::shared_ptr<Run>& run, QVector
         run->compaction.emplace(std::async(std::launch::async,
             [input = run->input, turns = std::move(turns), expected = summaries_.storedSummary(),
              approvedPrevious = run->previous, allowAttachedHistoryText = run->includeHistoryConfirmed,
-             imageInputEnabled = run->settings.imageInputEnabled, token = run->stop.token(), directories = run->directoryScope] {
+             imageInputEnabled = run->settings.imageInputEnabled, token = run->stop.token(), directories = run->directoryScope,
+             artifact = run->readArtifactLifetime] {
                 return compactContext(input, turns, expected, approvedPrevious, allowAttachedHistoryText,
-                                      imageInputEnabled, [&] { return token.isCancellationRequested() || directories.isCancellationRequested(); });
+                    imageInputEnabled, [&] {
+                        return token.isCancellationRequested() || directories.isCancellationRequested() || artifact.isCancellationRequested();
+                    });
             }));
     } catch (const std::exception& error) {
         rejectAdmission(before, run->input.requestKey, QString::fromUtf8(error.what()));
@@ -1144,8 +1251,8 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
     const auto before = run->input.conversationId;
     if (!directoryReferencesCurrent(*run))
         return rejectAdmission(before, run->input.requestKey, tr("目录引用已失效，草稿已保留。"));
-    if (!historyImageAdmissionCurrent(*run))
-        return rejectAdmission(before, run->input.requestKey, tr("历史图片引用或本轮发送许可已失效，草稿已保留。"));
+    if (!historyAttachmentAdmissionCurrent(*run))
+        return rejectAdmission(before, run->input.requestKey, tr("来源或本轮发送许可已失效，草稿已保留。"));
     lane_.post([this, run, before, path, upload, retryTask, scope = run->originFilter.workspace, archived = run->originFilter.archived](HistoryLane::Storage& db) {
         if (!run->directories.isEmpty()) {
             const auto& directory = run->directories.first();
@@ -1160,6 +1267,13 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
             const auto owner = db->conversation(before);
             if (!owner || owner->archived != archived || owner->workspaceId != run->compactionWorkspace)
                 throw std::runtime_error("The approved conversation scope has changed. Please try again.");
+        }
+        if (run->readExcerpt) {
+            const auto& source = run->readExcerpt->source;
+            const auto current = db->workspaceReadArtifact(before, source.run, source.archived, source.workspace);
+            if (!current || !run->readExcerptSource || !sameWorkspaceReadArtifact(current->key, run->readExcerptSource->key) ||
+                run->stop.token().isCancellationRequested() || run->readArtifactLifetime.isCancellationRequested())
+                throw std::runtime_error("文件读取产物或节录许可已失效，草稿已保留。");
         }
         if (!run->searchScope.workspaceId.isEmpty()) {
             const auto owner = before.isEmpty() ? run->input.workspaceId : db->conversation(before).value_or(HistoryConversation{}).workspaceId;
@@ -1182,9 +1296,9 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
             run->input.image = std::move(saved);
         }
         const auto approvedImage = run->input.image ? run->input.image->sha256 : QByteArray{};
-        const std::function<bool()> cancelled = run->preparingBudget || !run->directories.isEmpty() || run->historyImage
-            ? std::function<bool()>{[token = run->stop.token(), directories = run->directoryScope] {
-                return token.isCancellationRequested() || directories.isCancellationRequested();
+        const std::function<bool()> cancelled = run->preparingBudget || !run->directories.isEmpty() || run->historyImage || run->readExcerpt
+            ? std::function<bool()>{[token = run->stop.token(), directories = run->directoryScope, artifact = run->readArtifactLifetime] {
+                return token.isCancellationRequested() || directories.isCancellationRequested() || artifact.isCancellationRequested();
             }}
             : std::function<bool()>{};
         run->admission = retryTask.isEmpty() ? db->submit(run->input, run->summaryUpdate, cancelled)
@@ -1206,8 +1320,8 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
         }
         return [this, run, before, history, scope, archived] {
             const bool staleDirectories = !directoryReferencesCurrent(*run);
-            const bool staleImage = !historyImageAdmissionCurrent(*run);
-            const bool stale = staleDirectories || staleImage;
+            const bool staleAttachment = !historyAttachmentAdmissionCurrent(*run);
+            const bool stale = staleDirectories || staleAttachment;
             const bool follow = !stale && selected_ == before && filter_.workspace == scope && filter_.archived == archived;
             if (run->preparingBudget && !compactionCurrent(*run)) run->stop.requestCancel();
             admitting_.remove(before);
@@ -1215,7 +1329,7 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
             if (stale) {
                 run->stop.requestCancel();
                 if (page_) page_->rejectSend(before, run->input.requestKey);
-                showError(staleImage ? tr("历史图片引用或本轮发送许可已失效，草稿已保留。") : tr("目录引用已失效，草稿已保留。"));
+                showError(staleAttachment ? tr("来源或本轮发送许可已失效，草稿已保留。") : tr("目录引用已失效，草稿已保留。"));
             } else if (page_) page_->acceptSend(before, run->input.requestKey, run->admission.conversationId);
             if (follow && before.isEmpty() && archived) {
                 ++catalogOrderScope_;
@@ -1236,7 +1350,7 @@ void SessionController::commitAdmission(std::shared_ptr<Run> run, const QString&
             else dispatch(run, history);
         };
     }, [this, before, run](const QString& error) {
-        const auto reason = !historyImageAdmissionCurrent(*run) ? tr("历史图片引用或本轮发送许可已失效，草稿已保留。") :
+        const auto reason = !historyAttachmentAdmissionCurrent(*run) ? tr("来源或本轮发送许可已失效，草稿已保留。") :
             !directoryReferencesCurrent(*run) ? tr("目录引用已失效，草稿已保留。") : error;
         rejectAdmission(before, run->input.requestKey, reason);
     });
@@ -1256,8 +1370,8 @@ void SessionController::dispatch(std::shared_ptr<Run> run, QVector<HistoryTurn> 
         run->pending = pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Directory reference scope changed before dispatch"));
         return;
     }
-    if (!historyImageAdmissionCurrent(*run, false)) {
-        run->pending = pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "History image reference authorization changed before dispatch"));
+    if (!historyAttachmentAdmissionCurrent(*run, false)) {
+        run->pending = pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "History attachment authorization changed before dispatch"));
         return;
     }
     ModelRequest baseline;
@@ -1468,37 +1582,55 @@ void SessionController::persistUpdate(const std::shared_ptr<Run>& run, ports::Pu
             if (scheduledApproval) {
                 if (allowed && scheduledWorkflowCurrent(*run)) dispatchDecision(run, event.id, true);
                 else run->stop.requestCancel();
-            } else if (event.kind == "approval_requested" && !run->settling && !run->stop.token().isCancellationRequested())
-                run->approval = {event.id, tr("允许本次操作？"), event.text};
+            } else if (event.kind == "approval_requested" && !run->settling && !run->stop.token().isCancellationRequested()) {
+                const auto& id = run->admission.runId;
+                const bool canRetain = fileSearch_.readArtifactAvailable() && run->presetId == ports::workspaceSearchPreset &&
+                    model_->workspaceReadApproval(id, event.id);
+                run->approval = {event.id, tr("允许本次操作？"), event.text, id, canRetain};
+            }
             if (selected_ == run->admission.conversationId) load(selected_);
         };
     }, [this, run](const QString& error) { run->stop.requestCancel(); showError(error); });
 }
 
-void SessionController::decide(const QString& action, bool allow)
+void SessionController::decide(const QString& action, bool allow, bool retainOriginal)
 {
     const auto run = runs_.value(selected_);
-    if (!run || !agent_ || agentLifetime_.isCancellationRequested() || run->approval.id != action) return;
-    const auto scope = run->approval.detail;
+    if (!run || !agent_ || agentLifetime_.isCancellationRequested() || run->approval.id != action ||
+        run->approval.runId != run->admission.runId) return;
+    retainOriginal = retainOriginal && allow;
+    auto scope = run->approval.detail;
+    if (retainOriginal) {
+        if (!run->approval.canRetainReadArtifact || !fileSearch_.readArtifactAvailable() ||
+            !model_->workspaceReadApproval(run->admission.runId, action)) return;
+        run->readArtifactLifetime = fileSearch_.readArtifactLifetime();
+        scope += tr("\n已批准在本地留存符合容量条件的原文。");
+    }
     run->approval = {};
     render();
-    lane_.post([this, run, action, allow, scope](HistoryLane::Storage& db) {
+    lane_.post([this, run, action, allow, scope, retainOriginal](HistoryLane::Storage& db) {
         const auto id = run->admission.runId;
         const auto kind = allow ? QStringLiteral("decision_allowed") : QStringLiteral("decision_denied");
         const bool inserted = db->appendPublicEvent(id, "llm.decision/" + action, kind, scope);
-        return [this, run, action, allow, inserted] {
-            if (inserted) dispatchDecision(run, action, allow);
+        return [this, run, action, allow, inserted, retainOriginal] {
+            if (inserted) dispatchDecision(run, action, allow, retainOriginal);
         };
     }, [this, run](const QString& reason) { run->stop.requestCancel(); showError(reason); });
 }
 
-void SessionController::dispatchDecision(const std::shared_ptr<Run>& run, const QString& action, bool allow)
+void SessionController::dispatchDecision(const std::shared_ptr<Run>& run, const QString& action, bool allow, bool retainOriginal)
 {
     if (run->settling || run->stop.token().isCancellationRequested() || !agent_ ||
         agentLifetime_.isCancellationRequested()) return;
     const auto id = run->admission.runId;
-    const auto approve = [this, run, id, action](bool decision) {
-        return run->presetId == ports::workspaceSearchPreset ? model_->approveWorkspaceSearch(id, action, decision) :
+    if (retainOriginal && (run->readArtifactLifetime.isCancellationRequested() || !fileSearch_.readArtifactAvailable() ||
+        selected_ != run->admission.conversationId || !model_->workspaceReadApproval(id, action))) {
+        run->stop.requestCancel();
+        showError(tr("本次原文留存许可已失效"));
+        return;
+    }
+    const auto approve = [this, run, id, action, retainOriginal](bool decision) {
+        return run->presetId == ports::workspaceSearchPreset ? model_->approveWorkspaceSearch(id, action, decision, decision && retainOriginal) :
                                                             model_->approveMaterial(id, action, decision);
     };
     if (!approve(allow) && allow) {
@@ -1601,6 +1733,8 @@ void SessionController::finish(const std::shared_ptr<Run>& run)
         else if (const auto query = model_->workspaceQueryResult(run->admission.runId))
             run->searchMetadata = ui::workspaceQueryMetadata(query->scope, query->action.query, query->matches);
         if (!run->searchMetadata.isEmpty()) {
+            if (!run->readArtifactLifetime.isCancellationRequested())
+                run->retainedRead = model_->retainedWorkspaceRead(run->admission.runId);
             if (const auto key = model_->workspaceSearchArtifactKey(run->admission.runId)) {
                 if (const auto artifact = fileSearch_.openArtifact(*key))
                     run->searchArtifact = HistoryWorkspaceSearchReference{*key, artifact->sha256};
@@ -1646,8 +1780,14 @@ void SessionController::settle(const std::shared_ptr<Run>& run, HistoryOutcome o
                 searchMetadata = run->searchMetadata;
         }
         const auto searchArtifact = searchMetadata.isEmpty() ? std::nullopt : run->searchArtifact;
+        std::optional<HistoryWorkspaceReadReference> readArtifact;
+        if (!searchMetadata.isEmpty() && run->retainedRead && !run->readArtifactLifetime.isCancellationRequested()) {
+            const auto& retained = *run->retainedRead;
+            readArtifact = HistoryWorkspaceReadReference{db->reminderScope(), retained.selection.scope.workspaceId,
+                retained.selection.relativeFile, ports::workspaceSearchScopeDigest(retained.selection.scope), retained.key};
+        }
         if (!db->finish(run->admission.runId, run->admission.attemptId, outcome, text, references, usage, metadata,
-                        searchMetadata, searchArtifact))
+                        searchMetadata, searchArtifact, readArtifact))
             throw std::runtime_error("The public history rejected the run settlement.");
         return [this, run, report, outcome] {
             fileReview_.remember(run->admission.runId, report);

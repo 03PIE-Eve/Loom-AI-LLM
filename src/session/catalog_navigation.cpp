@@ -207,11 +207,11 @@ void SessionController::catalog(const CatalogCommand& command)
     if (!open_ || stopping_) return;
     if (command.action == CatalogAction::RemoveWorkspace) {
         revokeDirectoryReferences({}, command.id);
-        revokeHistoryImageReferences({}, command.id);
+        revokeHistoryAttachmentReferences({}, command.id);
     }
     if (command.action == CatalogAction::MoveSession || (command.action == CatalogAction::Archive && command.enabled)) {
         revokeDirectoryReferences(command.id);
-        revokeHistoryImageReferences(command.id);
+        revokeHistoryAttachmentReferences(command.id);
     }
     if (command.action == CatalogAction::Archive || command.action == CatalogAction::MoveSession ||
         command.action == CatalogAction::RemoveWorkspace) {
