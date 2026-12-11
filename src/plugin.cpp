@@ -163,6 +163,8 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     }, {}, {pr::ServiceOutput::of<PlanningPort>({planningKey})});
     auto planChild = root.inject(planning);
     if (!planChild.hasValue()) return pr::Result<void>::failure(planChild.error());
+    const auto planReviews = mountConnection<PlanReviewPort>(root, session, planReviewKey, &SessionController::planReviews);
+    if (!planReviews.hasValue()) return planReviews;
 
     const auto files = mountConnection<WorkspaceFilesPort>(root, session, workspaceFilesKey, &SessionController::files);
     if (!files.hasValue()) return files;

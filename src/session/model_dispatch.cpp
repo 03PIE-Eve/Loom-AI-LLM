@@ -286,7 +286,7 @@ HistoryPairs historicalPairs(const QVector<ModelMessage>& messages)
 bool agentContextRun(const Admission& a)
 {
     return a.agentContext && !a.goal && a.baseline.output == ModelOutput::Text && a.preset != "material-workflow" &&
-        a.preset != "plan" && !usesOnlyCurrentText(a.preset);
+        a.preset != "plan" && a.preset != "plan-review" && !usesOnlyCurrentText(a.preset);
 }
 
 QString makeRequest(const Admission& a, ModelStep& step, ModelRequest& request, int omittedPairs = 0)
@@ -1125,7 +1125,8 @@ ports::Task ModelDispatch::send(ports::ModelStep step, ports::Delta delta, std::
         return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "Model call requires the owning thread"));
     auto a = state_->runs.value(step.runId);
     if (!a || a->goal || a->baseline.output == ModelOutput::ReminderProposal || a->released || state_->closing || (!output && !plan) ||
-        a->preset == "material-workflow" || usesOnlyCurrentText(a->preset) || (a->preset == "plan") != static_cast<bool>(plan))
+        a->preset == "material-workflow" || usesOnlyCurrentText(a->preset) ||
+        (a->preset == "plan" || a->preset == "plan-review") != static_cast<bool>(plan))
         return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Model Run is not admitted"));
     if (a->stop.isCancellationRequested() || step.cancel.isCancellationRequested())
         return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Model request cancelled"));

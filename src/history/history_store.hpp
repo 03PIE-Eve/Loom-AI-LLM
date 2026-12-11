@@ -2,6 +2,7 @@
 #include "../context_scope.hpp"
 #include "../model_usage.hpp"
 #include <loom_ai/conversation_goal.hpp>
+#include <loom_ai/plan_review.hpp>
 #include <loom_ai/scheduled_workflow.hpp>
 #include <loom_ai/scheduled_workflow_calendar.hpp>
 #include <loom_ai/workspace_read_artifact.hpp>
@@ -92,6 +93,15 @@ struct HistoryAdmission {
     bool replayed = false;
     QString conversationId;
     QString diagnosticCode; // Issued only when a new Run is committed.
+};
+
+enum class HistoryPlanReviewState { Pending, Decided, Approved, Rejected, Expired };
+
+struct HistoryPlanReview {
+    ports::PlanReviewDraft draft;
+    QByteArray digest;
+    HistoryPlanReviewState state = HistoryPlanReviewState::Pending;
+    ports::PlanReviewChoice choice = ports::PlanReviewChoice::Unspecified;
 };
 
 struct HistoryTurn {
@@ -307,6 +317,10 @@ public:
                                                         const std::optional<QString>& workspace) const;
     bool appendPublicEvent(const QString& runId, const QString& updateId, const QString& kind, const QString& text);
     void setPlanStepChecked(const QString& conversationId, const QString& runId, const QString& stepId, bool checked);
+    std::optional<HistoryPlanReview> planReview(const QString& conversationId, bool archived, const QString& actualWorkspace) const;
+    bool savePlanReviewDraft(const HistoryAdmission&, const ports::PlanReviewDraft&, const ModelUsage&);
+    std::optional<HistoryPlanReview> recordPlanReviewDecision(const ports::PlanReviewScope&, const ports::PlanReviewDecision&);
+    bool finishPlanReviewDecision(const ports::PlanReviewScope&, const ports::PlanReviewDecision&);
     std::optional<HistorySummary> activeSummary(const QString& conversationId) const;
     void applySummary(const HistorySummary& summary);
     void restoreFullHistory(const QString& conversationId);
