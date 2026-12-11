@@ -65,7 +65,7 @@ bool PlanReviewConnection::mayDecide(const HistoryPlanReview& record) const
         !owner_.runs_.contains(owner_.selected_) && !owner_.admitting_.contains(owner_.selected_) &&
         !owner_.goalAgent_.busyFor(owner_.selected_) && !owner_.schedules_.busyFor(owner_.selected_) &&
         !owner_.userQuestions_.busyFor(owner_.selected_) && !owner_.userQuestions_.waitingFor(owner_.selected_) &&
-        !owner_.workflows_.busyFor(owner_.selected_);
+        !owner_.workflowBusyFor(owner_.selected_);
 }
 
 bool PlanReviewConnection::busyFor(const QString& conversation) const

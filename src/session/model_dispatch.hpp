@@ -5,6 +5,7 @@
 #include "workspace_search_admission.hpp"
 #include <loom_ai/agent_context.hpp>
 #include <loom_ai/conversation_goal.hpp>
+#include <loom_ai/team_text.hpp>
 #include <loom_ai/reminder_proposal.hpp>
 #include <loom_ai/material_source.hpp>
 #include <loom_ai/workflow_material.hpp>
@@ -98,6 +99,10 @@ public:
                          std::shared_ptr<ports::ModelReply>) override;
     ports::Task generateWorkflowStage(QString runId, ModelRequest request, plugin_runtime::CancellationToken,
                                        std::shared_ptr<QJsonObject>);
+    ports::Task generateTeamTextRole(const ports::TeamTextModelRequest&, QString frozenText, ModelConfig frozenConfig,
+                                    plugin_runtime::CancellationToken, std::shared_ptr<ports::TeamTextModelReply>,
+                                    std::shared_ptr<ModelUsage>, std::function<bool()> permissionCurrent,
+                                    plugin_runtime::CancellationToken parentStop);
     ports::Task measure(ports::ModelStep, int omittedPairs, std::shared_ptr<ports::AgentContextMeasurement>) override;
     ports::Task generateMeasured(QString runId, QString preparedCall, plugin_runtime::CancellationToken,
                                  ports::Delta, std::shared_ptr<ports::ModelReply>) override;

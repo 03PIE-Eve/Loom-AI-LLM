@@ -184,6 +184,16 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     const auto templates = mountConnection<WorkflowTemplatePort>(root, session, workflowTemplateKey, &SessionController::workflows);
     if (!templates.hasValue()) return templates;
 
+    pr::Runtime teamModel([session](pr::Context context) {
+        const std::shared_ptr<TeamTextModelPort> gateway(session, &session->teamText());
+        const auto port = context.provide<TeamTextModelPort>({teamTextModelKey}, gateway);
+        return port.hasValue() ? pr::completedTask() : pr::failedTask(port.error());
+    }, {}, {pr::ServiceOutput::of<TeamTextModelPort>({teamTextModelKey})});
+    const auto teamModelChild = root.inject(teamModel);
+    if (!teamModelChild.hasValue()) return pr::Result<void>::failure(teamModelChild.error());
+    const auto team = mountConnection<TeamTextPort>(root, session, teamTextKey, &SessionController::teamText);
+    if (!team.hasValue()) return team;
+
     const auto files = mountConnection<WorkspaceFilesPort>(root, session, workspaceFilesKey, &SessionController::files);
     if (!files.hasValue()) return files;
     const auto browser = mountConnection<WorkspaceBrowserPort>(root, session, workspaceBrowserKey, &SessionController::fileBrowser);

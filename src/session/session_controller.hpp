@@ -4,6 +4,7 @@
 #include "plan_review_connection.hpp"
 #include "user_question_connection.hpp"
 #include "workflow_template_connection.hpp"
+#include "team_text_connection.hpp"
 #include "workspace_files_connection.hpp"
 #include "workspace_browser_connection.hpp"
 #include "workspace_review_connection.hpp"
@@ -46,6 +47,7 @@ public:
     PlanReviewConnection& planReviews() { return planReviews_; }
     UserQuestionConnection& userQuestions() { return userQuestions_; }
     WorkflowTemplateConnection& workflows() { return workflows_; }
+    TeamTextConnection& teamText() { return teamText_; }
     WorkspaceSearchConnection& fileSearch() { return fileSearch_; }
     std::shared_ptr<ModelDispatch> model() const { return model_; }
     std::shared_ptr<PresetConnection> presets() const { return presets_; }
@@ -56,6 +58,7 @@ private:
     friend class PlanReviewConnection;
     friend class UserQuestionConnection;
     friend class WorkflowTemplateConnection;
+    friend class TeamTextConnection;
     friend class ScheduledWorkflowConnection;
     using View = loom::ai::ui::WorkbenchView;
     using Settings = loom::ai::ui::ModelSettings;
@@ -89,6 +92,7 @@ private:
     void bindWorkflowSchedules(View*);
     bool workflowScheduleViewCurrent(const QString& conversation, const QString& workspace) const;
     void renderWorkflowSchedules(const QVector<HistoryTemplateSchedule>&);
+    bool workflowBusyFor(const QString& id) const { return workflows_.busyFor(id) || teamText_.busyFor(id); }
     void requestDirectoryCandidates(quint64 request, const QString& workspace, const ports::WorkspaceRoot& root,
                                     const QString& relativeParent);
     void cancelDirectoryCandidates();
@@ -186,6 +190,7 @@ private:
     PlanReviewConnection planReviews_;
     UserQuestionConnection userQuestions_;
     WorkflowTemplateConnection workflows_;
+    TeamTextConnection teamText_;
     std::shared_ptr<PresetConnection> presets_;
     std::shared_ptr<plugin_runtime::qt::QtScheduler> scheduler_;
     std::optional<plugin_runtime::ServiceRef<ports::AgentPort>> agent_;

@@ -1168,7 +1168,9 @@ void WorkbenchView::updateControls()
     const bool enhanced = agentAvailable_ && mode_->currentData().toBool();
     const bool onlyMessages = enhanced && preset_->count() && !preset_->currentData(Qt::UserRole + 2).toBool();
     const auto selectedPreset = preset_->currentData().toString();
-    reviewScope_->setVisible(enhanced && selectedPreset == "delegated-review");
+    const bool teamText = enhanced && selectedPreset == "team-text";
+    reviewScope_->setVisible(teamText || (enhanced && selectedPreset == "delegated-review"));
+    reviewScope_->setText(teamText ? tr("并行审阅和摘要，仅发送本轮输入的文字") : tr("审阅范围：仅发送本轮输入的文字。"));
     const bool skill = enhanced && loom_ai::ports::isSkillPreset(selectedPreset) && preset_->currentData(Qt::UserRole + 1).toBool();
     const bool routing = enhanced && selectedPreset == "skill-routing";
     const bool workspaceSearch = enhanced && selectedPreset == loom_ai::ports::workspaceSearchPreset;
@@ -1253,7 +1255,7 @@ void WorkbenchView::updateControls()
     if (historyImageUse_)
         historyImageUse_->setEnabled(historyImage_ && historyImage_->reference && canUseHistoryImage(*historyImage_->reference));
     updateWorkspaceReadArtifactSelection();
-    reviewTurn_->setEnabled(!running_ && !historyLoading_ && !historyRequired_);
+    reviewTurn_->setEnabled(!teamText && !running_ && !historyLoading_ && !historyRequired_);
     mode_->setEnabled(agentAvailable_ && !running_ && !historyRequired_);
     preset_->setVisible(enhanced && preset_->count() > 0);
     preset_->setEnabled(!running_ && !historyRequired_);
@@ -1526,6 +1528,7 @@ void WorkbenchView::submit()
     const auto token = QUuid::createUuid().toString(QUuid::WithoutBraces);
     const bool enhanced = agentAvailable_ && mode_->currentData().toBool();
     const bool onlyMessages = enhanced && preset_->count() && !preset_->currentData(Qt::UserRole + 2).toBool();
+    const bool teamText = enhanced && preset_->currentData() == "team-text";
     auto search = enhanced && preset_->currentData() == loom_ai::ports::workspaceSearchPreset
         ? workspaceSearchRoot_ : loom_ai::ports::WorkspaceSearchScope{};
     if (!search.workspaceId.isEmpty() && workspaceSearchScope_->currentIndex() == 1)
@@ -1536,7 +1539,7 @@ void WorkbenchView::submit()
     const bool historyAttachment = draft.historyAttachment() != HistoryAttachment::None;
     submissions_.insert(activeId_, {token, draft.revision, !historyAttachment && onlyMessages && draft.hasMaterial(),
                                     onlyMessages ? HistoryExcerpt{} : draft.excerpt, onlyMessages ? WorkspaceFileDraft{} : draft.file,
-                                    reviewTurn_->isChecked() ? reviewRoot_ : WorkspaceReviewScope{},
+                                    !teamText && reviewTurn_->isChecked() ? reviewRoot_ : WorkspaceReviewScope{},
                                     enhanced && preset_->currentData() == "skill-routing" ? routingSkills_ : QVector<loom_ai::ports::AgentPreset>{},
                                     std::move(search), historyAttachment || (!enhanced && modelSettings_.autoCompactContext && draft.hasMaterial()),
                                     std::move(directories), draft.historyImage, draft.readArtifact, draft.historyAttachmentChosenAt});

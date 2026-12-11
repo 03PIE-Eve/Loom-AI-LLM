@@ -49,7 +49,9 @@ struct Call {
     std::shared_ptr<ModelReply> output;
     std::shared_ptr<PlanReply> plan;
     std::shared_ptr<AgentReply> agentReply;
+    std::function<bool()> permissionCurrent;
     std::function<pr::Result<void>(ModelResult&)> finalizeResult;
+    std::function<void(const ModelResult&, const ModelUsage&)> publishResult;
     QJsonArray submitted;
     QSet<QString> offered;
     QStringList references;
@@ -141,6 +143,19 @@ QString skillSystem(const QString& instructions)
 {
     return QStringLiteral("Apply the selected skill instructions to the current user message. "
         "Follow the user's requested language and format.\n\n") + instructions;
+}
+
+QString reviewSystem()
+{
+    return QStringLiteral("Review only the text in the next user message. In the user's language, "
+        "give a concise assessment, identify issues supported by the text, and suggest specific improvements. "
+        "If the text is insufficient, say what is missing.");
+}
+
+bool currentPermission(const std::function<bool()>& permission)
+{
+    try { return permission(); }
+    catch (...) { return false; }
 }
 
 bool decodePlan(const QString& text, PlanReply& output)
@@ -346,9 +361,11 @@ bool measuredAuthorizationCurrent(const Admission& a, const PreparedContext& pre
 }
 
 struct ModelDispatch::State {
+    using Admissions = QHash<QString, std::shared_ptr<Admission>>;
     ModelDispatch::Runner runner;
     ModelDispatch::Meter meter;
-    QHash<QString, std::shared_ptr<Admission>> runs;
+    Admissions runs;
+    Admissions teamRoles;
     QTimer timer;
     bool closing = false;
     bool openingReadArtifact = false;
@@ -457,16 +474,70 @@ struct ModelDispatch::State {
         call.done.resolve();
     }
 
-    void tick()
+    static void finishCall(const std::shared_ptr<Admission>& a, const std::shared_ptr<Call>& call)
+    {
+        if (call->measurement) {
+            settleMeasurement(*a, *call);
+            return;
+        }
+        const auto& result = call->result;
+        if (call->cancelled() || result.status == ModelStatus::Cancelled) {
+            call->done.reject(pr::makeError(pr::ErrorCode::OperationCancelled, "Model request cancelled"));
+        } else if (result.status == ModelStatus::Failed) {
+            call->done.reject(pr::makeError(pr::ErrorCode::CallbackFailed, result.error.toStdString()));
+        } else if (!validReturnedTools(*call)) {
+            call->done.reject(pr::makeError(pr::ErrorCode::AbiProtocol, "Model returned an ambiguous or unavailable tool call"));
+        } else if (call->agentReply && result.text.trimmed().isEmpty()) {
+            call->done.reject(pr::makeError(pr::ErrorCode::AbiProtocol, "Agent model request returned an empty report"));
+        } else if (call->plan && !decodePlan(result.text, *call->plan)) {
+            call->done.reject(pr::makeError(pr::ErrorCode::AbiProtocol, "Model returned an invalid plan"));
+        } else {
+            if (call->finalizeResult) {
+                const auto finalized = call->finalizeResult(call->result);
+                if (!finalized.hasValue()) { call->done.reject(finalized.error()); return; }
+                if ((call->permissionCurrent && !currentPermission(call->permissionCurrent)) || call->cancelled() || a->released) {
+                    call->done.reject(pr::makeError(pr::ErrorCode::OperationCancelled, "Model Run retired"));
+                    return;
+                }
+            }
+            ++a->usage.completedCalls;
+            if (result.usage) {
+                ++a->usage.reportedCalls;
+                a->usage.inputTokens += result.usage->inputTokens;
+                a->usage.outputTokens += result.usage->outputTokens;
+                a->usage.totalTokens += result.usage->totalTokens;
+            }
+            if (call->output) *call->output = {result.text, result.toolCalls};
+            if (call->agentReply) *call->agentReply = {result.text, call->references};
+            if (call->publishResult) call->publishResult(result, a->usage);
+            a->completedStep = true;
+            a->verifiedPrefix = call->submitted;
+            a->issuedTools = result.toolCalls;
+            a->reads.clear();
+            a->reservedCalls.clear();
+            a->checkedCalls.clear();
+            a->verifiedReferences = call->references;
+            if (!result.toolCalls.isEmpty()) {
+                a->verifiedPrefix.append(QJsonObject{{"role", "assistant"}, {"content", result.text},
+                                                     {"tool_calls", result.toolCalls}});
+            }
+            if (a->workspaceSearch) a->workspaceSearch->finishModelCall(result.toolCalls);
+            call->done.resolve();
+        }
+    }
+
+    void pollCalls(Admissions& admissions, bool singleCall)
     {
         // A UI callback may release a Run or admit a separate conversation.
-        const auto keys = runs.keys();
+        const auto keys = admissions.keys();
         for (const auto& key : keys) {
-            auto a = runs.value(key);
+            auto a = admissions.value(key);
             auto call = a ? a->call : nullptr;
             if (!call) continue;
             if (call->measurement && a->workspaceSearch &&
                 !a->workspaceSearch->canBeginModelCall(call->measurement->prepared.step.tools, a->completedStep))
+                call->stop.requestCancel();
+            if (call->permissionCurrent && !call->cancelled() && !currentPermission(call->permissionCurrent))
                 call->stop.requestCancel();
             // Observe completion before extracting chunks: a finished worker cannot enqueue any more.
             const bool finished = call->finished.load(std::memory_order_acquire);
@@ -479,74 +550,42 @@ struct ModelDispatch::State {
             if (!finished || a->call != call) continue;
             call->worker.join();
             a->call.reset();
-            if (a->released) runs.remove(key);
-            if (call->measurement) {
-                settleMeasurement(*a, *call);
-                continue;
-            }
-            const auto& result = call->result;
-            if (call->cancelled() || result.status == ModelStatus::Cancelled) {
-                call->done.reject(pr::makeError(pr::ErrorCode::OperationCancelled, "Model request cancelled"));
-            } else if (result.status == ModelStatus::Failed) {
-                call->done.reject(pr::makeError(pr::ErrorCode::CallbackFailed, result.error.toStdString()));
-            } else if (!validReturnedTools(*call)) {
-                call->done.reject(pr::makeError(pr::ErrorCode::AbiProtocol, "Model returned an ambiguous or unavailable tool call"));
-            } else if (call->agentReply && result.text.trimmed().isEmpty()) {
-                call->done.reject(pr::makeError(pr::ErrorCode::AbiProtocol, "Agent model request returned an empty report"));
-            } else if (call->plan && !decodePlan(result.text, *call->plan)) {
-                call->done.reject(pr::makeError(pr::ErrorCode::AbiProtocol, "Model returned an invalid plan"));
-            } else {
-                if (call->finalizeResult) {
-                    const auto finalized = call->finalizeResult(call->result);
-                    if (!finalized.hasValue()) { call->done.reject(finalized.error()); continue; }
-                    if (call->cancelled() || a->released) {
-                        call->done.reject(pr::makeError(pr::ErrorCode::OperationCancelled, "Model Run retired"));
-                        continue;
-                    }
-                }
-                ++a->usage.completedCalls;
-                if (result.usage) {
-                    ++a->usage.reportedCalls;
-                    a->usage.inputTokens += result.usage->inputTokens;
-                    a->usage.outputTokens += result.usage->outputTokens;
-                    a->usage.totalTokens += result.usage->totalTokens;
-                }
-                if (call->output) *call->output = {result.text, result.toolCalls};
-                if (call->agentReply) *call->agentReply = {result.text, call->references};
-                a->completedStep = true;
-                a->verifiedPrefix = call->submitted;
-                a->issuedTools = result.toolCalls;
-                a->reads.clear();
-                a->reservedCalls.clear();
-                a->checkedCalls.clear();
-                a->verifiedReferences = call->references;
-                if (!result.toolCalls.isEmpty()) {
-                    a->verifiedPrefix.append(QJsonObject{{"role", "assistant"}, {"content", result.text},
-                                                         {"tool_calls", result.toolCalls}});
-                }
-                if (a->workspaceSearch) a->workspaceSearch->finishModelCall(result.toolCalls);
-                call->done.resolve();
-            }
+            if (a->released) admissions.remove(key);
+            finishCall(a, call);
+            if (singleCall && admissions.value(key) == a) admissions.remove(key);
         }
-        bool busy = false;
-        for (const auto& a : runs) if (a->call) { busy = true; break; }
-        if (!busy) {
+    }
+
+    void tick()
+    {
+        pollCalls(runs, false);
+        pollCalls(teamRoles, true);
+        const auto inFlight = [](const auto& admission) { return bool(admission->call); };
+        if (!std::any_of(runs.cbegin(), runs.cend(), inFlight) &&
+            !std::any_of(teamRoles.cbegin(), teamRoles.cend(), inFlight)) {
             timer.stop();
             if (closing) drained.resolve();
+        }
+    }
+
+    static void releaseAll(Admissions& admissions)
+    {
+        const auto keys = admissions.keys();
+        for (const auto& id : keys) {
+            auto a = admissions.value(id);
+            if (!a) continue;
+            a->released = true;
+            if (a->call) a->call->stop.requestCancel();
+            else admissions.remove(id);
         }
     }
 
     void close()
     {
         closing = true;
-        const auto keys = runs.keys();
-        for (const auto& id : keys) {
-            auto a = runs.value(id);
-            a->released = true;
-            if (a->call) a->call->stop.requestCancel();
-            else runs.remove(id);
-        }
-        if (runs.isEmpty()) drained.resolve();
+        releaseAll(runs);
+        releaseAll(teamRoles);
+        if (runs.isEmpty() && teamRoles.isEmpty()) drained.resolve();
     }
 };
 
@@ -568,7 +607,8 @@ ModelDispatch::~ModelDispatch()
 {
     state_->close();
     // Emergency synchronous teardown when the owner is destroyed before its shutdown task settles.
-    for (const auto& a : state_->runs) {
+    const auto admissions = state_->runs.values() + state_->teamRoles.values();
+    for (const auto& a : admissions) {
         auto call = a->call;
         if (!call) continue;
         if (call->worker.joinable()) call->worker.join();
@@ -1034,6 +1074,60 @@ ports::Task ModelDispatch::generateWorkflowStage(QString runId, ModelRequest req
     return task;
 }
 
+ports::Task ModelDispatch::generateTeamTextRole(const TeamTextModelRequest& request, QString frozenText, ModelConfig frozenConfig,
+                                               pr::CancellationToken stop, std::shared_ptr<TeamTextModelReply> output,
+                                               std::shared_ptr<ModelUsage> usage, std::function<bool()> permissionCurrent,
+                                               pr::CancellationToken parentStop)
+{
+    if (thread() != QThread::currentThread())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "Team generation requires the owner's thread"));
+    if (state_->closing || stop.isCancellationRequested() || parentStop.isCancellationRequested())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Team model request cancelled"));
+
+    const auto& parent = request.child.parent;
+    const bool vllm = frozenConfig.provider == ModelProvider::Vllm;
+    if (!output || !usage || !permissionCurrent || !validTeamTextModelRequest(request) ||
+        teamTextInputDigest(frozenText) != parent.inputSha256 ||
+        (vllm ? !isLocalModelEndpoint(frozenConfig.endpoint) : frozenConfig.provider != ModelProvider::Replay) ||
+        teamTextModelBindingDigest(parent, vllm ? QStringLiteral("vllm") : QStringLiteral("replay"), frozenConfig.model,
+                                   frozenConfig.endpoint.toString(QUrl::FullyEncoded)) != parent.modelBindingSha256)
+        return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Invalid team role request or frozen model route"));
+    if (state_->teamRoles.contains(request.child.childId))
+        return pr::failedTask(pr::makeError(pr::ErrorCode::ConfigConflict, "Team role model request is already active"));
+
+    ModelRequest baseline;
+    baseline.approvedEndpoint = frozenConfig.endpoint;
+    frozenConfig.imageInputEnabled = false;
+    baseline.config = std::move(frozenConfig);
+    baseline.messages = {{QStringLiteral("user"), std::move(frozenText), {}, {}}};
+    auto wire = currentText(baseline, request.child.role == TeamTextRole::Reviewer ? reviewSystem() : skillSystem(request.instructions));
+
+    auto admission = std::make_shared<Admission>();
+    auto call = std::make_shared<Call>();
+    call->ownerStop = std::move(parentStop);
+    call->stepStop = std::move(stop);
+    call->permissionCurrent = std::move(permissionCurrent);
+    const auto child = request.child;
+    call->finalizeResult = [child](const ModelResult& result) {
+        if (!validTeamTextModelReply(child, {child, result.text}))
+            return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::AbiProtocol, "Invalid team role model reply"));
+        return pr::Result<void>::success();
+    };
+    call->publishResult = [child, output = std::move(output), usage = std::move(usage)](const ModelResult& result,
+                                                                                       const ModelUsage& completedUsage) {
+        *output = {child, result.text};
+        *usage = completedUsage;
+    };
+    state_->teamRoles.insert(child.childId, admission);
+    if (!currentPermission(call->permissionCurrent) || state_->closing || call->cancelled()) {
+        state_->teamRoles.remove(child.childId);
+        return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Team role permission expired before dispatch"));
+    }
+    auto task = state_->start(admission, call, std::move(wire));
+    if (!admission->call) state_->teamRoles.remove(child.childId);
+    return task;
+}
+
 ModelUsage ModelDispatch::usage(const QString& id) const
 {
     const auto a = state_->runs.value(id);
@@ -1278,10 +1372,7 @@ ports::Task ModelDispatch::review(QString parentRunId, QString childId, pr::Canc
 {
     if (childId != ports::delegatedReviewChildId(parentRunId))
         return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Unknown delegated child"));
-    return runCurrentText(parentRunId, "delegated-review", QStringLiteral(
-        "Review only the text in the next user message. In the user's language, "
-        "give a concise assessment, identify issues supported by the text, and suggest specific improvements. "
-        "If the text is insufficient, say what is missing."), cancel, std::move(delta), std::move(output));
+    return runCurrentText(parentRunId, "delegated-review", reviewSystem(), cancel, std::move(delta), std::move(output));
 }
 
 ports::Task ModelDispatch::generateWithSkill(QString runId, QString presetId, QString instructions,
