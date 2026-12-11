@@ -165,6 +165,14 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     if (!planChild.hasValue()) return pr::Result<void>::failure(planChild.error());
     const auto planReviews = mountConnection<PlanReviewPort>(root, session, planReviewKey, &SessionController::planReviews);
     if (!planReviews.hasValue()) return planReviews;
+    pr::Runtime questionModel([session](pr::Context context) {
+        const auto port = context.provide<UserQuestionModelPort>({userQuestionModelKey}, session->model());
+        return port.hasValue() ? pr::completedTask() : pr::failedTask(port.error());
+    }, {}, {pr::ServiceOutput::of<UserQuestionModelPort>({userQuestionModelKey})});
+    const auto questionChild = root.inject(questionModel);
+    if (!questionChild.hasValue()) return pr::Result<void>::failure(questionChild.error());
+    const auto questions = mountConnection<UserQuestionPort>(root, session, userQuestionKey, &SessionController::userQuestions);
+    if (!questions.hasValue()) return questions;
 
     const auto files = mountConnection<WorkspaceFilesPort>(root, session, workspaceFilesKey, &SessionController::files);
     if (!files.hasValue()) return files;

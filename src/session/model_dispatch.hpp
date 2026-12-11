@@ -1,6 +1,7 @@
 #pragma once
 
 #include "skill_route.hpp"
+#include "history_store.hpp"
 #include "workspace_search_admission.hpp"
 #include <loom_ai/agent_context.hpp>
 #include <loom_ai/conversation_goal.hpp>
@@ -11,6 +12,7 @@
 #include <loom_ai/delegated_review.hpp>
 #include <loom_ai/skills.hpp>
 #include <loom_ai/planning.hpp>
+#include <loom_ai/user_question.hpp>
 #include <plugin_runtime/service.hpp>
 #include <QObject>
 #include <QSet>
@@ -21,7 +23,7 @@ class ModelDispatch final : public QObject, public ports::ModelPort, public port
                             public ports::DelegatedReviewPort, public ports::SkillModelPort, public ports::SkillRoutingPort,
                             public ports::GoalModelPort, public ports::ReminderProposalModelPort, public ports::WorkspaceSearchAuthorizationPort,
                             public ports::WorkspaceQueryAuthorizationPort, public ports::WorkspaceReadAuthorizationPort,
-                            public ports::WorkspaceReadArtifactAuthorizationPort {
+                            public ports::WorkspaceReadArtifactAuthorizationPort, public ports::UserQuestionModelPort {
 public:
     using Runner = std::function<ModelResult(const ModelRequest&, const Cancelled&, const TextDelta&)>;
     using Meter = std::function<std::optional<ModelTokenBudget>(const ModelRequest&, const Cancelled&)>;
@@ -43,6 +45,10 @@ public:
     bool admitGoal(ports::GoalRoundId id, ModelConfig config, QString objective, QStringList previousReports,
                    plugin_runtime::CancellationToken stop);
     bool matchesGoalReply(const ports::GoalRoundId&, const ports::GoalRoundReply&) const;
+    bool admitUserQuestion(ports::UserQuestionScope, ModelRequest baseline, QJsonArray continuation,
+                           plugin_runtime::CancellationToken);
+    std::optional<HistoryUserQuestionWire> userQuestionWire(const QString& runId, const ports::UserQuestionBatch&) const;
+    bool matchesUserQuestionAnswer(const QString& runId, const QString& text) const;
     bool admitReminderProposal(const QString& id, ModelConfig, QString input, std::optional<qint64> explicitAt, QJsonArray reminders,
                                plugin_runtime::CancellationToken);
     std::optional<ports::ReminderProposal> reminderProposal(const QString& id) const;
@@ -88,6 +94,8 @@ public:
     plugin_runtime::Result<void> authorizeOpen(const ports::WorkspaceReadArtifactKey&) override;
     ports::Task generate(ports::ModelStep step, ports::Delta delta,
                          std::shared_ptr<ports::ModelReply> output) override;
+    ports::Task generate(ports::UserQuestionScope, ports::ModelStep, ports::Delta,
+                         std::shared_ptr<ports::ModelReply>) override;
     ports::Task measure(ports::ModelStep, int omittedPairs, std::shared_ptr<ports::AgentContextMeasurement>) override;
     ports::Task generateMeasured(QString runId, QString preparedCall, plugin_runtime::CancellationToken,
                                  ports::Delta, std::shared_ptr<ports::ModelReply>) override;

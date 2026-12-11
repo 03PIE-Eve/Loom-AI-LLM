@@ -10,6 +10,7 @@
 #include "installed_report_pdf.hpp"
 #include "installed_diagnostic_codes.hpp"
 #include "installed_plan_review.hpp"
+#include "installed_user_question.hpp"
 #include "installed_skills.hpp"
 #include "installed_reminders.hpp"
 #include "installed_files.hpp"
@@ -111,15 +112,19 @@ void waitForAgentWithoutHarness(InstalledHost& host)
     }
     auto* mode = control<QComboBox>(host, "loomAiMode");
     until([&] { return !host.published<ports::AgentPort>(ports::agentKey) && mode->isEnabled(); },
-          "removing Harness did not retain just the independent plan review mode");
+          "removing Harness did not retain the independent conversational presets");
     mode->setCurrentIndex(1);
     auto* presets = control<QComboBox>(host, "loomAiAgentPreset");
+    QStringList independent{QStringLiteral("plan-review")};
+    if (llmVersion >= QVersionNumber(0, 42, 0) && agentVersion >= QVersionNumber(0, 12, 0))
+        independent.append(QStringLiteral("user-question"));
     until([&] {
         QStringList enabled;
         for (int i = 0; i < presets->count(); ++i)
             if (presets->itemData(i, Qt::UserRole + 1).toBool()) enabled.append(presets->itemData(i).toString());
-        return presets->isVisible() && enabled == QStringList{QStringLiteral("plan-review")};
-    }, "the independent plan review mode showed an ordinary Agent preset without Harness");
+        enabled.sort();
+        return presets->isVisible() && enabled == independent;
+    }, "the independent conversational presets did not match the installed Agent and LLM versions");
     mode->setCurrentIndex(0);
 }
 
@@ -1454,6 +1459,7 @@ int main(int argc, char** argv)
             const QStringList diagnosticPhases{"diagnostic-codes-init", "diagnostic-codes-live", "diagnostic-codes-reopen",
                                                 "diagnostic-codes-no-output"};
             const QStringList planReviewPhases{"plan-review-init", "plan-review-draft", "plan-review-decide", "plan-review-reopen"};
+            const QStringList userQuestionPhases{"user-question-init", "user-question-draft", "user-question-resolve", "user-question-reopen"};
             const QStringList directoryReferencePhases{"directory-reference-init", "directory-reference-reopen",
                                                        "directory-reference-replaced-root"};
 #ifdef LOOM_AI_TEST_AGENT_CONTEXT
@@ -1472,7 +1478,7 @@ int main(int argc, char** argv)
             verify(live.isEmpty() || compactionPhases.contains(live) || titlePhases.contains(live) || indexedHistoryPhases.contains(live) ||
                 catalogPhases.contains(live) || orderPhases.contains(live) || directoryReferencePhases.contains(live) ||
                 agentContextPhases.contains(live) || imageReusePhases.contains(live) || pdfPhases.contains(live) ||
-                diagnosticPhases.contains(live) || planReviewPhases.contains(live) ||
+                diagnosticPhases.contains(live) || planReviewPhases.contains(live) || userQuestionPhases.contains(live) ||
                 artifactPhases.contains(live) || workflowPhases.contains(live) || scheduledPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
@@ -1565,6 +1571,12 @@ int main(int argc, char** argv)
             if (planReviewPhases.contains(live)) {
                 const auto shared = qEnvironmentVariable("LOOM_AI_PLAN_REVIEW_TRIAL");
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated plan review trial");
+                child(arguments, live, shared);
+                return 0;
+            }
+            if (userQuestionPhases.contains(live)) {
+                const auto shared = qEnvironmentVariable("LOOM_AI_USER_QUESTION_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated user question trial");
                 child(arguments, live, shared);
                 return 0;
             }
@@ -2028,6 +2040,19 @@ int main(int argc, char** argv)
             }
             host.showChat();
             if (phase != "plan-review-init") exerciseInstalledPlanReview(host, phase, input.evidence);
+            host.close();
+        }
+        else if (phase.startsWith("user-question-")) {
+            const QDir trial(root);
+            InstalledHost host(input.runtime, trial.filePath("workspace"));
+            if (phase == "user-question-init") {
+                install(host, input.agentPackage, agent);
+                install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+                host.configureEntry("loom.ai.agent", {{"questionJournalDir", trial.absoluteFilePath("agent-questions")}});
+            }
+            host.showChat();
+            if (phase != "user-question-init") exerciseInstalledUserQuestion(host, phase, input.evidence);
             host.close();
         }
         else if (phase.startsWith("directory-reference-")) {

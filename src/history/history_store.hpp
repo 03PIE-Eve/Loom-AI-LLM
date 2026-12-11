@@ -5,6 +5,7 @@
 #include <loom_ai/plan_review.hpp>
 #include <loom_ai/scheduled_workflow.hpp>
 #include <loom_ai/scheduled_workflow_calendar.hpp>
+#include <loom_ai/user_question.hpp>
 #include <loom_ai/workspace_read_artifact.hpp>
 #include <loom_ai/workspace_search_artifact.hpp>
 
@@ -102,6 +103,28 @@ struct HistoryPlanReview {
     QByteArray digest;
     HistoryPlanReviewState state = HistoryPlanReviewState::Pending;
     ports::PlanReviewChoice choice = ports::PlanReviewChoice::Unspecified;
+};
+
+enum class HistoryUserQuestionState { Pending, Answered, Running, Completed, Cancelled, Failed, Interrupted, Expired };
+
+struct HistoryUserQuestionWire {
+    QString assistantText;
+    QJsonObject toolCall;
+};
+
+struct HistoryUserQuestionExchange {
+    ports::UserQuestionBatch batch;
+    HistoryUserQuestionWire wire;
+    std::optional<ports::UserQuestionSubmission> submission;
+};
+
+struct HistoryUserQuestion {
+    ports::UserQuestionScope scope;
+    HistoryAdmission admission;
+    QString provider, model, endpoint;
+    QJsonArray baseline;
+    QVector<HistoryUserQuestionExchange> exchanges;
+    HistoryUserQuestionState state = HistoryUserQuestionState::Running;
 };
 
 struct HistoryTurn {
@@ -321,6 +344,15 @@ public:
     bool savePlanReviewDraft(const HistoryAdmission&, const ports::PlanReviewDraft&, const ModelUsage&);
     std::optional<HistoryPlanReview> recordPlanReviewDecision(const ports::PlanReviewScope&, const ports::PlanReviewDecision&);
     bool finishPlanReviewDecision(const ports::PlanReviewScope&, const ports::PlanReviewDecision&);
+    bool openUserQuestion(const HistoryAdmission&, const ports::UserQuestionScope&, const QJsonArray& baseline);
+    std::optional<HistoryUserQuestion> userQuestion(const QString& conversation, bool archived, const QString& actualWorkspace) const;
+    QVector<HistoryUserQuestion> userQuestions(const QString& conversation, bool archived, const QString& actualWorkspace) const;
+    bool saveUserQuestionBatch(const ports::UserQuestionScope&, const ports::UserQuestionBatch&,
+                               const HistoryUserQuestionWire&, const ModelUsage&);
+    std::optional<HistoryUserQuestion> answerUserQuestion(const ports::UserQuestionScope&, const ports::UserQuestionSubmission&);
+    std::optional<HistoryUserQuestion> claimUserQuestion(const ports::UserQuestionScope&, const QByteArray& batchDigest);
+    bool cancelUserQuestion(const ports::UserQuestionScope&, const QByteArray& batchDigest);
+    bool finishUserQuestion(const ports::UserQuestionScope&, HistoryOutcome, const QString& text, const ModelUsage&);
     std::optional<HistorySummary> activeSummary(const QString& conversationId) const;
     void applySummary(const HistorySummary& summary);
     void restoreFullHistory(const QString& conversationId);

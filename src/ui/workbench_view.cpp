@@ -174,7 +174,7 @@ void WorkbenchView::buildPage()
         "QTreeWidget#loomAiSessions { background: transparent; border: 0; outline: 0; }"
         "QTreeWidget#loomAiSessions::item { padding: 7px 6px; }"
         "QLabel#loomAiTitle { font-weight: 600; }"
-        "QFrame#loomAiComposer, QFrame#loomAiApproval, QFrame#loomAiPlanReview { border: 1px solid palette(mid);"
+        "QFrame#loomAiComposer, QFrame#loomAiApproval, QFrame#loomAiPlanReview, QFrame#loomAiUserQuestion { border: 1px solid palette(mid);"
         " border-radius: 10px; background: palette(base); }"
         "QPlainTextEdit#loomAiPrompt { border: 0; background: transparent; }"
         "QFrame#loomAiUserBubble { background: palette(alternate-base); border-radius: 9px; }"
@@ -212,6 +212,7 @@ void WorkbenchView::buildPage()
     connect(search, &QLineEdit::textChanged, this, filter);
     connect(archived, &QCheckBox::toggled, this, [this, filter] {
         setPlanReview(std::nullopt);
+        setUserQuestion(std::nullopt);
         closeReportPreview();
         closeHistorySearch();
         closeHistoryImage();
@@ -334,7 +335,21 @@ void WorkbenchView::buildPage()
     status_->hide();
     pane->addWidget(status_);
     buildApproval(*pane);
+    questionCard_ = new UserQuestionCard(main);
+    pane->addWidget(questionCard_);
     buildComposer(*pane);
+    connect(questionCard_, &UserQuestionCard::submitted, this, [this](const QString& runId, const loom_ai::ports::UserQuestionSubmission& answer) {
+        const auto* current = questionCard_->currentQuestion();
+        if (current && current->canAnswer && current->batch.scope.runId == runId && current->digest == answer.batchSha256 &&
+            questionCard_->isVisible() && !archivedSessions_->isChecked() && userQuestionScopeCurrent(current->batch.scope))
+            emit userQuestionSubmitted(runId, answer);
+    });
+    connect(questionCard_, &UserQuestionCard::cancelled, this, [this](const QString& runId, const QByteArray& digest) {
+        const auto* current = questionCard_->currentQuestion();
+        if (current && current->canCancel && current->batch.scope.runId == runId && current->digest == digest &&
+            questionCard_->isVisible() && !archivedSessions_->isChecked() && userQuestionScopeCurrent(current->batch.scope))
+            emit userQuestionCancelled(runId, digest);
+    });
     conversationStack_->addWidget(main);
     split->addWidget(conversationStack_, 2);
     fileBrowser_ = new WorkspaceBrowser(this);
@@ -404,7 +419,7 @@ void WorkbenchView::buildApproval(QVBoxLayout& layout)
 
 void WorkbenchView::buildComposer(QVBoxLayout& layout)
 {
-    auto* composer = new QFrame(this);
+    auto* composer = composerFrame_ = new QFrame(this);
     composer->setObjectName(QStringLiteral("loomAiComposer"));
     auto* box = new QVBoxLayout(composer);
     box->setContentsMargins(9, 6, 9, 7);
@@ -596,6 +611,7 @@ void WorkbenchView::setSessions(const QVector<SessionSummary>& sessions, const Q
     const bool changed = previous != activeId;
     if (changed) {
         setPlanReview(std::nullopt);
+        setUserQuestion(std::nullopt);
         closeReportPreview();
     }
     activeId_ = activeId;
@@ -722,6 +738,8 @@ void WorkbenchView::setHistoryRequired(bool required, bool canChoose)
     const bool changed = historyRequired_ != required;
     if (required) {
         setPlanReview(std::nullopt);
+        setUserQuestion(std::nullopt);
+        questionCard_->clearDrafts();
         closeReportPreview();
         dismissWorkspaceSearchArtifact();
         dismissWorkspaceReadArtifact();
@@ -806,6 +824,38 @@ bool WorkbenchView::planReviewScopeCurrent() const
         historyImageScope_->conversation == activeId_ && historyImageScope_->workspace == planReview_->workspace &&
         historyImageScope_->archived == archivedSessions_->isChecked() &&
         (allWorkspaces_ || selectedWorkspace_ == planReview_->workspace);
+}
+
+bool WorkbenchView::userQuestionScopeCurrent(const loom_ai::ports::UserQuestionScope& scope) const
+{
+    return historyImageScope_ && !historyRequired_ && !historyLoading_ &&
+        !activeId_.isEmpty() && activeId_ == transcriptSession_ && activeId_ == scope.conversationId &&
+        historyImageScope_->conversation == activeId_ && historyImageScope_->workspace == scope.workspaceId &&
+        historyImageScope_->archived == archivedSessions_->isChecked() &&
+        (allWorkspaces_ || selectedWorkspace_ == scope.workspaceId);
+}
+
+void WorkbenchView::setUserQuestion(std::optional<UserQuestionView> current, QVector<UserQuestionView> earlier)
+{
+    using namespace loom_ai::ports;
+    const auto valid = [this](const UserQuestionView& view) {
+        return userQuestionScopeCurrent(view.batch.scope) && !view.digest.isEmpty() &&
+            view.digest == userQuestionDigest(view.batch) &&
+            (!view.submission || !userQuestionSubmissionDigest(view.batch, *view.submission).isEmpty());
+    };
+    if (current && !valid(*current)) current.reset();
+    if (current && archivedSessions_->isChecked()) current->canAnswer = current->canCancel = false;
+    QSet<QByteArray> seen;
+    if (current) seen.insert(current->digest);
+    earlier.erase(std::remove_if(earlier.begin(), earlier.end(), [&](const UserQuestionView& view) {
+        if (seen.contains(view.digest) || !valid(view)) return true;
+        seen.insert(view.digest);
+        return false;
+    }), earlier.end());
+    for (auto& view : earlier) view.canAnswer = view.canCancel = false;
+    questionCard_->setQuestions(std::move(current), std::move(earlier));
+    composerFrame_->setVisible(!questionCard_->ownsComposer());
+    updateControls();
 }
 
 void WorkbenchView::setPlanReview(std::optional<PlanReviewView> review)
@@ -941,6 +991,7 @@ void WorkbenchView::setHistoryLoading(bool loading)
     if (historyLoading_ == loading) return;
     if (loading) {
         setPlanReview(std::nullopt);
+        setUserQuestion(std::nullopt);
         closeReportExportPicker();
         dismissWorkspaceSearchArtifact();
         dismissWorkspaceReadArtifact();
@@ -1187,6 +1238,7 @@ void WorkbenchView::updateControls()
     const bool presetReady = !enhanced || !preset_->count() || preset_->currentData(Qt::UserRole + 1).toBool();
     send_->setVisible(!running_);
     send_->setEnabled(presetReady && searchReady && (!routing || !routingSkills_.isEmpty()) && !running_ && !historyLoading_ && !historyRequired_ && approval_.id.isEmpty()
+        && !questionCard_->ownsComposer()
         && !budgetPending && !draft.text.trimmed().isEmpty() && (!withImage || (imageAvailable && imageScope)) &&
         readArtifactReady && (!remoteUpload || draft.upload));
     stop_->setVisible(running_);
@@ -1928,6 +1980,7 @@ void WorkbenchView::setHistoryImageScope(const QString& conversation, const QStr
         historyImageScope_->archived == archived) return;
     historyImageScope_ = HistoryImageScope{conversation, workspace, archived};
     setPlanReview(std::nullopt);
+    setUserQuestion(std::nullopt);
     closeReportPreview();
     closeConversationDiagnostics();
     closeHistoryImage();

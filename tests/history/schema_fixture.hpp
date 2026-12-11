@@ -7,6 +7,7 @@
 #define LOOM_TEST_REMOVE_WORKSPACES_SQL \
     LOOM_TEST_REMOVE_REMINDERS_SQL \
     "DROP TRIGGER IF EXISTS expire_plan_review_on_conversation_scope_v1; DROP TRIGGER IF EXISTS expire_plan_review_on_run_v1;" \
+    "DROP TRIGGER IF EXISTS expire_user_question_on_conversation_scope_v1;" \
     "DROP INDEX workspace_conversations; DROP INDEX task_runs;" \
     "ALTER TABLE conversations DROP COLUMN workspace;" \
     "ALTER TABLE first_submissions DROP COLUMN initial_workspace; DROP TABLE workspaces;"
