@@ -76,6 +76,8 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
         }
         ui::Message prompt{ui::Message::Kind::User, turn.prompt};
         prompt.runId = turn.runId;
+        if (turn.presetId == teamTextPreset && (turn.status == "running" || turn.status == "cancelling"))
+            prompt.teamResults = teamByRun.value(turn.runId);
         if (turn.image) prompt.imageName = turn.image->name;
         QHash<QString, ui::Reference> materials;
         for (const auto& item : turn.materials) {

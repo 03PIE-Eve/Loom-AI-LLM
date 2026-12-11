@@ -1,4 +1,4 @@
-"""Audit installed team text against released Agent 0.16.0 and the local model wire."""
+"""Audit installed team text, historical results and live role progress."""
 import contextlib
 import hashlib
 import json
@@ -17,6 +17,7 @@ from local_wire_audit import AuditHandler, audit_model_calls
 AGENT_SHA256 = "66fdf8fe468b17681de2993e75394927d6a2e1b4961eb1d31ddf440b334e0268"
 PRIOR_LLM_SHA256 = "7482bd204a4d486321dc5cc0d8dc3b6c245572f97cba1c451731bb495f2420dc"
 PRIOR_AGENT_SHA256 = "2e64eadb95a75ded6d4a1640071d448b830cc86a0a3b05fd567e2e1e86a2f2e7"
+PROGRESS_AGENT_SHA256 = "3471cc3b92e36f96921a26fcf9612c308be50f21eb16d85701569606531b2826"
 BUILTIN_TOKEN = ("skill:loom.summary@1.0.0#037566cfd0f4d8b4032d170d02dbb82d57ac5a87fafcbb992f6fb5db2bfbba3c."
                  "9fcbf931fb4f7855887c21ddc2881b3e43b8d68d9fceb4a9bcd80f5a1d3fcb39")
 MODEL = os.environ.get("LOOM_AI_VLLM_MODEL") or "qwen35-4b"
@@ -72,9 +73,10 @@ def seed(root, include_partial=False):
 
 
 class TeamWire:
-    def __init__(self, root, live):
+    def __init__(self, root, live, progress=False):
         self.root = root
         self.live = live
+        self.progress = progress
         self.lock = threading.Condition()
         self.arrived = {}
         self.finished = []
@@ -116,12 +118,14 @@ class TeamWire:
             if admitted == ROLES:
                 if case == "team-cancel":
                     (self.root / "team-text-cancel-held").write_text("both role requests held\n", encoding="ascii")
+                if self.progress and case == "team-completed":
+                    (self.root / "team-text-progress-held").touch()
                 self.lock.notify_all()
             if not self.lock.wait_for(lambda: admitted == ROLES, timeout=12):
                 raise AssertionError(f"roles did not overlap before replying: {case}/{role}")
 
     def wait_for_receipt(self, role, status):
-        deadline = time.monotonic() + (62 if self.live else 15)
+        deadline = time.monotonic() + (62 if self.live else 45 if self.progress else 15)
         while time.monotonic() < deadline:
             for receipt in (self.root / "agent-workflows" / "delegations").glob("*/receipt.json"):
                 try:
@@ -133,6 +137,15 @@ class TeamWire:
                     return
             time.sleep(0.025)
         raise AssertionError(f"the Agent did not settle {role} as {status} while its sibling was held")
+
+    def wait_for_progress_gate(self, role):
+        gate = self.root / ("team-text-progress-release-" + role)
+        deadline = time.monotonic() + 50
+        while time.monotonic() < deadline:
+            if gate.is_file():
+                return
+            time.sleep(0.025)
+        raise AssertionError(f"the installed UI did not finish checking the held {role}")
 
     def record(self, event, text, usage):
         with self.lock:
@@ -185,6 +198,8 @@ def stream_handler(wire):
                         return
                     if case == "team-completed" and role == "reviewer":
                         wire.wait_for_receipt("summarizer", "completed")
+                    if wire.progress and case == "team-completed":
+                        wire.wait_for_progress_gate(role)
                     if case == "team-failure" and role == "reviewer":
                         wire.record(event, None, None)
                         self.send_error(502, "Synthetic private provider failure")
@@ -201,6 +216,9 @@ def stream_handler(wire):
                 self.send_header("Content-Type", "text/event-stream")
                 self.end_headers()
                 self.wfile.write(("data: " + json.dumps(packet) + "\n\ndata: [DONE]\n\n").encode())
+                if wire.progress and event == ("team-completed", "reviewer"):
+                    self.wfile.flush()
+                    (wire.root / "team-text-progress-reviewer-returned").touch()
             except (AssertionError, KeyError, OSError, ValueError) as error:
                 with wire.lock:
                     wire.errors.append(str(error))
@@ -237,7 +255,7 @@ def history(root):
         return [dict(turn) for turn in turns], team
 
 
-def verify_team(wire, case, state):
+def verify_team(wire, case, state, *, retired=False):
     rows, teams = state
     run, scope, roles = teams[case]
     _, workspace, prompt = SCOPES[case]
@@ -266,7 +284,8 @@ def verify_team(wire, case, state):
         child_id = digest(["loom.ai.team-text-child/v1", scope_fields, binding_digest, name])
         model_text, usage = wire.outputs.get((case, name), (None, None))
         stopped_role = cancelled or (case == "team-partial" and name == "reviewer")
-        desired = "cancelled" if stopped_role else "failed" if model_text is None else "completed"
+        desired = ("interrupted" if retired else "cancelled") if stopped_role else (
+            "failed" if model_text is None else "completed")
         if role["child"] != child_id or role["status"] != desired:
             raise AssertionError(f"wrong child identity or outcome for {case}/{name}: {role}")
         if desired == "failed" and role["error"] != "model_failed":
@@ -279,7 +298,7 @@ def verify_team(wire, case, state):
         elif role["text"]:
             raise AssertionError("a failed or cancelled child exposed text")
         else:
-            sections.append("已取消。" if desired == "cancelled" else "模型调用失败。")
+            sections.append({"cancelled": "已取消。", "interrupted": "已中断。", "failed": "模型调用失败。"}[desired])
     counters = tuple(run[key] for key in ("calls", "reported", "input_tokens", "output_tokens", "total_tokens"))
     expected_usage = (len(used), len(used), *(sum(values) for values in zip(*used))) if used else (None,) * 5
     if counters != expected_usage:
@@ -290,6 +309,12 @@ def verify_team(wire, case, state):
     agent = json.loads((wire.root / "agent-workflows" / "delegations" / parent_key / "receipt.json").read_bytes())
     expected_children = [{key: role[key] for key in ("role", "child", "status")} for role in roles]
     actual_children = [{key: role[key] for key in ("role", "child", "status")} for role in agent["children"]]
+    if retired:
+        # The Agent can acknowledge cancellation of its worker during retirement;
+        # the LLM's first stop reason determines the visible original outcome.
+        for child in actual_children:
+            if child["role"] == "reviewer" and child["status"] == "cancelled":
+                child["status"] = "interrupted"
     if agent["parent"] != parent_key or actual_children != expected_children:
         raise AssertionError("released Agent receipt disagrees with the original LLM run roles")
     if sum(row["conversation"] == case for row in rows) != (2 if case == "team-completed" else 1):
@@ -297,11 +322,11 @@ def verify_team(wire, case, state):
 
 
 def exercise(args, wire, endpoint, events):
-    prior_file = Path(args.pop()) if len(args) == 8 else None
+    prior_file = Path(args.pop()) if not wire.progress and len(args) == 8 else None
     packages = [("LLM", "org.loom.ai.llm", Path(args[2])), ("AGENT", "org.loom.ai.agent", Path(args[3]))]
     fingerprints = {role: sha(path.read_bytes()) for role, _, path in packages}
     expected_llm = os.environ.get("LOOM_AI_TEAM_TEXT_LLM_PACKAGE_SHA256", fingerprints["LLM"]).strip().lower()
-    expected_agent = PRIOR_AGENT_SHA256 if prior_file else AGENT_SHA256
+    expected_agent = PROGRESS_AGENT_SHA256 if wire.progress else PRIOR_AGENT_SHA256 if prior_file else AGENT_SHA256
     if fingerprints != {"LLM": expected_llm, "AGENT": expected_agent}:
         raise AssertionError("incorrect released Agent or candidate LLM archive")
     if prior_file and (sha(prior_file.read_bytes()) != PRIOR_LLM_SHA256 or expected_llm == PRIOR_LLM_SHA256):
@@ -330,28 +355,35 @@ def exercise(args, wire, endpoint, events):
                     raise AssertionError(f"Installed {module} does not match the verified archive")
 
     phase("init", [], prior=bool(prior_file))
-    seed(wire.root, include_partial=bool(prior_file))
-    phase("completed", ["seed", ("team-completed", "reviewer"), ("team-completed", "summarizer")], prior=bool(prior_file))
+    seed(wire.root, include_partial=bool(prior_file) or wire.progress)
+    phase("progress-complete" if wire.progress else "completed",
+          ["seed", ("team-completed", "reviewer"), ("team-completed", "summarizer")], prior=bool(prior_file))
     before = history(wire.root)
     verify_team(wire, "team-completed", before)
+    if wire.progress:
+        returned = (wire.root / "team-text-progress-original-run").read_text(encoding="ascii")
+        if returned != before[1]["team-completed"][0]["id"]:
+            raise AssertionError("the original question and answer navigation did not use the stored Run ID")
     if wire.finished != ["seed", ("team-completed", "summarizer"), ("team-completed", "reviewer")]:
         raise AssertionError("installed model dispatch did not settle roles in reverse order")
     phase("failure", [("team-failure", "reviewer"), ("team-failure", "summarizer")], prior=bool(prior_file))
     try:
-        phase("cancel", [("team-cancel", "reviewer"), ("team-cancel", "summarizer")], prior=bool(prior_file))
+        phase("progress-cancel" if wire.progress else "cancel",
+              [("team-cancel", "reviewer"), ("team-cancel", "summarizer")], prior=bool(prior_file))
     finally:
         wire.release_cancel.set()
-    if prior_file:
+    if prior_file or wire.progress:
         try:
-            phase("partial", [("team-partial", "reviewer"), ("team-partial", "summarizer")], prior=True)
+            phase("progress-retire" if wire.progress else "partial",
+                  [("team-partial", "reviewer"), ("team-partial", "summarizer")], prior=bool(prior_file))
         finally:
             wire.release_partial.set()
     completed = history(wire.root)
     cases = ("team-completed", "team-failure", "team-cancel")
-    if prior_file:
+    if prior_file or wire.progress:
         cases += ("team-partial",)
     for case in cases:
-        verify_team(wire, case, completed)
+        verify_team(wire, case, completed, retired=wire.progress and case == "team-partial")
         run, _, roles = completed[1][case]
         states = ", ".join(f"{role['role']}={role['status']}" for role in roles)
         print(f"Original parent {run['id']}: {states}; accepted model calls {run['calls'] or 0}", flush=True)
@@ -369,6 +401,8 @@ def exercise(args, wire, endpoint, events):
         phase("results-standalone", [])
         if sha(prior_file.read_bytes()) != PRIOR_LLM_SHA256:
             raise AssertionError("public previous LLM changed during acceptance")
+    elif wire.progress:
+        phase("progress-reopen", [])
     else:
         phase("reopen", [])
     if history(wire.root) != completed:
@@ -383,15 +417,22 @@ def exercise(args, wire, endpoint, events):
 
 
 if __name__ == "__main__":
-    upgrade = len(sys.argv) == 9
-    live = not upgrade and os.environ.get("LOOM_AI_TEAM_TEXT_LIVE") == "1"
+    args = sys.argv[1:]
+    progress = bool(args) and args[0] == "--progress"
+    if progress:
+        args.pop(0)
+    upgrade = not progress and len(args) == 8
+    live = not (upgrade or progress) and os.environ.get("LOOM_AI_TEAM_TEXT_LIVE") == "1"
     with tempfile.TemporaryDirectory(prefix="loom-team-text-") as directory:
-        wire = TeamWire(Path(directory), live)
+        wire = TeamWire(Path(directory), live, progress)
         with audit_model_calls(wire.classify, stream_handler(wire), upstream=live) as (endpoint, events):
-            exercise(sys.argv[1:], wire, endpoint, events)
+            exercise(args, wire, endpoint, events)
     if upgrade:
         print("With the updated installed LLM, the original completed, failed and partially cancelled team roles opened "
               "and returned to their exact Runs with the old Agent and after uninstall, with no model requests during views.")
+    if progress:
+        print("Released Agent 0.18.0 supplied two running members, independently completed the summary, and restored the "
+              "cold receipt. The original question and answer were located without additional model requests.")
     print(f"Team text installed {'local WSL vLLM' if live else 'synthetic loopback'} accepted exact current-text packets, "
           "overlapped both roles, isolated one failure, saved usage and original report, stopped both requests, "
           "reopened without model traffic, and answered with standalone LLM.")

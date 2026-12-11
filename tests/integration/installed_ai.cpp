@@ -1474,7 +1474,9 @@ int main(int argc, char** argv)
             const QStringList teamTextPhases{"team-text-init", "team-text-completed", "team-text-failure", "team-text-cancel",
                                              "team-text-reopen", "team-text-standalone", "team-text-partial",
                                              "team-text-results-upgrade", "team-text-results-legacy-agent",
-                                             "team-text-results-remove-agent", "team-text-results-standalone"};
+                                             "team-text-results-remove-agent", "team-text-results-standalone",
+                                             "team-text-progress-complete", "team-text-progress-cancel",
+                                             "team-text-progress-reopen", "team-text-progress-retire"};
 #ifdef LOOM_AI_TEST_TEAM_RETIREMENT
             const QStringList teamRetirementPhases{"team-retirement-init", "team-retirement-stop", "team-retirement-agent",
                                                    "team-retirement-llm", "team-retirement-reopen"};
@@ -2113,6 +2115,7 @@ int main(int argc, char** argv)
                       "Agent uninstall did not remove its package, workspace reference and service");
             }
             if (phase == "team-text-reopen") host.setEnabled(agent, false);
+            if (phase == "team-text-progress-reopen") host.setEnabled(agent, true);
             if (phase != "team-text-results-upgrade" && phase != "team-text-results-remove-agent") {
                 host.showChat();
                 if (phase == "team-text-results-standalone" || phase == "team-text-standalone") {

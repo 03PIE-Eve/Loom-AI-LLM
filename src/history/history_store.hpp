@@ -187,6 +187,12 @@ struct HistoryTeamRoleResult {
     ports::TeamTextRole role;
 };
 
+struct HistoryTeamBoardRun {
+    ports::TeamTextIdentity identity;
+    QString prompt, model;
+    bool live;
+};
+
 enum class HistoryOutcome { Completed, Cancelled, Failed };
 enum class HistoryTeamStop { Cancelled, Interrupted };
 enum class HistoryTurnScope { Transcript, OrdinaryContext };
@@ -479,6 +485,8 @@ public:
     QVector<HistoryDelegatedReview> delegatedReviews(const QString& conversationId) const;
     QVector<HistoryTeamResultLink> teamResultLinks(const QString& conversationId, bool archived,
                                                    const QString& workspaceId) const;
+    std::optional<HistoryTeamBoardRun> teamBoardRun(const QString& conversationId, const QString& runId,
+                                                   bool archived, const QString& workspaceId) const;
     std::optional<HistoryTeamRoleResult> teamRoleResult(const QString& conversationId, const QString& runId,
                                                         const QString& childId, bool archived,
                                                         const QString& workspaceId) const;

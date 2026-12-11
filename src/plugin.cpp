@@ -193,6 +193,8 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     if (!teamModelChild.hasValue()) return pr::Result<void>::failure(teamModelChild.error());
     const auto team = mountConnection<TeamTextPort>(root, session, teamTextKey, &SessionController::teamText);
     if (!team.hasValue()) return team;
+    const auto teamBoard = mountConnection<TeamTextBoardPort>(root, session, teamTextBoardKey, &SessionController::teamBoard);
+    if (!teamBoard.hasValue()) return teamBoard;
 
     const auto files = mountConnection<WorkspaceFilesPort>(root, session, workspaceFilesKey, &SessionController::files);
     if (!files.hasValue()) return files;

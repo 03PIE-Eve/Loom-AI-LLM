@@ -102,6 +102,11 @@ void checkApprovalAndSettlement(const QString& directory)
 
         const auto reviewer = child(identity, Role::Reviewer);
         const auto summarizer = child(identity, Role::Summarizer);
+        const auto runningBoard = store.teamBoardRun(conversation, approved.admission.runId, false, workspace);
+        CHECK(runningBoard && runningBoard->live && sameTeamTextIdentity(runningBoard->identity, identity) &&
+              runningBoard->prompt == source && runningBoard->model == model);
+        CHECK(!store.teamBoardRun(conversation, approved.admission.runId, false, QStringLiteral("foreign-workspace")));
+        CHECK(!store.teamBoardRun(conversation, approved.admission.runId, true, workspace));
         CHECK(store.teamResultLinks(conversation, false, workspace).isEmpty());
         CHECK(!store.teamRoleResult(conversation, approved.admission.runId, reviewer.childId, false, workspace));
         auto spoofed = reviewer;
@@ -136,6 +141,8 @@ void checkApprovalAndSettlement(const QString& directory)
         CHECK(totals.completedCalls == 1 && totals.reportedCalls == 1 && totals.totalTokens == 18);
 
         const auto checkLinks = [&](bool archived) {
+            const auto board = store.teamBoardRun(conversation, approved.admission.runId, archived, workspace);
+            CHECK(board && !board->live && sameTeamTextIdentity(board->identity, identity));
             const auto links = store.teamResultLinks(conversation, archived, workspace);
             CHECK(links.size() == 2);
             CHECK(links[0].runId == approved.admission.runId && links[0].childId == reviewer.childId &&
@@ -160,6 +167,8 @@ void checkApprovalAndSettlement(const QString& directory)
         CHECK(store.conversation(branch)->preferredPreset.isEmpty());
         denied([&] { store.retry(copied.first().taskId, "branch-retry"); });
         CHECK(store.teamResultLinks(branch, false, workspace).isEmpty());
+        CHECK(!store.teamBoardRun(branch, approved.admission.runId, false, workspace));
+        CHECK(!store.teamBoardRun(branch, copied.first().runId, false, workspace));
         CHECK(!store.teamRoleResult(branch, copied.first().runId, summarizer.childId, false, workspace));
         CHECK(!store.teamRoleResult(branch, approved.admission.runId, summarizer.childId, false, workspace));
 
@@ -170,6 +179,8 @@ void checkApprovalAndSettlement(const QString& directory)
         const auto other = store.createWorkspace("Another workspace");
         store.moveConversation(conversation, other);
         CHECK(store.teamResultLinks(conversation, true, other).isEmpty());
+        CHECK(!store.teamBoardRun(conversation, approved.admission.runId, true, other));
+        CHECK(!store.teamBoardRun(conversation, approved.admission.runId, true, workspace));
         CHECK(!store.teamRoleResult(conversation, approved.admission.runId, summarizer.childId, true, other));
         CHECK(!store.teamRoleResult(conversation, approved.admission.runId, summarizer.childId, true, workspace));
     }
@@ -249,6 +260,8 @@ void checkDurableStops(const QString& directory)
         CHECK(store.teamTextCurrent(partial.identity));
         CHECK(store.requestTeamTextStop(partial.identity, HistoryTeamStop::Cancelled));
         CHECK(store.turns(partial.admission.conversationId).first().status == "cancelling");
+        const auto stoppingBoard = store.teamBoardRun(partial.admission.conversationId, partial.admission.runId, false, {});
+        CHECK(stoppingBoard && stoppingBoard->live);
         CHECK(store.requestTeamTextStop(partial.identity, HistoryTeamStop::Interrupted));
         CHECK(!store.teamTextCurrent(partial.identity) && !store.claimTeamTextRole(review));
         CHECK(!store.settleTeamTextRole({review, Status::Completed, Error::None, reviewText}, usage));
@@ -352,6 +365,7 @@ void checkColdAndRevoked(const QString& directory)
         CHECK(!clone.teamTextCurrent(first.identity) && !clone.claimTeamTextRole(child(first.identity, Role::Reviewer)) &&
               !clone.interruptTeamText(first.identity));
         CHECK(clone.teamResultLinks(first.admission.conversationId, false, {}).isEmpty());
+        CHECK(!clone.teamBoardRun(first.admission.conversationId, first.admission.runId, false, {}));
         CHECK(!clone.teamRoleResult(first.admission.conversationId, first.admission.runId,
                                     child(first.identity, Role::Summarizer).childId, false, {}));
         denied([&] { submit(clone, {}, "exit-after-role"); });

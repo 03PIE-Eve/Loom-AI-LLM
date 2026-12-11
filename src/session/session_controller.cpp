@@ -247,6 +247,8 @@ void SessionController::publishRunDiagnostic(const HistoryAdmission& admission, 
 
 std::unique_ptr<QWidget> SessionController::createPage()
 {
+    teamBoard_.select({}, false, {});
+    openedTeamBoard_.reset();
     cancelHistorySearch();
     cancelDirectoryCandidates();
     if (page_) page_->closeHistorySearch();
@@ -460,32 +462,78 @@ void SessionController::openWorkspaceReadArtifact(const QString& conversation, c
 void SessionController::openDelegatedReview(const QString& conversation, const QString& run, const QString& child)
 {
     if (!page_ || stopping_ || !historyReady_ || conversation.isEmpty() || conversation != selected_) return;
-    const auto request = ++teamResultRequest_;
     const auto review = std::find_if(delegatedReviews_.cbegin(), delegatedReviews_.cend(), [&](const auto& current) {
         return current.runId == run && current.childId == child;
     });
     if (review != delegatedReviews_.cend()) {
+        ++teamResultRequest_;
         page_->showDelegatedReview(conversation, review->runId, review->childId, review->prompt,
                                   review->report, review->model, review->copied);
         return;
     }
+    openTeamResult(conversation, run, child);
+}
 
+void SessionController::openTeamResult(const QString& conversation, const QString& run, const QString& child)
+{
+    const auto request = ++teamResultRequest_;
     const auto workspace = selectedWorkspaceId_;
     const bool archived = filter_.archived;
     auto current = [this, view = page_, request, generation = refresh_] {
         return view && view == page_ && !stopping_ && historyReady_ && generation == refresh_ && request == teamResultRequest_;
     };
     lane_.post([this, conversation, run, child, workspace, archived, current](HistoryLane::Storage& db) {
-        const auto result = db ? db->teamRoleResult(conversation, run, child, archived, workspace) : std::nullopt;
-        return [this, conversation, run, child, current, result] {
+        auto owner = db ? db->teamBoardRun(conversation, run, archived, workspace) : std::nullopt;
+        using Role = ports::TeamTextRole;
+        const auto role = owner && ports::teamTextChildId(owner->identity, Role::Reviewer) == child
+            ? Role::Reviewer : Role::Summarizer;
+        if (owner && (child.isEmpty() || ports::teamTextChildId(owner->identity, role) != child)) owner.reset();
+        auto result = owner && !owner->live ? db->teamRoleResult(conversation, run, child, archived, workspace) : std::nullopt;
+        return [this, conversation, run, child, current, role, owner = std::move(owner), result = std::move(result)] {
             if (!current()) return;
-            if (!result) return page_->rejectTeamResult(conversation, run, child);
-            page_->showTeamResult(conversation, run, child, result->role, result->prompt, result->report, result->model,
-                                  result->status, result->error);
+            if (result) {
+                page_->showTeamResult(conversation, run, child, result->role, result->prompt, result->report, result->model,
+                                      result->status, result->error);
+            } else if (owner && owner->live) {
+                page_->showTeamProgress(conversation, run, child, role, owner->prompt, owner->model);
+            } else {
+                return page_->rejectTeamResult(conversation, run, child);
+            }
+            const auto selected = page_->selectedTeamResult();
+            if (selected && selected->run == run && selected->childId == child) openedTeamBoard_ = owner;
         };
     }, [this, conversation, run, child, current](const QString&) {
         if (current()) page_->rejectTeamResult(conversation, run, child);
     });
+}
+
+void SessionController::pollTeamBoard()
+{
+    const HistoryTeamBoardRun* target = nullptr;
+    if (page_ && page_->isVisible() && historyReady_ && !stopping_) {
+        const auto selected = page_->selectedTeamResult();
+        if (selected && openedTeamBoard_ && openedTeamBoard_->identity.owner.runId == selected->run &&
+            openedTeamBoard_->identity.owner.conversationId == selected_ && openedTeamBoard_->identity.owner.workspaceId == selectedWorkspaceId_)
+            target = &*openedTeamBoard_;
+        else if (!selected && activeTeamBoard_) target = &*activeTeamBoard_;
+    }
+
+    if (!target) {
+        teamBoard_.select({}, false, {});
+    } else {
+        const auto& owner = target->identity.owner;
+        teamBoard_.select(target->identity, target->live,
+            [this, conversation = owner.conversationId, run = owner.runId](const auto& snapshot) {
+                if (!page_) return;
+                QVector<ui::TeamRoleProgress> roles;
+                if (snapshot && historyReady_ && !stopping_ && selected_ == conversation) {
+                    for (const auto& role : snapshot->roles)
+                        roles.append(ui::TeamRoleProgress{role.child.childId, role.member.label, role.member.status});
+                }
+                page_->setTeamProgress(conversation, run, roles);
+            });
+    }
+    teamBoard_.poll();
 }
 
 void SessionController::cancelDirectoryCandidates()
@@ -793,6 +841,8 @@ void SessionController::load(const QString& id)
         selected_ = id;
         summaries_.setHistory(id, {}, {});
         delegatedReviews_.clear();
+        activeTeamBoard_.reset();
+        openedTeamBoard_.reset();
         turns_.clear(); transcript_.clear(); lastError_.clear(); selectedPreset_.clear(); selectedTitle_.clear(); selectedWorkspaceId_.clear(); statistics_ = {};
     }
     render();
@@ -811,11 +861,24 @@ void SessionController::load(const QString& id)
         auto workflows = !visible ? QVector<HistoryWorkflow>{} : db->workflows(id, filter.archived, active->workspaceId);
         auto delegatedReviews = !visible ? QVector<HistoryDelegatedReview>{} : db->delegatedReviews(id);
         auto teamResults = !visible ? QVector<HistoryTeamResultLink>{} : db->teamResultLinks(id, filter.archived, active->workspaceId);
+        std::optional<HistoryTeamBoardRun> activeTeam;
+        const auto runningTeam = std::find_if(turns.crbegin(), turns.crend(), [](const auto& turn) {
+            return turn.presetId == teamTextPreset && (turn.status == "running" || turn.status == "cancelling");
+        });
+        if (runningTeam != turns.crend()) {
+            activeTeam = db->teamBoardRun(id, runningTeam->runId, filter.archived, active->workspaceId);
+            if (activeTeam && activeTeam->live) {
+                for (const auto role : {ports::TeamTextRole::Reviewer, ports::TeamTextRole::Summarizer})
+                    teamResults.append({runningTeam->runId, ports::teamTextChildId(activeTeam->identity, role), role});
+            } else {
+                activeTeam.reset();
+            }
+        }
         auto transcript = projectTranscript(turns, !visible ? QVector<HistoryEvent>{} : db->eventsAfter(id, 0),
                                             delegatedReviews, teamResults);
         auto stats = !visible ? ConversationStatistics{} : db->statistics(id);
         auto summary = !visible ? std::optional<HistorySummary>{} : db->activeSummary(id);
-        return [this, generation, conversations, catalog, turns, delegatedReviews, transcript, stats, summary, goal, planReview, questions, workflows, id,
+        return [this, generation, conversations, catalog, turns, delegatedReviews, activeTeam, transcript, stats, summary, goal, planReview, questions, workflows, id,
                 workspaces, visible, active] {
             if (stopping_ || generation != refresh_) return;
             workspaces_ = workspaces;
@@ -827,6 +890,7 @@ void SessionController::load(const QString& id)
                 if (reconciled.reconcile(*catalog)) saveCatalogOrder(std::move(reconciled));
             }
             delegatedReviews_ = delegatedReviews;
+            activeTeamBoard_ = activeTeam;
             statistics_ = stats;
             const auto unpublished = [](const HistoryTurn& turn) {
                 return (turn.presetId == reviewedPlanPreset && turn.status == "completed" && turn.text.isEmpty()) ||
@@ -848,6 +912,11 @@ void SessionController::load(const QString& id)
                 run->stop.requestCancel();
             goalAgent_.selectRecord(goal);
             render();
+            if (page_) {
+                const auto selected = page_->selectedTeamResult();
+                if (selected && !selected->saved && (!activeTeam || selected->run != activeTeam->identity.owner.runId))
+                    openTeamResult(id, selected->run, selected->childId);
+            }
             if (jump_ && jump_->conversation == id && page_) {
                 const auto hit = *jump_;
                 jump_.reset();
@@ -2095,6 +2164,7 @@ void SessionController::poll()
     if (agent_ && agentLifetime_.isCancellationRequested()) detachAgent();
     goalAgent_.poll();
     workflows_.pollExpiry();
+    pollTeamBoard();
     for (const auto& run : admitting_.values()) pollCompaction(run);
     for (const auto& run : runs_.values()) {
         if (run->scheduledExpiry && !scheduledWorkflowCurrent(*run)) run->stop.requestCancel();
@@ -2103,7 +2173,7 @@ void SessionController::poll()
         if (run->review && run->stop.token().isCancellationRequested()) run->review->stop.requestCancel();
         if (!run->settling && run->pending && run->pending->isReady()) finish(run);
     }
-    if (stopping_ && !closingLane_ && runs_.isEmpty() && admitting_.isEmpty() && !files_.busy() && !fileSearch_.busy() && !fileMedia_.busy() && !reminders_.busy() && !summaries_.busy() && !goalAgent_.busy() && !planReviews_.busy() && !userQuestions_.busy() && !workflows_.busy() && !teamText_.busy() && !schedules_.busy()) {
+    if (stopping_ && !closingLane_ && runs_.isEmpty() && admitting_.isEmpty() && !files_.busy() && !fileSearch_.busy() && !fileMedia_.busy() && !reminders_.busy() && !summaries_.busy() && !goalAgent_.busy() && !planReviews_.busy() && !userQuestions_.busy() && !workflows_.busy() && !teamText_.busy() && !teamBoard_.busy() && !schedules_.busy()) {
         closingLane_ = true;
         model_->shutdown().thenOn(scheduler_, [this](const pr::Result<void>& modelResult) {
             if (!modelResult.hasValue()) { stopped_.reject(modelResult.error()); return; }
@@ -2127,6 +2197,8 @@ ports::Task SessionController::stop()
     userQuestions_.detach();
     workflows_.detach();
     teamText_.detach();
+    teamBoard_.select({}, false, {});
+    teamBoard_.detach();
     reminders_.stop();
     schedules_.stop();
     if (page_) {

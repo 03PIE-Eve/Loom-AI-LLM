@@ -5,6 +5,7 @@
 #include "user_question_connection.hpp"
 #include "workflow_template_connection.hpp"
 #include "team_text_connection.hpp"
+#include "team_text_board_connection.hpp"
 #include "workspace_files_connection.hpp"
 #include "workspace_browser_connection.hpp"
 #include "workspace_review_connection.hpp"
@@ -48,6 +49,7 @@ public:
     UserQuestionConnection& userQuestions() { return userQuestions_; }
     WorkflowTemplateConnection& workflows() { return workflows_; }
     TeamTextConnection& teamText() { return teamText_; }
+    TeamTextBoardConnection& teamBoard() { return teamBoard_; }
     WorkspaceSearchConnection& fileSearch() { return fileSearch_; }
     std::shared_ptr<ModelDispatch> model() const { return model_; }
     std::shared_ptr<PresetConnection> presets() const { return presets_; }
@@ -82,6 +84,8 @@ private:
     void openWorkspaceReadArtifact(const QString& conversation, const QString& run);
     void resolveWorkspaceReadExcerpt(std::shared_ptr<Run>, const QString& path, bool upload);
     void openDelegatedReview(const QString& conversation, const QString& run, const QString& child);
+    void openTeamResult(const QString& conversation, const QString& run, const QString& child);
+    void pollTeamBoard();
     void openHistoryImage(const QString& conversation, const QString& run);
     bool historyImageSourceCurrent(const loom::ai::ui::HistoryImageReference&) const;
     bool historyAttachmentAdmissionCurrent(const Run&, bool checkDraft = true) const;
@@ -173,6 +177,7 @@ private:
     QVector<HistoryConversation> conversations_;
     QVector<HistoryTurn> turns_;
     QVector<HistoryDelegatedReview> delegatedReviews_;
+    std::optional<HistoryTeamBoardRun> activeTeamBoard_, openedTeamBoard_;
     QVector<loom::ai::ui::Message> transcript_;
     QHash<QString, std::shared_ptr<Run>> runs_;
     QHash<QString, std::shared_ptr<Run>> admitting_;
@@ -192,6 +197,7 @@ private:
     UserQuestionConnection userQuestions_;
     WorkflowTemplateConnection workflows_;
     TeamTextConnection teamText_;
+    TeamTextBoardConnection teamBoard_;
     std::shared_ptr<PresetConnection> presets_;
     std::shared_ptr<plugin_runtime::qt::QtScheduler> scheduler_;
     std::optional<plugin_runtime::ServiceRef<ports::AgentPort>> agent_;
