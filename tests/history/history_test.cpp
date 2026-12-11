@@ -681,6 +681,140 @@ void checkUserQuestions(const QString& directory)
                !store.answerUserQuestion(changedRoute.scope, submissionFor(changedRoute)), "Question accepted a changed model route");
     }
 }
+void checkTemplateWorkflows(const QString& directory)
+{
+    using ports::WorkflowRunIdentity;
+    using ports::WorkflowRunSnapshot;
+    using ports::WorkflowStageState;
+    using Status = ports::WorkflowStatus;
+    const QString templateId = "requirements-coverage/v1";
+    const QString extract = "extract-requirements";
+    const QString review = "review-coverage";
+    const QVector<ports::WorkflowTextField> fields{{"requirements", QStringLiteral("验收项只驻留在私有工作流")},
+                                                   {"proposal", QStringLiteral("方案只驻留在私有工作流")}};
+    const QByteArray extractionDigest(64, 'a');
+    const QByteArray reviewDigest(64, 'b');
+    const QJsonObject response{{"requirements", QJsonArray{QJsonObject{{"criterion", "Title"}, {"quote", "original"}}}}};
+    const QJsonObject reviewed{{"coverage", QJsonArray{QJsonObject{{"id", "R1"}, {"status", "covered"}}}}};
+    const ModelUsage usage{{10, 2, 12}, 1, 1};
+    const QVector<WorkflowStageState> done{{extract, "Extract", Status::Completed, {}},
+        {review, "Review", Status::Completed, {}}, {"publish-report", "Publish", Status::Completed, {}}};
+    HistorySubmission input{{}, "workflow-1", "Acceptance review", "replay", "fixed", "local:replay", {}, "agent", "workflow-template"};
+    WorkflowRunIdentity identity;
+    QString alternate;
+    {
+        HistoryStore store(directory);
+        input.workspaceId = store.createWorkspace("original");
+        alternate = store.createWorkspace("alternate");
+        const auto started = store.startWorkflow(input, templateId, fields);
+        verify(started && ports::validWorkflowRequest(started->request) && started->snapshot.status == Status::Pending,
+               "Workflow admission did not pin the exact field and model route");
+        identity = started->request.identity;
+        verify(store.conversation(identity.owner.conversationId)->preferredPreset.isEmpty(),
+               "Launching a template changed the ordinary composer preset");
+        const auto replay = store.startWorkflow(input, templateId, fields);
+        verify(replay && replay->admission.replayed && replay->admission.runId == identity.owner.runId,
+               "Exact repeated command created a duplicate workflow");
+        auto changed = fields;
+        changed[0].text += " altered";
+        expectFailure([&] { store.startWorkflow(input, templateId, changed); });
+        input.conversationId = identity.owner.conversationId;
+        const auto publicTurn = store.turns(input.conversationId).first();
+        verify(publicTurn.prompt == input.prompt && publicTurn.text.isEmpty() && store.searchMessages(fields.first().text).isEmpty(),
+               "Workflow inputs leaked into public history or search");
+        verify(!store.workflowHasAttempts(identity) && !store.workflowExtraction(identity), "Inspection issued a model receipt");
+        auto running = done;
+        running[1].status = Status::Running;
+        running[2].status = Status::Pending;
+        verify(store.saveWorkflowSnapshot({identity, Status::Running, running, {}}), "Running snapshot was not admitted");
+        const auto first = store.reserveWorkflowStage(identity, extract, 2, extractionDigest);
+        verify(first && !first->cached && !store.reserveWorkflowStage(identity, extract, 2, extractionDigest) &&
+               !store.reserveWorkflowStage(identity, extract, 3, extractionDigest),
+               "Model call reservation was not at most once per attempt");
+        verify(!store.finishWorkflowStage(identity, extract, 2, reviewDigest, response, usage) &&
+               store.finishWorkflowStage(identity, extract, 2, extractionDigest, response, usage),
+               "Workflow stage request proof was not checked");
+        verify(store.workflowExtraction(identity) == std::optional<QJsonObject>{response}, "Exact extraction was not saved");
+        verify(store.reserveWorkflowStage(identity, review, 4, reviewDigest).has_value(), "Review was not reserved");
+    }
+    {
+        HistoryStore store(directory);
+        const auto records = store.workflows(input.conversationId, false, input.workspaceId);
+        verify(records.size() == 1 && records.first().snapshot.status == Status::Interrupted &&
+               records.first().snapshot.stages.at(0).status == Status::Completed &&
+               records.first().snapshot.stages.at(1).status == Status::Interrupted && store.workflowHasAttempts(identity),
+               "Cold restart failed to preserve stage progress and interrupt the active run");
+        verify(store.workflows(input.conversationId, false, alternate).isEmpty(), "Workflow private request crossed workspaces");
+        auto wrong = identity;
+        wrong.modelBindingSha256 = reviewDigest;
+        verify(!store.claimWorkflow(wrong) && !store.workflowExtraction(wrong), "Changed model authority was accepted");
+        verify(!store.saveWorkflowSnapshot({identity, Status::Completed, done, "public report"}),
+               "Ordinary callback adopted an interrupted terminal result without explicit inspect");
+        verify(store.claimWorkflow(identity).has_value() && !store.claimWorkflow(identity), "Resume claim was reusable");
+        verify(!store.finishWorkflowStage(identity, review, 4, reviewDigest, reviewed, usage),
+               "Old in-flight stage finished across an interruption");
+        const auto reused = store.reserveWorkflowStage(identity, extract, 7, extractionDigest);
+        verify(reused && reused->cached == std::optional<QJsonObject>{response} &&
+               !store.finishWorkflowStage(identity, extract, 7, extractionDigest, response, usage) &&
+               !store.reserveWorkflowStage(identity, extract, 8, reviewDigest), "Cache was replaced or billed twice");
+        const auto pending = store.reserveWorkflowStage(identity, review, 8, reviewDigest);
+        verify(pending && !pending->cached && store.finishWorkflowStage(identity, review, 8, reviewDigest, reviewed, usage),
+               "A deliberate new attempt failed to settle");
+        verify(store.saveWorkflowSnapshot({identity, Status::Interrupted, done, {}}), "Terminal-gap fixture failed to persist");
+    }
+    {
+        HistoryStore store(directory);
+        auto direct = input;
+        direct.mode = "direct";
+        direct.presetId.clear();
+        direct.requestKey = "workflow-neighbor";
+        direct.prompt = "Independent work";
+        const auto other = store.submit(direct);
+        verify(!store.claimWorkflow(identity), "Workflow resume overlapped another active run");
+        verify(store.saveWorkflowSnapshot({identity, Status::Completed, done, "public report"}, true),
+               "A scoped terminal inspect could not adopt the existing result");
+        verify(store.finish(other.runId, other.attemptId, HistoryOutcome::Completed, "independent result"), "Neighbor failed");
+        const auto turns = store.turns(input.conversationId, HistoryTurnScope::OrdinaryContext);
+        const auto stats = store.statistics(input.conversationId);
+        verify(turns.size() == 1 && turns.first().text == "independent result" && stats.usage.completedCalls == 2 &&
+               stats.usage.totalTokens == 24, "Report entered ordinary context or cached stages inflated model usage");
+        store.setPreferredPreset(input.conversationId, "materials");
+        const auto branch = store.branchFrom(identity.owner.runId);
+        verify(store.turns(branch).size() == 1 && store.turns(branch).first().text == "public report" &&
+               store.workflows(branch, false, input.workspaceId).isEmpty() && store.conversation(branch)->preferredPreset == "materials",
+               "Fork lost its public report or inherited a workflow-only route");
+
+        input.requestKey = "cancel-workflow";
+        const auto cancellable = store.startWorkflow(input, templateId, fields);
+        verify(cancellable.has_value(), "Cancel fixture could not start");
+        const auto& cancelIdentity = cancellable->request.identity;
+        verify(store.cancelWorkflow(cancelIdentity) && store.cancelWorkflow(cancelIdentity) &&
+               !store.reserveWorkflowStage(cancelIdentity, extract, 1, extractionDigest), "Cancelled workflow remained actionable");
+        input.requestKey = "move-workflow";
+        const auto moving = store.startWorkflow(input, templateId, fields);
+        verify(moving.has_value(), "Move fixture could not start");
+        const auto& moved = moving->request.identity;
+        store.moveConversation(input.conversationId, alternate);
+        verify(store.workflows(input.conversationId, false, alternate).isEmpty(), "Moved workflow inputs were exposed");
+        store.moveConversation(input.conversationId, input.workspaceId);
+        const auto visible = store.workflows(input.conversationId, false, input.workspaceId);
+        verify(!visible.isEmpty() && visible.front().revoked && visible.front().snapshot.status == Status::Interrupted &&
+               !store.claimWorkflow(moved) && !store.cancelWorkflow(moved), "Move away and back renewed revoked authority");
+
+        input.requestKey = "archive-workflow";
+        const auto archivedWorkflow = store.startWorkflow(input, templateId, fields);
+        verify(archivedWorkflow.has_value(), "Archive fixture could not start");
+        const auto& archived = archivedWorkflow->request.identity;
+        verify(store.saveWorkflowSnapshot({archived, Status::Interrupted, {}, {}}), "Archive fixture could not interrupt");
+        store.setArchived(input.conversationId, true);
+        const auto archiveView = store.workflows(input.conversationId, true, input.workspaceId);
+        verify(!archiveView.isEmpty() && archiveView.front().revoked &&
+               archiveView.front().snapshot.status == Status::Interrupted, "Archive left active authority running");
+        store.setArchived(input.conversationId, false);
+        verify(!store.claimWorkflow(archived) && !store.saveWorkflowSnapshot({archived, Status::Completed, done, "stale report"}, true),
+               "Restoring the conversation renewed revoked authority");
+    }
+}
 } // namespace
 
 int main(int argc, char** argv)
@@ -698,8 +832,10 @@ int main(int argc, char** argv)
         QTemporaryDir images;
         QTemporaryDir legacyDiagnostics;
         QTemporaryDir userQuestions;
+        QTemporaryDir templateWorkflows;
         verify(history.isValid() && crash.isValid() && images.isValid() && legacyDiagnostics.isValid(), "Could not create test directories");
         verify(userQuestions.isValid(), "Could not create question history directory");
+        verify(templateWorkflows.isValid(), "Could not create workflow history directory");
         checkHistory(history.path());
         checkUsage(history.path());
         checkDiagnostics(history.path());
@@ -708,6 +844,7 @@ int main(int argc, char** argv)
         checkCrashRecovery(crash.path());
         checkImages(images.path());
         checkUserQuestions(userQuestions.path());
+        checkTemplateWorkflows(templateWorkflows.path());
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         return 1;

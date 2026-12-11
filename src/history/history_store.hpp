@@ -6,6 +6,7 @@
 #include <loom_ai/scheduled_workflow.hpp>
 #include <loom_ai/scheduled_workflow_calendar.hpp>
 #include <loom_ai/user_question.hpp>
+#include <loom_ai/workflow_template.hpp>
 #include <loom_ai/workspace_read_artifact.hpp>
 #include <loom_ai/workspace_search_artifact.hpp>
 
@@ -125,6 +126,18 @@ struct HistoryUserQuestion {
     QJsonArray baseline;
     QVector<HistoryUserQuestionExchange> exchanges;
     HistoryUserQuestionState state = HistoryUserQuestionState::Running;
+};
+
+struct HistoryWorkflow {
+    HistoryAdmission admission;
+    ports::WorkflowRunRequest request;
+    ports::WorkflowRunSnapshot snapshot;
+    QString provider, model, endpoint;
+    bool revoked = false;
+};
+
+struct HistoryWorkflowStageAdmission {
+    std::optional<QJsonObject> cached;
 };
 
 struct HistoryTurn {
@@ -353,6 +366,17 @@ public:
     std::optional<HistoryUserQuestion> claimUserQuestion(const ports::UserQuestionScope&, const QByteArray& batchDigest);
     bool cancelUserQuestion(const ports::UserQuestionScope&, const QByteArray& batchDigest);
     bool finishUserQuestion(const ports::UserQuestionScope&, HistoryOutcome, const QString& text, const ModelUsage&);
+    std::optional<HistoryWorkflow> startWorkflow(HistorySubmission, QString templateId, QVector<ports::WorkflowTextField>);
+    QVector<HistoryWorkflow> workflows(const QString& conversation, bool archived, const QString& actualWorkspace) const;
+    std::optional<HistoryWorkflow> claimWorkflow(const ports::WorkflowRunIdentity&);
+    bool saveWorkflowSnapshot(const ports::WorkflowRunSnapshot&, bool inspectedTerminal = false);
+    bool cancelWorkflow(const ports::WorkflowRunIdentity&);
+    std::optional<QJsonObject> workflowExtraction(const ports::WorkflowRunIdentity&) const;
+    bool workflowHasAttempts(const ports::WorkflowRunIdentity&) const;
+    std::optional<HistoryWorkflowStageAdmission> reserveWorkflowStage(
+        const ports::WorkflowRunIdentity&, const QString& stageId, int attempt, const QByteArray& payloadDigest);
+    bool finishWorkflowStage(const ports::WorkflowRunIdentity&, const QString& stageId, int attempt,
+                             const QByteArray& payloadDigest, QJsonObject, const ModelUsage&);
     std::optional<HistorySummary> activeSummary(const QString& conversationId) const;
     void applySummary(const HistorySummary& summary);
     void restoreFullHistory(const QString& conversationId);

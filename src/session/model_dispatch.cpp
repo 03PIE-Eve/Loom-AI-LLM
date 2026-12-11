@@ -1005,6 +1005,35 @@ ports::Task ModelDispatch::generateConversationTitle(const ModelConfig& config, 
     return task;
 }
 
+ports::Task ModelDispatch::generateWorkflowStage(QString runId, ModelRequest request, pr::CancellationToken stop,
+                                                 std::shared_ptr<QJsonObject> output)
+{
+    if (thread() != QThread::currentThread())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "Workflow generation requires the owner's thread"));
+    if (state_->closing || stop.isCancellationRequested())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Workflow model request cancelled"));
+    if (runId.isEmpty() || !output || workflowStageDigest(request).isEmpty())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Workflow stage request is invalid"));
+    if (state_->runs.contains(runId))
+        return pr::failedTask(pr::makeError(pr::ErrorCode::ConfigConflict, "Workflow model Run already has an admission"));
+
+    auto admission = std::make_shared<Admission>();
+    admission->baseline.output = ModelOutput::WorkflowStage;
+    auto call = std::make_shared<Call>();
+    call->ownerStop = std::move(stop);
+    call->finalizeResult = [request, output = std::move(output)](const ModelResult& result) {
+        const auto decoded = decodeWorkflowStageReply(request, result);
+        if (!decoded)
+            return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::AbiProtocol, "Invalid workflow stage model reply"));
+        *output = *decoded;
+        return pr::Result<void>::success();
+    };
+    state_->runs.insert(runId, admission);
+    auto task = state_->start(admission, call, std::move(request));
+    if (!admission->call) state_->runs.remove(runId);
+    return task;
+}
+
 ModelUsage ModelDispatch::usage(const QString& id) const
 {
     const auto a = state_->runs.value(id);
@@ -1227,7 +1256,8 @@ ports::Task ModelDispatch::send(ports::ModelStep step, ports::Delta delta, std::
     if (thread() != QThread::currentThread())
         return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "Model call requires the owning thread"));
     auto a = state_->runs.value(step.runId);
-    if (!a || a->goal || a->userQuestion || a->baseline.output == ModelOutput::ReminderProposal || a->released || state_->closing || (!output && !plan) ||
+    if (!a || a->goal || a->userQuestion || a->baseline.output == ModelOutput::ReminderProposal ||
+        a->baseline.output == ModelOutput::WorkflowStage || a->released || state_->closing || (!output && !plan) ||
         a->preset == "material-workflow" || usesOnlyCurrentText(a->preset) ||
         (a->preset == "plan" || a->preset == "plan-review") != static_cast<bool>(plan))
         return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Model Run is not admitted"));

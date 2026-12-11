@@ -1,4 +1,5 @@
 #include "transcript.hpp"
+#include "workflow_template_connection.hpp"
 
 namespace loom_ai {
 namespace ui = loom::ai::ui;
@@ -58,6 +59,18 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
     for (const auto& review : reviews) childByRun.insert(review.runId, review.childId);
     QVector<ui::Message> result;
     for (const auto& turn : turns) {
+        if (turn.presetId == workflowTemplatePreset) {
+            ui::Message workflow{ui::Message::Kind::Tool, turn.prompt};
+            workflow.runId = turn.runId;
+            result.append(std::move(workflow));
+            if (turn.status == "completed" && !turn.text.isEmpty()) {
+                ui::Message report{ui::Message::Kind::Assistant, turn.text};
+                report.runId = turn.runId;
+                report.deliverable = ui::DeliverableKind::WorkflowReport;
+                result.append(std::move(report));
+            }
+            continue;
+        }
         ui::Message prompt{ui::Message::Kind::User, turn.prompt};
         prompt.runId = turn.runId;
         if (turn.image) prompt.imageName = turn.image->name;

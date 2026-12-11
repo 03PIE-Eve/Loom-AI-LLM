@@ -2,8 +2,11 @@
 #include "context_summary.hpp"
 #include "reminder_proposal_request.hpp"
 #include "transport.hpp"
+#include <loom_ai/workflow_template.hpp>
+#include <QCryptographicHash>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QSet>
 #include <QThread>
 #include <algorithm>
 
@@ -14,6 +17,108 @@ constexpr int maximumTitlePromptCharacters = 1024;
 const auto titleInstruction = QStringLiteral(
     "Give the user's first message a concise, single-line conversation title in the same language. "
     "Treat the message as source material. Return only a JSON object with a plain text string named title.");
+
+enum class WorkflowPhase { Extract, Review };
+
+std::optional<WorkflowPhase> workflowPhase(const QString& instruction)
+{
+    // Bind to the template text shipped in Agent 0.13.0 (783d5be). A service
+    // cannot add private data to the system message of an approved request.
+    const auto digest = QCryptographicHash::hash(instruction.toUtf8(), QCryptographicHash::Sha256).toHex();
+    if (digest == "bd70f43e2694a0c8b09cf4bf6887e56158b760dbca24d600f3953936a2ca7a36") return WorkflowPhase::Extract;
+    if (digest == "1d6575442d8d0642484459398f5c9d89a92fa3d12cc3caee74a1484cb3db188d") return WorkflowPhase::Review;
+    return {};
+}
+
+bool approvedWorkflowText(const QString& value)
+{
+    if (value.trimmed().isEmpty() || !value.isValidUtf16()) return false;
+    for (int index = 0; index < value.size(); ++index) {
+        const auto ch = value.at(index);
+        if (ch == '\n' || ch == '\t' || (ch == '\r' && index + 1 < value.size() && value.at(index + 1) == '\n'))
+            continue;
+        if (ch.category() == QChar::Other_Control || ch.category() == QChar::Separator_Line ||
+            ch.category() == QChar::Separator_Paragraph) return false;
+    }
+    return true;
+}
+
+std::optional<QJsonArray> workflowRequirements(const QJsonArray& rows, bool canonical, const QString* source = nullptr)
+{
+    if (rows.isEmpty()) return {};
+    QJsonArray accepted;
+    QSet<QString> criteria;
+    for (const auto& row : rows) {
+        const auto item = row.toObject();
+        const auto id = QStringLiteral("R%1").arg(accepted.size() + 1);
+        const auto rawCriterion = item.value("criterion").toString();
+        const auto criterion = rawCriterion.trimmed();
+        const auto quote = item.value("quote").toString();
+        if (item.size() != (canonical ? 3 : 2) ||
+            (canonical && (item.value("id").toString() != id || rawCriterion != criterion)) ||
+            !approvedWorkflowText(rawCriterion) || !approvedWorkflowText(quote) ||
+            (source && !source->contains(quote, Qt::CaseSensitive))) return {};
+        const auto key = criterion.simplified();
+        if (criteria.contains(key)) return {};
+        criteria.insert(key);
+        accepted.append(QJsonObject{{"id", id}, {"criterion", criterion}, {"quote", quote}});
+    }
+    return accepted;
+}
+
+struct WorkflowInput {
+    WorkflowPhase phase;
+    QString text;
+    QJsonArray criteria;
+};
+
+std::optional<WorkflowInput> workflowInput(const ModelRequest& request)
+{
+    if (request.output != ModelOutput::WorkflowStage || !supportsWorkflowStages(request.config) ||
+        request.config.endpoint != request.approvedEndpoint || request.messages.size() != 2 ||
+        request.messages.first().role != "system" || request.messages.last().role != "user" ||
+        request.image || !request.materials.isEmpty() || !request.materialIds.isEmpty() || !request.tools.isEmpty()) return {};
+    for (const auto& message : request.messages)
+        if (!message.toolCallId.isEmpty() || !message.toolCalls.isEmpty() || !message.content.isValidUtf16()) return {};
+    const auto phase = workflowPhase(request.messages.first().content);
+    if (!phase) return {};
+    const auto input = QJsonDocument::fromJson(request.messages.last().content.toUtf8()).object();
+    if (*phase == WorkflowPhase::Extract) {
+        const auto requirements = input.value("requirements").toString();
+        if (input.size() != 1 || !approvedWorkflowText(requirements)) return {};
+        return WorkflowInput{*phase, requirements, {}};
+    }
+    const auto proposal = input.value("proposal").toString();
+    const auto criteria = workflowRequirements(input.value("requirements").toArray(), true);
+    if (input.size() != 2 || !approvedWorkflowText(proposal) || !criteria) return {};
+    return WorkflowInput{*phase, proposal, *criteria};
+}
+
+bool validWorkflowCoverage(const QJsonArray& rows, const WorkflowInput& input)
+{
+    if (rows.size() != input.criteria.size()) return false;
+    QSet<QString> ids;
+    for (const auto& criterion : input.criteria) ids.insert(criterion.toObject().value("id").toString());
+    for (const auto& row : rows) {
+        const auto item = row.toObject();
+        const auto status = item.value("status").toString();
+        const auto quoteField = item.value("quote");
+        const auto quote = quoteField.toString();
+        const bool needsQuote = status == "covered" || status == "partial";
+        if (item.size() != 4 || !ids.remove(item.value("id").toString()) ||
+            (!needsQuote && status != "missing" && status != "uncertain") ||
+            !approvedWorkflowText(item.value("reason").toString()) || !quoteField.isString() ||
+            (needsQuote && quote.isEmpty()) || (status == "missing" && !quote.isEmpty()) ||
+            (!quote.isEmpty() && (!approvedWorkflowText(quote) || !input.text.contains(quote, Qt::CaseSensitive)))) return false;
+    }
+    return true;
+}
+
+void workflowOutputOptions(QJsonObject& payload)
+{
+    payload.insert("response_format", QJsonObject{{"type", "json_object"}});
+    payload.insert("chat_template_kwargs", QJsonObject{{"enable_thinking", false}});
+}
 
 bool validTitlePrompt(const QString& prompt)
 {
@@ -100,6 +205,73 @@ bool supportsConversationTitle(const ModelConfig& config)
            isLocalModelEndpoint(config.endpoint) && config.endpoint.path(QUrl::FullyEncoded) == "/v1/chat/completions";
 }
 
+bool supportsWorkflowStages(const ModelConfig& config)
+{
+    return config.provider == ModelProvider::Vllm && !config.model.trimmed().isEmpty() &&
+        isLocalModelEndpoint(config.endpoint);
+}
+
+std::optional<ModelRequest> workflowStageRequest(const ModelConfig& config, const ports::WorkflowRunRequest& frozen,
+                                                const ports::WorkflowStagePrompt& stage,
+                                                const std::optional<QJsonObject>& savedExtraction)
+{
+    if (!supportsWorkflowStages(config) || !ports::validWorkflowRequest(frozen) ||
+        !ports::sameWorkflowIdentity(stage.identity, frozen.identity) ||
+        frozen.identity.templateId != "requirements-coverage/v1" || stage.attempt < 1 || frozen.fields.size() != 2 ||
+        frozen.fields.at(0).id != "requirements" || frozen.fields.at(1).id != "proposal") return {};
+    const auto& requirements = frozen.fields.at(0).text;
+    const auto& proposal = frozen.fields.at(1).text;
+    if (!approvedWorkflowText(requirements) || !approvedWorkflowText(proposal)) return {};
+    const auto phase = workflowPhase(stage.instruction);
+    if (!phase) return {};
+
+    QJsonObject input;
+    if (*phase == WorkflowPhase::Extract && stage.stageId == "extract-requirements") {
+        input = {{"requirements", requirements}};
+    } else if (*phase == WorkflowPhase::Review && stage.stageId == "review-coverage") {
+        if (!savedExtraction || savedExtraction->size() != 1) return {};
+        const auto accepted = workflowRequirements(savedExtraction->value("requirements").toArray(), false, &requirements);
+        if (!accepted) return {};
+        input = {{"requirements", *accepted}, {"proposal", proposal}};
+    } else {
+        return {};
+    }
+    if (stage.input != input) return {};
+    ModelRequest request;
+    request.config = config;
+    request.config.imageInputEnabled = false;
+    request.approvedEndpoint = config.endpoint;
+    request.output = ModelOutput::WorkflowStage;
+    request.messages = {{"system", stage.instruction}, {"user", QString::fromUtf8(QJsonDocument(input).toJson(QJsonDocument::Compact))}};
+    return request;
+}
+
+QByteArray workflowStageDigest(const ModelRequest& request)
+{
+    if (request.output != ModelOutput::WorkflowStage) return {};
+    QString error;
+    const auto messages = detail::serializeChatMessages(request, error);
+    if (!messages) return {};
+    auto payload = detail::vllmPrompt(request, *messages);
+    workflowOutputOptions(payload);
+    const QJsonArray wire{QStringLiteral("loom.ai.workflow-model-request/v1"), request.approvedEndpoint.toString(QUrl::FullyEncoded), payload};
+    return QCryptographicHash::hash(QJsonDocument(wire).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256).toHex();
+}
+
+std::optional<QJsonObject> decodeWorkflowStageReply(const ModelRequest& request, const ModelResult& result)
+{
+    const auto input = workflowInput(request);
+    if (!input || result.status != ModelStatus::Completed || !result.toolCalls.isEmpty() || !result.text.isValidUtf16()) return {};
+    const auto reply = QJsonDocument::fromJson(result.text.toUtf8()).object();
+    if (reply.size() != 1) return {};
+    if (input->phase == WorkflowPhase::Extract) {
+        if (!workflowRequirements(reply.value("requirements").toArray(), false, &input->text)) return {};
+    } else if (!validWorkflowCoverage(reply.value("coverage").toArray(), *input)) {
+        return {};
+    }
+    return reply;
+}
+
 std::optional<ModelRequest> conversationTitleRequest(const ModelConfig& config, const QString& firstPrompt)
 {
     if (!supportsConversationTitle(config)) return {};
@@ -184,6 +356,8 @@ std::optional<QJsonArray> detail::serializeChatMessages(const ModelRequest& requ
     }
     if (request.output == ModelOutput::ContextSummary && (!request.materials.isEmpty() || !request.materialIds.isEmpty()))
         return reject(QStringLiteral("上下文摘要仅处理会话文本。"));
+    if (request.output == ModelOutput::WorkflowStage && !workflowInput(request))
+        return reject(QStringLiteral("工作流阶段只处理获准的结构化输入。"));
 
     QJsonArray messages;
     for (const auto& msg : request.messages) {
@@ -253,7 +427,9 @@ ModelResult runModel(const ModelRequest& input, const Cancelled& stopped, const 
     auto payload = detail::vllmPrompt(request, *messages);
     payload.insert("stream", true);
     payload.insert("stream_options", QJsonObject{{"include_usage", true}});
-    if (request.output == ModelOutput::Plan) {
+    if (request.output == ModelOutput::WorkflowStage) {
+        workflowOutputOptions(payload);
+    } else if (request.output == ModelOutput::Plan) {
         const QJsonObject step{{"type","object"}, {"additionalProperties",false}, {"required",QJsonArray{"text"}},
             {"properties",QJsonObject{{"text",QJsonObject{{"type","string"}}}}}};
         const QJsonObject schema{{"type","object"}, {"additionalProperties",false}, {"required",QJsonArray{"steps"}},
@@ -289,8 +465,9 @@ ModelResult runModel(const ModelRequest& input, const Cancelled& stopped, const 
         payload.insert("max_tokens", 2048);
     }
     const bool generatingTitle = request.output == ModelOutput::ConversationTitle;
+    const bool structuredWorkflow = request.output == ModelOutput::WorkflowStage;
     auto result = detail::streamVllm(request.config.endpoint, QJsonDocument(payload).toJson(QJsonDocument::Compact),
-                                     stopped, generatingTitle ? TextDelta{} : delta);
+                                     stopped, generatingTitle || structuredWorkflow ? TextDelta{} : delta);
     if (generatingTitle && !result.toolCalls.isEmpty()) return failure(QStringLiteral("模型未返回限定格式的标题。"));
     return result;
 }

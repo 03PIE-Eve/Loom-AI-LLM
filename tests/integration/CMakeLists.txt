@@ -24,6 +24,7 @@ option(LOOM_AI_TEST_REPORT_PDF "Verify local report PDF export in an installed s
 option(LOOM_AI_TEST_DIAGNOSTIC_CODES "Verify run diagnostic codes and the installed host output archive" OFF)
 option(LOOM_AI_TEST_PLAN_REVIEW "Verify installed LLM and Agent plan review across cold starts" OFF)
 option(LOOM_AI_TEST_USER_QUESTION "Verify installed LLM and released Agent user questions across cold starts" OFF)
+option(LOOM_AI_TEST_WORKFLOW_TEMPLATE "Verify a manual workflow with the installed LLM and released Agent" OFF)
 option(LOOM_AI_TEST_DIRECTORY_REFERENCE "Verify composer directory references with installed LLM and Files packages" OFF)
 option(LOOM_AI_TEST_DELEGATED_REVIEW "Verify installed delegated-review providers and cold report recovery" OFF)
 option(LOOM_AI_TEST_SKILLS "Verify installed Wuwe skills, command activation and current-text model scope" OFF)
@@ -69,7 +70,7 @@ endforeach()
 add_executable(loom_ai_installed_test installed_ai.cpp installed_host.cpp installed_chat.cpp installed_files.cpp installed_skills.cpp installed_reminders.cpp installed_calendar.cpp installed_workspace_review.cpp installed_media.cpp installed_images.cpp installed_goals.cpp installed_workspace_search.cpp installed_workspace_query.cpp installed_read.cpp installed_auto_compaction.cpp installed_auto_title.cpp installed_indexed_history.cpp installed_session_catalog.cpp)
 target_sources(loom_ai_installed_test PRIVATE installed_session_order.cpp installed_directory_reference.cpp installed_report_pdf.cpp)
 target_sources(loom_ai_installed_test PRIVATE installed_diagnostic_codes.cpp)
-target_sources(loom_ai_installed_test PRIVATE installed_plan_review.cpp installed_user_question.cpp)
+target_sources(loom_ai_installed_test PRIVATE installed_plan_review.cpp installed_user_question.cpp installed_workflow_template.cpp)
 if(LOOM_AI_TEST_AGENT_CONTEXT)
     target_sources(loom_ai_installed_test PRIVATE installed_agent_context.cpp)
     target_compile_definitions(loom_ai_installed_test PRIVATE LOOM_AI_TEST_AGENT_CONTEXT)
@@ -111,7 +112,8 @@ if(BUILD_TESTING)
        LOOM_AI_TEST_REMINDER_MANAGEMENT OR LOOM_AI_TEST_AUTO_COMPACTION OR LOOM_AI_TEST_AUTO_TITLE OR
        LOOM_AI_TEST_INDEXED_HISTORY_SEARCH OR LOOM_AI_TEST_SESSION_CATALOG OR LOOM_AI_TEST_SESSION_ORDER OR
        LOOM_AI_TEST_DIRECTORY_REFERENCE OR LOOM_AI_TEST_AGENT_CONTEXT OR LOOM_AI_TEST_READ_ARTIFACT_REUSE OR
-       LOOM_AI_TEST_REPORT_PDF OR LOOM_AI_TEST_DIAGNOSTIC_CODES OR LOOM_AI_TEST_PLAN_REVIEW OR LOOM_AI_TEST_USER_QUESTION)
+        LOOM_AI_TEST_REPORT_PDF OR LOOM_AI_TEST_DIAGNOSTIC_CODES OR LOOM_AI_TEST_PLAN_REVIEW OR LOOM_AI_TEST_USER_QUESTION OR
+        LOOM_AI_TEST_WORKFLOW_TEMPLATE)
         find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     endif()
     if(LOOM_AI_TEST_AUTO_COMPACTION)
@@ -174,6 +176,15 @@ if(BUILD_TESTING)
             "${CMAKE_CURRENT_SOURCE_DIR}/user_question_wire.py" $<TARGET_FILE:loom_ai_installed_test>
             "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "${LOOM_AI_TEST_AGENT}" "" "" "${CMAKE_BINARY_DIR}/artifacts")
         set_tests_properties(ai.installed_user_question PROPERTIES TIMEOUT 210 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
+    endif()
+    if(LOOM_AI_TEST_WORKFLOW_TEMPLATE)
+        if(NOT EXISTS "${LOOM_AI_TEST_AGENT}")
+            message(FATAL_ERROR "Workflow template acceptance requires the released Agent package")
+        endif()
+        add_test(NAME ai.installed_workflow_template COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/workflow_template_wire.py" $<TARGET_FILE:loom_ai_installed_test>
+            "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "${LOOM_AI_TEST_AGENT}" "" "" "${CMAKE_BINARY_DIR}/artifacts")
+        set_tests_properties(ai.installed_workflow_template PROPERTIES TIMEOUT 310 ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
     endif()
     if(LOOM_AI_TEST_DIRECTORY_REFERENCE)
         if(NOT EXISTS "${LOOM_AI_TEST_FILES}")

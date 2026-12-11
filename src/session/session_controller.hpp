@@ -3,6 +3,7 @@
 #include "goal_connection.hpp"
 #include "plan_review_connection.hpp"
 #include "user_question_connection.hpp"
+#include "workflow_template_connection.hpp"
 #include "workspace_files_connection.hpp"
 #include "workspace_browser_connection.hpp"
 #include "workspace_review_connection.hpp"
@@ -44,6 +45,7 @@ public:
     GoalConnection& goalAgent() { return goalAgent_; }
     PlanReviewConnection& planReviews() { return planReviews_; }
     UserQuestionConnection& userQuestions() { return userQuestions_; }
+    WorkflowTemplateConnection& workflows() { return workflows_; }
     WorkspaceSearchConnection& fileSearch() { return fileSearch_; }
     std::shared_ptr<ModelDispatch> model() const { return model_; }
     std::shared_ptr<PresetConnection> presets() const { return presets_; }
@@ -53,6 +55,7 @@ private:
     friend class GoalConnection;
     friend class PlanReviewConnection;
     friend class UserQuestionConnection;
+    friend class WorkflowTemplateConnection;
     friend class ScheduledWorkflowConnection;
     using View = loom::ai::ui::WorkbenchView;
     using Settings = loom::ai::ui::ModelSettings;
@@ -179,6 +182,7 @@ private:
     GoalConnection goalAgent_;
     PlanReviewConnection planReviews_;
     UserQuestionConnection userQuestions_;
+    WorkflowTemplateConnection workflows_;
     std::shared_ptr<PresetConnection> presets_;
     std::shared_ptr<plugin_runtime::qt::QtScheduler> scheduler_;
     std::optional<plugin_runtime::ServiceRef<ports::AgentPort>> agent_;

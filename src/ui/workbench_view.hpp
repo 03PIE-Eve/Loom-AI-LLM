@@ -6,6 +6,7 @@
 #include "user_question_card.hpp"
 #include <loom_ai/agent_presets.hpp>
 #include <loom_ai/plan_review.hpp>
+#include <loom_ai/workflow_template.hpp>
 #include "workspace_browser.hpp"
 #include "workspace_directory_reference.hpp"
 #include "workspace_read_artifact_view.hpp"
@@ -107,7 +108,14 @@ struct PlanStep {
     bool operator==(const PlanStep& other) const { return id == other.id && text == other.text && checked == other.checked; }
 };
 
-enum class DeliverableKind { None, Plan, MaterialSummary };
+enum class DeliverableKind { None, Plan, MaterialSummary, WorkflowReport };
+
+struct WorkflowRunView {
+    loom_ai::ports::WorkflowRunSnapshot snapshot;
+    bool canResume = false;
+    bool canCancel = false;
+    bool operator==(const WorkflowRunView& other) const;
+};
 
 struct Message {
     enum class Kind { User, Assistant, Tool, System };
@@ -126,6 +134,7 @@ struct Message {
     QString delegatedReviewChildId;
     DeliverableKind deliverable = DeliverableKind::None;
     bool hasWorkspaceReadArtifact = false;
+    std::optional<WorkflowRunView> workflow;
 };
 
 struct Approval {
@@ -210,6 +219,7 @@ public:
     void setGoalState(GoalPanelState state);
     void setAgentAvailable(bool available, const QString& reason = {});
     void setPresets(const QVector<PresetChoice>& choices, const QString& selectedId);
+    void setWorkflowTemplates(const QVector<loom_ai::ports::WorkflowTemplateDefinition>& templates);
     void setApproval(const Approval& approval);
     void setPlanReview(std::optional<PlanReviewView> review);
     void setUserQuestion(std::optional<UserQuestionView> current, QVector<UserQuestionView> earlier = {});
@@ -292,6 +302,9 @@ Q_SIGNALS:
     void workspaceReadArtifactSendRequested(const QString& prompt, bool approved, const QString& submissionId);
     void workspaceReadArtifactApprovalRevoked(const QString& origin);
     void presetRequested(const QString& conversationId, const QString& presetId);
+    void workflowRequested(const QString& templateId, const QVector<loom_ai::ports::WorkflowTextField>& fields);
+    void workflowResumeRequested(const loom_ai::ports::WorkflowRunIdentity& identity);
+    void workflowCancelRequested(const loom_ai::ports::WorkflowRunIdentity& identity);
     void stopRequested();
     void modelSettingsRequested(const QString& provider, const QString& model,
                                 const QString& endpoint, const QString& apiKey, bool clearApiKey, bool imageInputEnabled,
@@ -397,6 +410,14 @@ private:
     void buildApproval(QVBoxLayout& layout);
     bool planReviewScopeCurrent() const;
     bool userQuestionScopeCurrent(const loom_ai::ports::UserQuestionScope& scope) const;
+    bool canLaunchWorkflow() const;
+    bool hasWorkflowTemplate(const QString& id) const;
+    bool workflowActionCurrent(const loom_ai::ports::WorkflowRunIdentity& identity, bool resume) const;
+    void openWorkflowTemplates();
+    void openWorkflowForm(const loom_ai::ports::WorkflowTemplateDefinition& definition);
+    void closeWorkflowForm();
+    void updateWorkflowControls();
+    void addWorkflowRun(QVBoxLayout& layout, const Message& message);
     void chooseMaterial();
     void chooseImage();
     void clearComposerAttachment(const QString& origin);
@@ -590,6 +611,21 @@ private:
     QCheckBox* upload_ = nullptr;
     QComboBox* mode_ = nullptr;
     QComboBox* preset_ = nullptr;
+    QPushButton* workflowLauncher_ = nullptr;
+    QPointer<QDialog> workflowForm_;
+    QPointer<QMenu> workflowMenu_;
+    QVector<loom_ai::ports::WorkflowTemplateDefinition> workflowTemplates_;
+    struct WorkflowDisclosure {
+        loom_ai::ports::WorkflowStatus status;
+        bool open;
+    };
+    QHash<QString, WorkflowDisclosure> workflowDisclosures_;
+    struct WorkflowControl {
+        QPointer<QPushButton> button;
+        loom_ai::ports::WorkflowRunIdentity identity;
+        bool resume;
+    };
+    QVector<WorkflowControl> workflowControls_;
     QPushButton* model_ = nullptr;
     QPushButton* send_ = nullptr;
     QPushButton* stop_ = nullptr;
