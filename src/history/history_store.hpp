@@ -178,6 +178,7 @@ struct HistoryDelegatedReview {
 };
 
 enum class HistoryOutcome { Completed, Cancelled, Failed };
+enum class HistoryTeamStop { Cancelled, Interrupted };
 enum class HistoryTurnScope { Transcript, OrdinaryContext };
 
 struct ConversationStatistics {
@@ -442,6 +443,7 @@ public:
     bool claimTeamTextRole(const ports::TeamTextChild&);
     bool settleTeamTextRole(const ports::TeamTextRoleResult&, const ModelUsage&);
     bool finishTeamText(const ports::TeamTextIdentity&, const ports::TeamTextResult&);
+    bool requestTeamTextStop(const ports::TeamTextIdentity&, HistoryTeamStop);
     bool interruptTeamText(const ports::TeamTextIdentity&);
     bool teamTextCurrent(const ports::TeamTextIdentity&) const;
     QString templateScheduleScope(bool recurring = false) const;

@@ -14,6 +14,11 @@
 #include <QTextBrowser>
 #include <QTreeWidget>
 #include <QTreeWidgetItemIterator>
+#ifdef LOOM_AI_TEST_TEAM_RETIREMENT
+#include <loom_ai/team_text.hpp>
+#include <QHash>
+#include <QTimer>
+#endif
 
 namespace {
 const auto presetId = QStringLiteral("team-text");
@@ -175,3 +180,94 @@ void exerciseInstalledTeamText(InstalledHost& host, const QString& phase, const 
         verify(false, "unknown team-text installed phase");
     }
 }
+
+#ifdef LOOM_AI_TEST_TEAM_RETIREMENT
+namespace {
+const auto lateReviewer = QStringLiteral("TEAM-LATE-REVIEWER-POISON-2601");
+const auto survivingSummary = QStringLiteral("TEAM-SUMMARY-SAVED-BEFORE-STOP-2601");
+
+const QHash<QString, QString> retirementPrompts{
+    {QStringLiteral("team-retirement-stop"), QStringLiteral("TEAM-STOP-PARTIAL-2601. The Orchard archive opens on Monday. Pat will label the boxes.")},
+    {QStringLiteral("team-retirement-agent"), QStringLiteral("TEAM-AGENT-RETIRE-2601. The Market archive opens on Tuesday. Lee will label the boxes.")},
+    {QStringLiteral("team-retirement-llm"), QStringLiteral("TEAM-LLM-RETIRE-2601. The Viaduct archive opens on Wednesday. Sam will label the boxes.")},
+};
+
+bool publishRetirementMarker(const QDir& trial, const QString& session)
+{
+    QSaveFile marker(trial.filePath(session + "-withdrawn"));
+    return marker.open(QIODevice::WriteOnly) && marker.write("withdrawn\n") == 10 && marker.commit();
+}
+
+void toggleActiveProvider(InstalledHost& host, const QDir& trial, const QString& phase)
+{
+    using namespace loom_ai::ports;
+    const bool gateway = phase == "team-retirement-llm";
+    const auto module = gateway ? QStringLiteral("org.loom.ai.llm") : QStringLiteral("org.loom.ai.agent");
+    auto available = [&] { return gateway ? host.published<TeamTextModelPort>(teamTextModelKey) : host.published<TeamTextPort>(teamTextKey); };
+    verify(available(), "the provider to be retired was not mounted");
+    bool marked = false;
+    auto signalWithdrawal = [&] {
+        if (!marked && !available()) marked = publishRetirementMarker(trial, phase);
+    };
+    // setEnabled pumps Qt events until the runtime stops. Mark withdrawal as
+    // soon as its real port disappears, even if a transport is still draining.
+    QTimer watch;
+    QObject::connect(&watch, &QTimer::timeout, &watch, signalWithdrawal);
+    watch.start(5);
+    host.setEnabled(module, false);
+    watch.stop();
+    signalWithdrawal();
+    verify(marked && !available(), "disabling the installed provider did not withdraw its team port");
+    if (gateway) verify(!host.chat(), "disabling LLM left the chat page attached to the retired gateway");
+    host.setEnabled(module, true);
+    if (gateway) host.showChat();
+    until([&] { return available() && host.published<TeamTextPort>(teamTextKey) && host.chat(); },
+          "re-enabling the installed provider did not restore both team ports");
+}
+
+QByteArray savedRetirementReport(InstalledHost& host, const QDir& evidence, const QString& session, bool reopen)
+{
+    const auto locate = qEnvironmentVariable("LOOM_AI_TEAM_RETIREMENT_LIVE") == "1" && session == "team-retirement-stop"
+        ? QStringLiteral("摘要") : survivingSummary;
+    const auto report = previewReport(host, locate, evidence.filePath(session + (reopen ? "-reopened.png" : ".png")));
+    verify(!report.contains(lateReviewer.toUtf8()) && !reportForAnswer(host, lateReviewer),
+           "a late reviewer reply reached the saved report");
+    return report;
+}
+}
+
+void exerciseInstalledTeamRetirement(InstalledHost& host, const QString& phase, const QString& root, const QString& screenshots)
+{
+    const QDir trial(root);
+    const QDir evidence(screenshots);
+    if (phase == "team-retirement-reopen") {
+        const QStringList sessions{"team-retirement-stop", "team-retirement-agent", "team-retirement-llm"};
+        for (const auto& session : sessions) {
+            selectSession(host, session);
+            const auto reopened = savedRetirementReport(host, evidence, session, true);
+            QFile original(trial.filePath(session + "-report.txt"));
+            verify(original.open(QIODevice::ReadOnly) && original.readAll() == reopened,
+                   "cold reopen changed the team report after stopping or retiring a provider");
+        }
+        return;
+    }
+    verify(retirementPrompts.contains(phase), "unknown installed team retirement phase");
+    selectSession(host, phase);
+    activateTeam(host);
+    submit(host, retirementPrompts.value(phase), true);
+    auto* stop = control<QPushButton>(host, "loomAiStop");
+    until([&] { return stop->isVisible() && QFileInfo::exists(trial.filePath(phase + "-reviewer-held")); },
+          "did not reach the held reviewer after the summary was durably saved", 70000);
+    if (phase == "team-retirement-stop") {
+        stop->click();
+        verify(publishRetirementMarker(trial, phase), "could not notify the proxy after Stop");
+    } else {
+        toggleActiveProvider(host, trial, phase);
+        selectSession(host, phase);
+    }
+    const auto report = savedRetirementReport(host, evidence, phase, false);
+    QSaveFile original(trial.filePath(phase + "-report.txt"));
+    verify(original.open(QIODevice::WriteOnly) && original.write(report) == report.size() && original.commit(),
+           "could not save the original partial team report after provider retirement");
+}
+#endif

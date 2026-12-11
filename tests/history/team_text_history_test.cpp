@@ -186,10 +186,102 @@ void checkCancellation(const QString& directory)
     CHECK(store.statistics(second.admission.conversationId).usage.completedCalls == 0);
 }
 
+void checkDurableStops(const QString& directory)
+{
+    const auto cancelled = QStringLiteral("已取消。");
+    const auto interrupted = QStringLiteral("已中断。");
+    Approved beforeAgent, retired;
+    {
+        HistoryStore store(directory);
+        const auto partial = submit(store, {}, "explicit-stop-after-summary");
+        const auto review = child(partial.identity, Role::Reviewer);
+        const auto summary = child(partial.identity, Role::Summarizer);
+        const TeamTextRoleResult existing{summary, Status::Completed, Error::None, summaryText};
+        CHECK(store.claimTeamTextRole(summary) && store.settleTeamTextRole(existing, usage));
+        CHECK(store.claimTeamTextRole(review));
+        auto foreign = partial.identity;
+        foreign.owner.workspaceId = "different-workspace";
+        foreign.modelBindingSha256 = teamTextModelBindingDigest(foreign, provider, model, endpoint);
+        CHECK(!store.requestTeamTextStop(foreign, HistoryTeamStop::Cancelled));
+        CHECK(!store.requestTeamTextStop(partial.identity, static_cast<HistoryTeamStop>(87)));
+        CHECK(store.teamTextCurrent(partial.identity));
+        CHECK(store.requestTeamTextStop(partial.identity, HistoryTeamStop::Cancelled));
+        CHECK(store.turns(partial.admission.conversationId).first().status == "cancelling");
+        CHECK(store.requestTeamTextStop(partial.identity, HistoryTeamStop::Interrupted));
+        CHECK(!store.teamTextCurrent(partial.identity) && !store.claimTeamTextRole(review));
+        CHECK(!store.settleTeamTextRole({review, Status::Completed, Error::None, reviewText}, usage));
+        const TeamTextRoleResult late{review, Status::Failed, Error::ModelFailed, {}};
+        CHECK(!store.settleTeamTextRole(late, usage));
+        CHECK(!store.settleTeamTextRole({review, Status::Cancelled, Error::None, {}}, {}));
+        CHECK(!store.finishTeamText(partial.identity, {partial.identity, {late, existing}}));
+        CHECK(store.interruptTeamText(partial.identity) && store.interruptTeamText(partial.identity));
+        CHECK(!store.requestTeamTextStop(partial.identity, HistoryTeamStop::Cancelled));
+        const auto partialTurns = store.turns(partial.admission.conversationId);
+        CHECK(partialTurns.size() == 1 && partialTurns.first().status == "completed" &&
+              partialTurns.first().text == report(cancelled, summaryText));
+        const auto keptUsage = store.statistics(partial.admission.conversationId).usage;
+        CHECK(keptUsage.completedCalls == 1 && keptUsage.reportedCalls == 1 && keptUsage.totalTokens == 18);
+        QStringList lifecycle;
+        for (const auto& event : store.eventsAfter(partial.admission.conversationId, 0))
+            if (event.kind == "cancelling" || event.kind == "model_usage" || event.kind == "completed")
+                lifecycle.push_back(event.kind);
+        CHECK(lifecycle == (QStringList{"cancelling", "model_usage", "completed"}));
+
+        const auto original = store.createWorkspace("Original");
+        const auto other = store.createWorkspace("Other");
+        const auto moving = submit(store, {}, "stop-before-workspace-move", original);
+        const auto refused = child(moving.identity, Role::Reviewer);
+        CHECK(store.claimTeamTextRole(refused));
+        CHECK(store.settleTeamTextRole({refused, Status::Failed, Error::Refused, {}}, {}));
+        CHECK(store.requestTeamTextStop(moving.identity, HistoryTeamStop::Cancelled));
+        CHECK(!store.claimTeamTextRole(child(moving.identity, Role::Summarizer)));
+        store.moveConversation(moving.admission.conversationId, other);
+        CHECK(!store.requestTeamTextStop(moving.identity, HistoryTeamStop::Interrupted));
+        CHECK(store.interruptTeamText(moving.identity));
+        const auto movedTurns = store.turns(moving.admission.conversationId);
+        CHECK(movedTurns.size() == 1 && movedTurns.first().status == "cancelled" &&
+              movedTurns.first().text == report(QStringLiteral("模型拒绝了本次请求。"), cancelled));
+
+        beforeAgent = submit(store, {}, "explicit-stop-before-agent");
+        CHECK(store.requestTeamTextStop(beforeAgent.identity, HistoryTeamStop::Cancelled));
+        CHECK(!store.claimTeamTextRole(child(beforeAgent.identity, Role::Reviewer)));
+        CHECK(!store.finishTeamText(beforeAgent.identity, {beforeAgent.identity, {
+            {child(beforeAgent.identity, Role::Reviewer), Status::Failed, Error::Unavailable, {}},
+            {child(beforeAgent.identity, Role::Summarizer), Status::Cancelled, Error::None, {}}
+        }}));
+
+        retired = submit(store, {}, "retirement-first-stop");
+        CHECK(store.claimTeamTextRole(child(retired.identity, Role::Reviewer)));
+        CHECK(store.requestTeamTextStop(retired.identity, HistoryTeamStop::Interrupted));
+        CHECK(store.requestTeamTextStop(retired.identity, HistoryTeamStop::Cancelled));
+        CHECK(store.turns(retired.admission.conversationId).first().status == "cancelling");
+    }
+    {
+        HistoryStore store(directory);
+        const auto cancelledTurns = store.turns(beforeAgent.admission.conversationId);
+        CHECK(cancelledTurns.size() == 1 && cancelledTurns.first().status == "cancelled" &&
+              cancelledTurns.first().text == report(cancelled, cancelled));
+        const auto retiredTurns = store.turns(retired.admission.conversationId);
+        CHECK(retiredTurns.size() == 1 && retiredTurns.first().status == "interrupted" &&
+              retiredTurns.first().text == report(interrupted, interrupted));
+        CHECK(store.statistics(beforeAgent.admission.conversationId).usage.completedCalls == 0 &&
+              store.statistics(retired.admission.conversationId).usage.completedCalls == 0);
+        for (const auto& admission : {beforeAgent, retired}) {
+            CHECK(!store.teamTextCurrent(admission.identity) && store.interruptTeamText(admission.identity));
+            const auto events = store.eventsAfter(admission.admission.conversationId, 0);
+            CHECK(std::count_if(events.cbegin(), events.cend(), [](const auto& event) { return event.kind == "cancelling"; }) == 1);
+            CHECK(std::count_if(events.cbegin(), events.cend(), [](const auto& event) {
+                return event.kind == "cancelled" || event.kind == "interrupted";
+            }) == 1);
+        }
+    }
+}
+
 void checkColdAndRevoked(const QString& directory)
 {
     Approved first;
     Approved vacant;
+    Approved failedBeforeExit, cancelledBeforeExit;
     {
         HistoryStore store(directory);
         first = submit(store, {}, "exit-after-role");
@@ -198,6 +290,18 @@ void checkColdAndRevoked(const QString& directory)
         const auto summary = child(first.identity, Role::Summarizer);
         CHECK(store.claimTeamTextRole(review) && store.claimTeamTextRole(summary));
         CHECK(store.settleTeamTextRole({summary, Status::Completed, Error::None, summaryText}, usage));
+
+        failedBeforeExit = submit(store, {}, "exit-after-both-failed");
+        cancelledBeforeExit = submit(store, {}, "exit-after-both-cancelled");
+        for (const auto role : {Role::Reviewer, Role::Summarizer}) {
+            const auto failed = child(failedBeforeExit.identity, role);
+            CHECK(store.claimTeamTextRole(failed));
+            CHECK(store.settleTeamTextRole({failed, Status::Failed, Error::Refused, {}}, {}));
+            CHECK(store.claimTeamTextRole(child(cancelledBeforeExit.identity, role)));
+        }
+        CHECK(store.requestCancel(cancelledBeforeExit.admission.runId));
+        for (const auto role : {Role::Reviewer, Role::Summarizer})
+            CHECK(store.settleTeamTextRole({child(cancelledBeforeExit.identity, role), Status::Cancelled, Error::None, {}}, {}));
     }
     QTemporaryDir copied;
     CHECK(copied.isValid() && QFile::copy(QDir(directory).filePath("history.sqlite3"), copied.filePath("history.sqlite3")));
@@ -207,9 +311,10 @@ void checkColdAndRevoked(const QString& directory)
               !clone.interruptTeamText(first.identity));
         denied([&] { submit(clone, {}, "exit-after-role"); });
     }
-    // An older reader has already recorded its generic startup interruption.
+    // An older history has no scoped stop table and already recorded startup interruption.
     readDatabase(directory, [](sqlite3* db) {
-        CHECK(sqlite3_exec(db, "INSERT INTO events(run,kind,text) SELECT id,'interrupted','' FROM runs WHERE status='running';"
+        CHECK(sqlite3_exec(db, "DROP TABLE team_text_stops_v1;"
+                              "INSERT INTO events(run,kind,text) SELECT id,'interrupted','' FROM runs WHERE status='running';"
                               "UPDATE runs SET status='interrupted' WHERE status='running';", nullptr, nullptr, nullptr) == SQLITE_OK);
     });
     {
@@ -219,6 +324,10 @@ void checkColdAndRevoked(const QString& directory)
         CHECK(original.size() == 1 && original.first().runId == first.admission.runId && original.first().status == "completed");
         CHECK(original.first().text == report(QStringLiteral("已中断。"), summaryText));
         CHECK(unused.size() == 1 && unused.first().status == "interrupted");
+        const auto failed = reopened.turns(failedBeforeExit.admission.conversationId);
+        const auto cancelled = reopened.turns(cancelledBeforeExit.admission.conversationId);
+        CHECK(failed.size() == 1 && failed.first().status == "failed");
+        CHECK(cancelled.size() == 1 && cancelled.first().status == "cancelled");
         CHECK(reopened.statistics(first.admission.conversationId).usage.completedCalls == 1);
         CHECK(!reopened.teamTextCurrent(first.identity) && reopened.interruptTeamText(first.identity));
         const auto oldEvents = reopened.eventsAfter(vacant.admission.conversationId, 0);
@@ -249,10 +358,11 @@ int main(int argc, char** argv)
 {
     QCoreApplication app(argc, argv);
     try {
-        QTemporaryDir approval, cancellation, cold;
-        CHECK(approval.isValid() && cancellation.isValid() && cold.isValid());
+        QTemporaryDir approval, cancellation, durableStop, cold;
+        CHECK(approval.isValid() && cancellation.isValid() && durableStop.isValid() && cold.isValid());
         checkApprovalAndSettlement(approval.path());
         checkCancellation(cancellation.path());
+        checkDurableStops(durableStop.path());
         checkColdAndRevoked(cold.path());
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());

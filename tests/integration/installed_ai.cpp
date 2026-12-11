@@ -1395,7 +1395,7 @@ void child(const QStringList& original, const QString& phase, const QString& dir
     }
     const bool liveModel = phase.startsWith("live") || phase == "workflow-retry" || phase == "workflow-template-resume" ||
                            phase == "workflow-template-schedule-create" || phase == "workflow-template-schedule-deliver" || phase == "scheduled-deliver" ||
-                           phase == "team-text-completed" ||
+                           phase == "team-text-completed" || phase.startsWith("team-retirement-") ||
                            phase.startsWith("recurring-") ||
                            phase == "run-media-preview" || phase == "image-attach";
     const auto timeout = phase == "live-agent-workspace-query" ? 415000 :
@@ -1473,6 +1473,12 @@ int main(int argc, char** argv)
                 "workflow-template-schedule-create", "workflow-template-schedule-deliver", "workflow-template-schedule-reopen"};
             const QStringList teamTextPhases{"team-text-init", "team-text-completed", "team-text-failure", "team-text-cancel",
                                              "team-text-reopen", "team-text-standalone"};
+#ifdef LOOM_AI_TEST_TEAM_RETIREMENT
+            const QStringList teamRetirementPhases{"team-retirement-init", "team-retirement-stop", "team-retirement-agent",
+                                                   "team-retirement-llm", "team-retirement-reopen"};
+#else
+            const QStringList teamRetirementPhases;
+#endif
             const QStringList directoryReferencePhases{"directory-reference-init", "directory-reference-reopen",
                                                        "directory-reference-replaced-root"};
 #ifdef LOOM_AI_TEST_AGENT_CONTEXT
@@ -1492,7 +1498,7 @@ int main(int argc, char** argv)
                 catalogPhases.contains(live) || orderPhases.contains(live) || directoryReferencePhases.contains(live) ||
                 agentContextPhases.contains(live) || imageReusePhases.contains(live) || pdfPhases.contains(live) ||
                 diagnosticPhases.contains(live) || planReviewPhases.contains(live) || userQuestionPhases.contains(live) || workflowTemplatePhases.contains(live) ||
-                teamTextPhases.contains(live) ||
+                teamTextPhases.contains(live) || teamRetirementPhases.contains(live) ||
                 artifactPhases.contains(live) || workflowPhases.contains(live) || scheduledPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
@@ -1694,8 +1700,9 @@ int main(int argc, char** argv)
                 child(arguments, "upgrade-reopen", trial.path());
                 return 0;
             }
-            if (teamTextPhases.contains(live)) {
-                const auto shared = qEnvironmentVariable("LOOM_AI_TEAM_TEXT_TRIAL");
+            if (teamTextPhases.contains(live) || teamRetirementPhases.contains(live)) {
+                const auto environment = teamRetirementPhases.contains(live) ? "LOOM_AI_TEAM_RETIREMENT_TRIAL" : "LOOM_AI_TEAM_TEXT_TRIAL";
+                const auto shared = qEnvironmentVariable(environment);
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated team text trial");
                 child(arguments, live, shared);
                 return 0;
@@ -2096,6 +2103,21 @@ int main(int argc, char** argv)
             if (phase != "team-text-init") exerciseInstalledTeamText(host, phase, root, input.evidence);
             host.close();
         }
+#ifdef LOOM_AI_TEST_TEAM_RETIREMENT
+        else if (phase.startsWith("team-retirement-")) {
+            const QDir trial(root);
+            InstalledHost host(input.runtime, trial.filePath("workspace"));
+            if (phase == "team-retirement-init") {
+                install(host, input.agentPackage, agent);
+                install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+                host.configureEntry("loom.ai.agent", {{"workflowDir", trial.filePath("agent-workflows")}});
+            }
+            host.showChat();
+            if (phase != "team-retirement-init") exerciseInstalledTeamRetirement(host, phase, root, input.evidence);
+            host.close();
+        }
+#endif
         else if (phase.startsWith("workflow-template-schedule-")) {
             const QDir trial(root);
             InstalledHost host(input.runtime, trial.filePath("workspace"));
