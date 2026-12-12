@@ -3,6 +3,7 @@
 #include <loom_ai/workspace_read_tool.hpp>
 #include <loom_ai/workspace_read_artifact.hpp>
 #include <loom_ai/workspace_search_artifact.hpp>
+#include <loom_ai/workspace_search_tool.hpp>
 #include <plugin_runtime/qt/scheduler.hpp>
 #include <QPointer>
 #include <optional>
@@ -19,16 +20,20 @@ public:
     void attach(plugin_runtime::ServiceRef<ports::WorkspaceReadToolPort>, plugin_runtime::CancellationToken);
     void attach(plugin_runtime::ServiceRef<ports::WorkspaceSearchArtifactPort>, plugin_runtime::CancellationToken);
     void attach(plugin_runtime::ServiceRef<ports::WorkspaceReadArtifactPort>, plugin_runtime::CancellationToken);
+    void attach(plugin_runtime::ServiceRef<ports::WorkspaceSearchToolPort>, plugin_runtime::CancellationToken);
     void detachQuery();
     void detachRead();
     void detachArtifact();
     void detachReadArtifact();
+    void detachTool();
     void bind(loom::ai::ui::WorkspaceBrowser* panel);
     bool available() const;
     bool queryAvailable() const;
     bool readAvailable() const;
     bool artifactAvailable() const;
     bool readArtifactAvailable() const;
+    QString literalToolGeneration() const;
+    plugin_runtime::CancellationToken toolLifetime() const { return tool_.lifetime; }
     std::optional<ports::WorkspaceSearchArtifact> openArtifact(const ports::WorkspaceSearchArtifactKey&) const;
     std::optional<QByteArray> openReadArtifact(ModelDispatch&, const ports::WorkspaceReadArtifactKey&) const;
     plugin_runtime::CancellationToken readArtifactLifetime() const { return readArtifact_.lifetime; }
@@ -56,6 +61,7 @@ private:
     Binding<ports::WorkspaceReadToolPort> read_;
     Binding<ports::WorkspaceSearchArtifactPort> artifact_;
     Binding<ports::WorkspaceReadArtifactPort> readArtifact_;
+    Binding<ports::WorkspaceSearchToolPort> tool_;
     int pending_ = 0;
 };
 }

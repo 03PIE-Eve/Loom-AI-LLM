@@ -1019,7 +1019,8 @@ void WorkbenchView::setPresets(const QVector<PresetChoice>& choices, const QStri
 {
     routingSkills_.clear();
     for (const auto& choice : choices)
-        if (loom_ai::ports::isSkillPreset(choice.id)) routingSkills_.append({choice.id, choice.label});
+        if (loom_ai::ports::isSkillPreset(choice.id) && !loom_ai::ports::isWorkspaceSearchSkillPreset(choice.id))
+            routingSkills_.append({choice.id, choice.label});
     // A session can be reopened with a different Agent version. Preserve an unavailable choice visibly.
     const bool missing = !selectedId.isEmpty() && !(choices.isEmpty() && selectedId == "materials") &&
         std::none_of(choices.cbegin(), choices.cend(), [&](const auto& p) { return p.id == selectedId; });
@@ -1226,13 +1227,15 @@ void WorkbenchView::updateControls()
     reviewScope_->setText(teamText ? tr("并行审阅和摘要，仅发送本轮输入的文字") : tr("审阅范围：仅发送本轮输入的文字。"));
     const bool skill = enhanced && loom_ai::ports::isSkillPreset(selectedPreset) && preset_->currentData(Qt::UserRole + 1).toBool();
     const bool routing = enhanced && selectedPreset == "skill-routing";
-    const bool workspaceSearch = enhanced && selectedPreset == loom_ai::ports::workspaceSearchPreset;
+    const bool workspaceSearch = enhanced && loom_ai::usesWorkspaceSearch(selectedPreset);
+    const bool searchSkill = enhanced && loom_ai::ports::isWorkspaceSearchSkillPreset(selectedPreset);
     const auto directory = selectedFileDirectory(workspaceSearchRoot_);
     workspaceSearchScope_->setVisible(workspaceSearch);
     workspaceSearchScope_->setEnabled(!running_ && !historyLoading_ && !workspaceSearchRoot_.workspaceId.isEmpty());
     workspaceSearchScope_->setItemText(1, directory.isEmpty() ? tr("请先在文件树中选定子目录") : tr("检索子目录 · %1").arg(directory));
     const bool searchReady = !workspaceSearch || (!workspaceSearchRoot_.workspaceId.isEmpty() &&
-        modelSettings_.provider == QStringLiteral("vllm") && (workspaceSearchScope_->currentIndex() == 0 || !directory.isEmpty()));
+        modelSettings_.provider == QStringLiteral("vllm") && (!searchSkill || !workspaceSearchSkillGeneration_.isEmpty()) &&
+        (workspaceSearchScope_->currentIndex() == 0 || !directory.isEmpty()));
     skillScope_->setVisible(skill || routing);
     if (routing) {
         const bool advertised = preset_->currentData(Qt::UserRole + 1).toBool() && !routingSkills_.isEmpty();
@@ -1244,7 +1247,8 @@ void WorkbenchView::updateControls()
         skillScope_->setToolTip(entries.join('\n'));
         skillScope_->setAccessibleDescription(entries.join('\n'));
     } else if (skill) {
-        skillScope_->setText(tr("技能 %1 · 仅发送本轮输入的文字").arg(preset_->currentText()));
+        skillScope_->setText(searchSkill ? tr("技能 %1 · 发送本轮文字，检索须另行批准").arg(preset_->currentText()) :
+                                          tr("技能 %1 · 仅发送本轮输入的文字").arg(preset_->currentText()));
         skillScope_->setToolTip(selectedPreset);
         skillScope_->setAccessibleDescription(selectedPreset);
     }
@@ -1308,6 +1312,7 @@ void WorkbenchView::updateControls()
     if (historyImageUse_)
         historyImageUse_->setEnabled(historyImage_ && historyImage_->reference && canUseHistoryImage(*historyImage_->reference));
     updateWorkspaceReadArtifactSelection();
+    reviewTurn_->setVisible(!searchSkill && !reviewRoot_.workspace.isEmpty());
     reviewTurn_->setEnabled(!teamText && !running_ && !historyLoading_ && !historyRequired_);
     mode_->setEnabled(agentAvailable_ && !running_ && !historyRequired_);
     preset_->setVisible(enhanced && preset_->count() > 0);
@@ -1469,9 +1474,9 @@ void WorkbenchView::setReviewScope(WorkspaceReviewScope scope)
     if (!(reviewRoot_ == scope)) reviewTurn_->setChecked(false);
     reviewRoot_ = std::move(scope);
     reviewTurn_->setToolTip(tr("在发送前和回答结束时比较目录 %1 下可读取的文本文件。差异只在本地显示。").arg(reviewRoot_.root.path));
-    reviewTurn_->setVisible(!reviewRoot_.workspace.isEmpty());
+    updateControls();
 }
-void WorkbenchView::setWorkspaceSearchScope(loom_ai::ports::WorkspaceSearchScope scope)
+void WorkbenchView::setWorkspaceSearchScope(loom_ai::ports::WorkspaceSearchScope scope, QString skillGeneration)
 {
     if (loom_ai::ports::workspaceSearchScopeDigest(workspaceSearchRoot_) != loom_ai::ports::workspaceSearchScopeDigest(scope)) {
         dismissWorkspaceSearchArtifact();
@@ -1479,6 +1484,7 @@ void WorkbenchView::setWorkspaceSearchScope(loom_ai::ports::WorkspaceSearchScope
         workspaceSearchScope_->setCurrentIndex(0);
     }
     workspaceSearchRoot_ = std::move(scope);
+    workspaceSearchSkillGeneration_ = std::move(skillGeneration);
     updateControls();
 }
 bool WorkbenchView::workspaceSearchRecordCurrent(const QString& conversation, const WorkspaceSearchRecord& record) const
@@ -1520,6 +1526,12 @@ loom_ai::ports::WorkspaceSearchScope WorkbenchView::submittedSearch(const QStrin
 {
     const auto it = submissions_.constFind(session);
     return it != submissions_.cend() && it->id == submission ? it->search : loom_ai::ports::WorkspaceSearchScope{};
+}
+
+QString WorkbenchView::submittedSearchSkillGeneration(const QString& session, const QString& submission) const
+{
+    const auto it = submissions_.constFind(session);
+    return it != submissions_.cend() && it->id == submission ? it->searchSkillGeneration : QString{};
 }
 WorkspaceReviewScope WorkbenchView::submittedReview(const QString& session, const QString& token) const
 {
@@ -1582,20 +1594,24 @@ void WorkbenchView::submit()
     const bool enhanced = agentAvailable_ && mode_->currentData().toBool();
     const bool onlyMessages = enhanced && preset_->count() && !preset_->currentData(Qt::UserRole + 2).toBool();
     const bool teamText = enhanced && preset_->currentData() == "team-text";
-    auto search = enhanced && preset_->currentData() == loom_ai::ports::workspaceSearchPreset
-        ? workspaceSearchRoot_ : loom_ai::ports::WorkspaceSearchScope{};
+    const auto selectedPreset = preset_->currentData().toString();
+    const bool searchSkill = enhanced && loom_ai::ports::isWorkspaceSearchSkillPreset(selectedPreset);
+    auto search = enhanced && loom_ai::usesWorkspaceSearch(selectedPreset) ? workspaceSearchRoot_ : loom_ai::ports::WorkspaceSearchScope{};
     if (!search.workspaceId.isEmpty() && workspaceSearchScope_->currentIndex() == 1)
         search.relativeDirectory = selectedFileDirectory(search);
     QVector<WorkspaceDirectoryReference> directories;
-    directories.reserve(draft.directories.size());
-    for (const auto& mention : draft.directories) directories.append(mention.reference);
+    if (!searchSkill) {
+        directories.reserve(draft.directories.size());
+        for (const auto& mention : draft.directories) directories.append(mention.reference);
+    }
     const bool historyAttachment = draft.historyAttachment() != HistoryAttachment::None;
     submissions_.insert(activeId_, {token, draft.revision, !historyAttachment && onlyMessages && draft.hasMaterial(),
                                     onlyMessages ? HistoryExcerpt{} : draft.excerpt, onlyMessages ? WorkspaceFileDraft{} : draft.file,
-                                    !teamText && reviewTurn_->isChecked() ? reviewRoot_ : WorkspaceReviewScope{},
+                                    !teamText && !searchSkill && reviewTurn_->isChecked() ? reviewRoot_ : WorkspaceReviewScope{},
                                     enhanced && preset_->currentData() == "skill-routing" ? routingSkills_ : QVector<loom_ai::ports::AgentPreset>{},
                                     std::move(search), historyAttachment || (!enhanced && modelSettings_.autoCompactContext && draft.hasMaterial()),
-                                    std::move(directories), draft.historyImage, draft.readArtifact, draft.historyAttachmentChosenAt});
+                                    std::move(directories), draft.historyImage, draft.readArtifact, draft.historyAttachmentChosenAt,
+                                    false, searchSkill ? workspaceSearchSkillGeneration_ : QString{}});
     updateControls();
     if (draft.readArtifact) {
         emit workspaceReadArtifactSendRequested(draft.text.trimmed(), draft.upload, token);

@@ -118,6 +118,13 @@ struct GoalControlAdmission {
     std::optional<GoalHostedSearch> search;
 };
 
+struct WorkspaceSearchSkillAdmission {
+    QString presetId, generation;
+    pr::CancellationToken activationStop;
+    bool activated = false;
+    QString finalText;
+};
+
 struct Admission {
     ModelRequest baseline;
     QString preset;
@@ -128,6 +135,7 @@ struct Admission {
     std::optional<ReminderProposal> reminderProposal;
     std::optional<qint64> reminderExplicitAt;
     std::shared_ptr<WorkspaceSearchAdmission> workspaceSearch;
+    std::optional<WorkspaceSearchSkillAdmission> workspaceSearchSkill;
     ModelDispatch::WorkflowTask workflowTask;
     std::function<bool()> skillAvailable;
     SkillRoutingAdmission routing;
@@ -304,7 +312,7 @@ bool reservedGoalSearch(const GoalHostedSearch& search, const WorkspaceSearchAct
     return reserved && goal_workspace_search_detail::sameAction(*reserved, action);
 }
 
-bool validGoalSearchProjection(const WorkspaceMatches& result, const QString& query)
+bool validLiteralSearchProjection(const WorkspaceMatches& result, const QString& query)
 {
     // The bounds mirror the Harness literal projection. The grant also verifies scope and the canonical body digest.
     return result.matches.size() <= maxWorkspaceToolMatches && result.skippedFiles >= 0 && result.skippedFiles <= 5000 &&
@@ -366,6 +374,27 @@ bool oneQueryMember(const QString& json)
     return separators == 1;
 }
 
+std::optional<QString> strictLiteralQuery(const QString& arguments)
+{
+    if (arguments.size() > 6 * 160 + 256 || !arguments.isValidUtf16() || !oneQueryMember(arguments)) return {};
+    const auto query = QJsonDocument::fromJson(arguments.toUtf8()).object();
+    if (query.size() != 1 || !query.value("query").isString()) return {};
+    const auto value = query.value("query").toString();
+    if (value.trimmed().isEmpty() || value.size() > 160 || !value.isValidUtf16() || value.contains(QChar::Null) ||
+        value.contains('\r') || value.contains('\n') || value.contains(QChar::LineSeparator) || value.contains(QChar::ParagraphSeparator)) return {};
+    return value;
+}
+
+bool validWorkspaceSearchSkillCall(const ModelResult& result)
+{
+    if (result.toolCalls.size() != 1 || !result.text.isValidUtf16() || result.text.contains(QChar::Null)) return false;
+    const auto wire = result.toolCalls.first().toObject();
+    const auto function = wire.value("function").toObject();
+    return wire.size() == 3 && wire.value("type") == "function" && goal_control_detail::validId(wire.value("id").toString()) &&
+        function.size() == 2 && function.value("name") == workspaceSearchToolName &&
+        strictLiteralQuery(function.value("arguments").toString()).has_value();
+}
+
 std::optional<GoalWorkspaceSearchStepReply> decodeGoalToolCall(const GoalControlAdmission& admission, int step, const ModelResult& result)
 {
     if (result.toolCalls.size() != 1 || result.text.size() > 6 * maxGoalText + 256 ||
@@ -377,11 +406,10 @@ std::optional<GoalWorkspaceSearchStepReply> decodeGoalToolCall(const GoalControl
     const auto id = wire.value("id").toString();
     if (wire.size() != 3 || wire.value("type") != "function" || function.size() != 2 || admission.modelCallIds.contains(id)) return {};
     if (name == workspaceSearchToolName) {
-        if (!admission.search || admission.search->accepted || arguments.size() > 6 * 160 + 256 ||
-            !arguments.isValidUtf16() || !oneQueryMember(arguments)) return {};
-        const auto query = QJsonDocument::fromJson(arguments.toUtf8()).object();
-        if (query.size() != 1 || !query.value("query").isString()) return {};
-        GoalWorkspaceSearchCall call{admission.scope, step, id, query.value("query").toString()};
+        if (!admission.search || admission.search->accepted) return {};
+        const auto query = strictLiteralQuery(arguments);
+        if (!query) return {};
+        GoalWorkspaceSearchCall call{admission.scope, step, id, *query};
         if (!validGoalWorkspaceSearchCall(admission.search->request, call)) return {};
         return call;
     }
@@ -515,8 +543,25 @@ bool agentContextRun(const Admission& a)
         a.preset != "plan" && a.preset != "plan-review" && !usesOnlyCurrentText(a.preset);
 }
 
+bool currentWorkspaceSearchSkill(const Admission& a)
+{
+    const auto& skill = a.workspaceSearchSkill;
+    return !skill || (skill->activated && !skill->activationStop.isCancellationRequested() &&
+                      a.workspaceSearch && a.workspaceSearch->current());
+}
+
+bool validWorkspaceSearchSkillStep(const Admission& a, const QVector<ToolDescription>& tools)
+{
+    if (!a.workspaceSearchSkill) return true;
+    if (!currentWorkspaceSearchSkill(a)) return false;
+    if (a.completedStep) return tools.isEmpty();
+    return tools.size() == 1 && tools.front().name == workspaceSearchToolName &&
+        tools.front().generation == a.workspaceSearchSkill->generation && tools.front().function.value("name") == workspaceSearchToolName;
+}
+
 QString makeRequest(const Admission& a, ModelStep& step, ModelRequest& request, int omittedPairs = 0)
 {
+    if (!validWorkspaceSearchSkillStep(a, step.tools)) return QStringLiteral("Workspace search skill activation or tool selection is unavailable");
     request = a.baseline;
     if (omittedPairs) request.messages.remove(historicalPairs(a.baseline.messages).first, omittedPairs * 2);
     if (a.workspaceSearch) {
@@ -553,6 +598,7 @@ QString makeRequest(const Admission& a, ModelStep& step, ModelRequest& request, 
 
 bool measuredAuthorizationCurrent(const Admission& a, const PreparedContext& prepared)
 {
+    if (!validWorkspaceSearchSkillStep(a, prepared.step.tools)) return false;
     if (a.workspaceSearch && !a.workspaceSearch->canBeginModelCall(prepared.step.tools, a.completedStep)) return false;
     // Validate receipts again without replacing the immutable request that was measured.
     ModelRequest verification = a.baseline;
@@ -619,14 +665,20 @@ struct ModelDispatch::State {
         for (const auto& tool : step.tools) call->offered.insert(tool.name);
         call->references = std::move(step.referencedMaterials);
         if (a->workspaceSearch) {
+            if (a->workspaceSearchSkill) {
+                if (!validWorkspaceSearchSkillStep(*a, step.tools))
+                    return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Workspace search skill authorization changed"));
+                call->permissionCurrent = [a] { return currentWorkspaceSearchSkill(*a); };
+                if (!a->completedStep) call->delta = {};
+            }
             if (!a->workspaceSearch->beginModelCall(step.tools, a->completedStep))
                 return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Workspace search tool or scope is not available"));
             if (!a->completedStep && offersPatterns(step))
                 a->baseline.messages.first().content = QString::fromLatin1(workspacePatternInstructions);
-            call->finalizeResult = [search = a->workspaceSearch](const ModelResult& result) {
+            call->finalizeResult = [search = a->workspaceSearch, skillSearch = a->workspaceSearchSkill && !a->completedStep](const ModelResult& result) {
                 using R = pr::Result<void>;
                 if (!search->current()) return R::failure(pr::makeError(pr::ErrorCode::OperationCancelled, "Workspace search scope changed"));
-                if (!search->validResponse(result.toolCalls) ||
+                if ((skillSearch && !validWorkspaceSearchSkillCall(result)) || !search->validResponse(result.toolCalls) ||
                     (result.toolCalls.isEmpty() && result.text.trimmed().isEmpty()))
                     return R::failure(pr::makeError(pr::ErrorCode::AbiProtocol, "Invalid workspace search model reply"));
                 return R::success();
@@ -709,6 +761,7 @@ struct ModelDispatch::State {
             }
             if (call->output) *call->output = {result.text, result.toolCalls};
             if (call->agentReply) *call->agentReply = {result.text, call->references};
+            if (a->workspaceSearchSkill && result.toolCalls.isEmpty()) a->workspaceSearchSkill->finalText = result.text;
             if (call->publishResult) call->publishResult(result, a->usage);
             if (a->goalControl) {
                 call->done.resolve();
@@ -826,7 +879,8 @@ void ModelDispatch::admit(const QString& id, ModelRequest baseline, QVector<port
                           QSet<QString> permitted, pr::CancellationToken stop, QString presetId, WorkflowTask task,
                           std::function<bool()> skillAvailable, SkillRoutingAdmission routing, bool agentContext)
 {
-    if (state_->closing || id.isEmpty() || state_->runs.contains(id) || presetId == workspaceSearchPreset) return;
+    if (state_->closing || id.isEmpty() || state_->runs.contains(id) || presetId == workspaceSearchPreset ||
+        isWorkspaceSearchSkillPreset(presetId)) return;
     auto a = std::make_shared<Admission>();
     a->baseline = std::move(baseline);
     a->preset = std::move(presetId);
@@ -907,11 +961,42 @@ bool ModelDispatch::admitWorkspaceSearch(QString id, ModelRequest baseline, Work
     return true;
 }
 
+bool ModelDispatch::admitWorkspaceSearchSkill(QString runId, QString exactPreset, QString literalGeneration, ModelRequest baseline,
+                                              WorkspaceSearchScope scope, pr::CancellationToken stop, std::function<bool()> current)
+{
+    if (!isWorkspaceSearchSkillPreset(exactPreset) || !goal_control_detail::validId(runId) ||
+        !goal_control_detail::validId(literalGeneration)) return false;
+    if (!admitWorkspaceSearch(runId, std::move(baseline), std::move(scope), std::move(stop),
+                             [current = std::move(current)] { return currentPermission(current); })) return false;
+    state_->runs.value(runId)->workspaceSearchSkill = WorkspaceSearchSkillAdmission{std::move(exactPreset), std::move(literalGeneration)};
+    return true;
+}
+
+ports::Task ModelDispatch::activate(WorkspaceSearchSkillActivation activation, pr::CancellationToken stop)
+{
+    if (thread() != QThread::currentThread())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::WrongThread, "Workspace search skill activation requires the owner's thread"));
+    const auto a = state_->runs.value(activation.runId);
+    if (!a || !a->workspaceSearchSkill || !a->workspaceSearch || a->released || state_->closing)
+        return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Workspace search skill was not admitted"));
+    auto& skill = *a->workspaceSearchSkill;
+    if (a->stop.isCancellationRequested() || stop.isCancellationRequested() || !a->workspaceSearch->current())
+        return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Workspace search skill authorization expired"));
+    if (skill.activated || a->call || a->completedStep)
+        return pr::failedTask(pr::makeError(pr::ErrorCode::ConfigConflict, "Workspace search skill activation already consumed"));
+    if (!matchesWorkspaceSearchSkillActivation(activation, activation.runId, skill.presetId, skill.generation))
+        return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Workspace search skill activation does not match the admitted Run"));
+    a->baseline.messages.first().content += QStringLiteral("\n\n") + activation.instructions;
+    skill.activationStop = std::move(stop);
+    skill.activated = true;
+    return pr::completedTask();
+}
+
 std::shared_ptr<WorkspaceSearchAdmission> ModelDispatch::workspaceSearch(const QString& runId) const
 {
     if (thread() != QThread::currentThread() || state_->closing) return nullptr;
     const auto a = state_->runs.value(runId);
-    if (!a || a->released || a->stop.isCancellationRequested() ||
+    if (!a || a->released || a->stop.isCancellationRequested() || !currentWorkspaceSearchSkill(*a) ||
         (a->goalControl && a->goalControl->search && !currentGoalSearch(*a->goalControl->search))) return nullptr;
     return a->workspaceSearch;
 }
@@ -940,6 +1025,14 @@ std::optional<WorkspaceSearchResult> ModelDispatch::workspaceSearchResult(const 
 {
     const auto search = workspaceSearch(runId);
     return search ? search->result() : std::nullopt;
+}
+
+bool ModelDispatch::matchesWorkspaceSearchSkillAnswer(const QString& runId, const AgentReply& reply) const
+{
+    const auto admission = state_->runs.value(runId);
+    if (!admission || !admission->workspaceSearchSkill || !currentWorkspaceSearchSkill(*admission)) return false;
+    const auto& text = admission->workspaceSearchSkill->finalText;
+    return !text.trimmed().isEmpty() && reply.text == text && reply.references.isEmpty();
 }
 
 std::optional<WorkspaceQuerySearchResult> ModelDispatch::workspaceQueryResult(const QString& runId) const
@@ -1002,10 +1095,12 @@ pr::Result<void> ModelDispatch::complete(const WorkspaceSearchReceipt& receipt, 
 {
     if (const auto search = workspaceSearch(receipt.action.runId)) {
         const auto a = state_->runs.value(receipt.action.runId);
+        if (a->workspaceSearchSkill && !validLiteralSearchProjection(result, receipt.action.query))
+            return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::AbiProtocol, "Invalid workspace search skill projection"));
         if (!a->goalControl) return search->complete(receipt, ticket, result);
         auto& hosted = a->goalControl->search;
         if (hosted && pendingGoalSearch(*a->goalControl) && !hosted->staged && reservedGoalSearch(*hosted, receipt.action)) {
-            if (!validGoalSearchProjection(result, receipt.action.query))
+            if (!validLiteralSearchProjection(result, receipt.action.query))
                 return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::AbiProtocol, "Invalid goal workspace search projection"));
             const auto completed = search->complete(receipt, ticket, result);
             if (completed.hasValue()) hosted->staged = receipt;
@@ -1763,7 +1858,8 @@ ports::Task ModelDispatch::measure(ModelStep step, int omittedPairs, std::shared
     if (!a || a->released || state_->closing || !agentContextRun(*a) || a->baseline.image)
         return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Agent model Run is not admitted for context measurement"));
     a->preparedContext.reset();
-    if (a->stop.isCancellationRequested() || step.cancel.isCancellationRequested() || a->contextScope.isCancellationRequested())
+    if (a->stop.isCancellationRequested() || step.cancel.isCancellationRequested() || a->contextScope.isCancellationRequested() ||
+        !currentWorkspaceSearchSkill(*a))
         return pr::failedTask(pr::makeError(pr::ErrorCode::OperationCancelled, "Agent context authorization changed"));
     if (!supportsAgentContext(a->baseline.config)) return pr::completedTask();
     if (!authorizedText(a->baseline))
@@ -1783,6 +1879,7 @@ ports::Task ModelDispatch::measure(ModelStep step, int omittedPairs, std::shared
     call->ownerStop = a->stop;
     call->stepStop = step.cancel;
     call->contextScope = a->contextScope;
+    if (a->workspaceSearchSkill) call->permissionCurrent = [a] { return currentWorkspaceSearchSkill(*a); };
     call->measurement = ContextMeasurement{std::move(output), {{}, std::move(step), std::move(request)}, {}, availableOmissions};
     return state_->start(a, call);
 }
@@ -1847,7 +1944,7 @@ ports::Task ModelDispatch::review(QString parentRunId, QString childId, pr::Canc
 ports::Task ModelDispatch::generateWithSkill(QString runId, QString presetId, QString instructions,
                                             pr::CancellationToken cancel, ports::Delta delta, std::shared_ptr<ports::AgentReply> output)
 {
-    if (!ports::matchesSkillInstructions(presetId, instructions))
+    if (isWorkspaceSearchSkillPreset(presetId) || !ports::matchesSkillInstructions(presetId, instructions))
         return pr::failedTask(pr::makeError(pr::ErrorCode::InvalidArgument, "Instructions do not match the selected skill"));
     return runCurrentText(runId, presetId, skillSystem(instructions), cancel, std::move(delta), std::move(output));
 }

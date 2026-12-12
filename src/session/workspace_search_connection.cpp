@@ -14,6 +14,15 @@ bool WorkspaceSearchConnection::readAvailable() const { return read_.available()
 bool WorkspaceSearchConnection::artifactAvailable() const { return artifact_.available(); }
 bool WorkspaceSearchConnection::readArtifactAvailable() const { return readArtifact_.available(); }
 
+QString WorkspaceSearchConnection::literalToolGeneration() const
+{
+    if (!tool_.available()) return {};
+    ports::ToolDescription description;
+    const auto access = tool_.ref->withService([&](auto& port) { description = port.describe(); });
+    return access.hasValue() && !tool_.lifetime.isCancellationRequested() && description.name == ports::workspaceSearchToolName &&
+        description.function.value("name").toString() == description.name ? description.generation : QString{};
+}
+
 std::optional<QByteArray> WorkspaceSearchConnection::openReadArtifact(ModelDispatch& owner,
     const ports::WorkspaceReadArtifactKey& key) const
 {
@@ -76,6 +85,13 @@ void WorkspaceSearchConnection::attach(pr::ServiceRef<ports::WorkspaceReadArtifa
     changed_();
 }
 
+void WorkspaceSearchConnection::attach(pr::ServiceRef<ports::WorkspaceSearchToolPort> ref, pr::CancellationToken lifetime)
+{
+    tool_.ref = std::move(ref);
+    tool_.lifetime = lifetime;
+    changed_();
+}
+
 void WorkspaceSearchConnection::detach()
 {
     literal_.cancel();
@@ -105,6 +121,12 @@ void WorkspaceSearchConnection::detachArtifact()
 void WorkspaceSearchConnection::detachReadArtifact()
 {
     readArtifact_.ref.reset();
+    changed_();
+}
+
+void WorkspaceSearchConnection::detachTool()
+{
+    tool_.ref.reset();
     changed_();
 }
 

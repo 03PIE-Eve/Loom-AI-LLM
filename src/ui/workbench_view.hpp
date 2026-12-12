@@ -285,7 +285,7 @@ public:
     void attachWorkspaceBrowser(files::WorkspaceBrowserPort&, plugin_runtime::CancellationToken);
     void detachWorkspaceBrowser();
     void setReviewScope(WorkspaceReviewScope scope);
-    void setWorkspaceSearchScope(loom_ai::ports::WorkspaceSearchScope scope);
+    void setWorkspaceSearchScope(loom_ai::ports::WorkspaceSearchScope scope, QString skillGeneration = {});
     loom_ai::ports::WorkspaceSearchScope goalWorkspaceSearchScope() const;
     void showWorkspaceSearchArtifact(const QString& conversation, const QString& metadata,
                                      const std::optional<loom_ai::ports::WorkspaceSearchArtifact>& artifact);
@@ -298,6 +298,7 @@ public:
     bool workspaceReadArtifactApprovalCurrent(const QString& origin, const QString& submissionId) const;
     void invalidateWorkspaceReadArtifactApproval(quint64 routeRevision);
     loom_ai::ports::WorkspaceSearchScope submittedSearch(const QString& session, const QString& submission) const;
+    QString submittedSearchSkillGeneration(const QString& session, const QString& submission) const;
     QVector<loom_ai::ports::AgentPreset> submittedSkills(const QString& session, const QString& submission) const;
     WorkspaceReviewScope submittedReview(const QString& originSession, const QString& submissionId) const;
     void openWorkspaceReview(const QString& metadata, std::shared_ptr<const ReviewReport> report);
@@ -561,6 +562,7 @@ private:
     QCheckBox* reviewTurn_ = nullptr;
     WorkspaceReviewScope reviewRoot_;
     loom_ai::ports::WorkspaceSearchScope workspaceSearchRoot_;
+    QString workspaceSearchSkillGeneration_;
     QComboBox* workspaceSearchScope_ = nullptr;
     QPointer<QDialog> workspaceSearchResults_;
     struct WorkspaceReadArtifactPreview {
@@ -725,6 +727,7 @@ private:
         std::optional<WorkspaceReadArtifactExcerpt> readArtifact;
         quint64 historyAttachmentChosenAt = 0;
         bool historyAttachmentApprovalRevoked = false;
+        QString searchSkillGeneration;
     };
     QHash<QString, Submitted> submissions_;
     QVector<loom_ai::ports::AgentPreset> routingSkills_;

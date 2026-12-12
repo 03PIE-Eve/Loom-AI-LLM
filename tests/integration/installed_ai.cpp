@@ -22,9 +22,11 @@
 #include "installed_workspace_search.hpp"
 #include "installed_read.hpp"
 
+#include <loom_ai/agent_presets.hpp>
 #include <loom_ai/goal_control.hpp>
 #include <loom_ai/goal_workspace_search.hpp>
 #include <loom_ai/ports.hpp>
+#include <loom_ai/workspace_search_skill.hpp>
 #include <loom_ai/workspace_read_tool.hpp>
 #include <loom_ai/workspace_search_artifact.hpp>
 #include <QApplication>
@@ -1406,7 +1408,7 @@ void child(const QStringList& original, const QString& phase, const QString& dir
          phase == "live-agent-workspace-artifact") ? 235000 : phase.startsWith("goal-") ? 155000 :
         phase == "reminder-management" ? 220000 : phase == "image-attach" || phase.startsWith("image-reuse-") ? 175000 :
         phase.startsWith("auto-compaction-") ? 210000 : phase == "auto-title-live" ? 100000 :
-        phase == "run-workspace-review" ? 145000 : (liveModel ? 105000 : 30000);
+        (phase == "run-workspace-review" || phase.startsWith("workspace-search-skill-")) ? 145000 : (liveModel ? 105000 : 30000);
     if (!process.waitForFinished(timeout)) {
         process.kill();
         process.waitForFinished();
@@ -1459,6 +1461,8 @@ int main(int argc, char** argv)
                                          "goal-control-start", "goal-control-inspect", "goal-control-resume",
                                          "goal-workspace-search-approve", "goal-workspace-search-deny", "goal-workspace-search-revoke",
                                          "goal-workspace-search-inspect", "goal-workspace-search-resume", "goal-workspace-search-move"};
+            const QStringList workspaceSkillPhases{"workspace-search-skill-approve", "workspace-search-skill-truncated", "workspace-search-skill-deny",
+                "workspace-search-skill-inspect", "workspace-search-skill-standalone", "workspace-search-skill-legacy"};
             const QStringList compactionPhases{"auto-compaction-seed", "auto-compaction-reopen", "auto-compaction-reuse",
                                                "auto-compaction-cancel", "auto-compaction-incremental"};
             const QStringList titlePhases{"auto-title-seed", "auto-title-live", "auto-title-reopen"};
@@ -1508,7 +1512,8 @@ int main(int argc, char** argv)
                 agentContextPhases.contains(live) || imageReusePhases.contains(live) || pdfPhases.contains(live) ||
                 diagnosticPhases.contains(live) || planReviewPhases.contains(live) || userQuestionPhases.contains(live) || workflowTemplatePhases.contains(live) ||
                 teamTextPhases.contains(live) || teamRetirementPhases.contains(live) ||
-                artifactPhases.contains(live) || workflowPhases.contains(live) || scheduledPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) || live == "upgrade" || live == "live-files" ||
+                artifactPhases.contains(live) || workflowPhases.contains(live) || scheduledPhases.contains(live) || reminderPhases.contains(live) || goalPhases.contains(live) ||
+                workspaceSkillPhases.contains(live) || live == "upgrade" || live == "live-files" ||
                 live == "live-file-search" || live == "live-workspace-review" || live == "live-delegation" ||
                 live == "live-skills" || live == "live-skill-routing" || live == "live-media-preview" ||
                 live == "live-agent-workspace-search" || live == "legacy-agent-workspace-search" ||
@@ -1552,6 +1557,12 @@ int main(int argc, char** argv)
             if (goalPhases.contains(live)) {
                 const auto shared = qEnvironmentVariable("LOOM_AI_GOAL_TRIAL");
                 verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated conversation goal trial");
+                child(arguments, live, shared);
+                return 0;
+            }
+            if (workspaceSkillPhases.contains(live)) {
+                const auto shared = qEnvironmentVariable("LOOM_AI_WORKSPACE_SEARCH_SKILL_TRIAL");
+                verify(QDir::isAbsolutePath(shared) && QDir(shared).exists(), "missing isolated workspace search skill trial");
                 child(arguments, live, shared);
                 return 0;
             }
@@ -1801,6 +1812,46 @@ int main(int argc, char** argv)
             } else {
                 exerciseInstalledReminders(host, root, input.evidence, phase);
             }
+            host.close();
+        }
+        else if (phase.startsWith("workspace-search-skill-")) {
+            const QDir trial(root);
+            const auto files = QStringLiteral("org.loom.ai.tool.files");
+            InstalledHost host(input.runtime, trial.filePath("workspace"));
+            if (phase == "workspace-search-skill-inspect") {
+                host.showChat();
+            } else {
+                install(host, input.llmPackage, llm);
+                host.configureHistory(prepareHistory(trial, "vllm"));
+                host.showChat();
+                waitForDirectOnly(host);
+                if (phase == "workspace-search-skill-standalone") {
+                    checkUnavailableWorkspaceSearchSkill(host, true);
+                    host.close();
+                    return 0;
+                }
+                const bool legacy = phase == "workspace-search-skill-legacy";
+                if (!legacy) seedInstalledWorkspaceSearchSkill(host, root);
+                install(host, input.harnessPackage, harness);
+                install(host, legacy ? qEnvironmentVariable("LOOM_AI_TEST_WORKSPACE_SEARCH_SKILL_PRIOR_AGENT") : input.agentPackage, agent);
+                until([&] { return host.published<ports::AgentPresetPort>(ports::agentPresetsKey); },
+                      "the installed Agent did not expose its ordinary presets");
+                if (!legacy) checkUnavailableWorkspaceSearchSkill(host, false);
+                install(host, qEnvironmentVariable("LOOM_AI_TEST_FILES_PACKAGE"), files);
+                host.configureEntry("loom.ai.harness", {{"journalDir", trial.filePath("journal")}});
+                if (legacy) {
+                    until([&] { return host.published<ports::WorkspaceSearchToolPort>(ports::workspaceSearchToolKey); },
+                          "the old Agent pairing did not have the ordinary literal search provider");
+                    checkUnavailableWorkspaceSearchSkill(host, true);
+                    host.close();
+                    return 0;
+                }
+            }
+            until([&] { return host.published<ports::AgentPresetPort>(ports::agentPresetsKey); },
+                  "the workspace review Agent preset service did not restore");
+            until([&] { return host.published<ports::WorkspaceSearchToolPort>(ports::workspaceSearchToolKey); },
+                  "the workspace review Harness literal tool did not restore");
+            exerciseInstalledWorkspaceSearchSkill(host, root, input.evidence, phase);
             host.close();
         }
         else if (phase.endsWith("-skills") || phase.endsWith("-skill-routing")) {
