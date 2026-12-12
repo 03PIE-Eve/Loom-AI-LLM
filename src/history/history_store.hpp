@@ -83,6 +83,11 @@ struct HistoryImage {
     QByteArray sha256; // Lowercase hex, calculated by the store.
 };
 
+struct HistoryWorkspaceSearchSkillSelection {
+    ports::WorkspaceSearchScope scope;
+    QString generation;
+};
+
 struct HistorySubmission {
     QString conversationId, requestKey, prompt, provider, model, endpoint;
     QVector<HistoryMaterial> materials;
@@ -92,6 +97,7 @@ struct HistorySubmission {
     bool reviewFiles = false;
     std::optional<HistoryImage> image;
     bool allowAutomaticTitle = false;
+    std::optional<HistoryWorkspaceSearchSkillSelection> workspaceSearchSkill;
 };
 
 struct HistoryAdmission {
@@ -427,6 +433,8 @@ public:
     std::optional<HistoryImage> imageForRetry(const QString& conversationId, const QString& taskId,
                                               const QString& model, const QString& endpoint) const;
     bool requestCancel(const QString& runId);
+    bool recordWorkspaceSearchSkillDecision(const HistoryAdmission&, const ports::WorkspaceSearchScope&, const QString& selectedPreset,
+                                           const QString& action, bool allow, const QString& displayedSummary);
     bool finish(const QString& runId, const QString& attemptId, HistoryOutcome outcome, const QString& text,
                 const QStringList& references = {}, const ModelUsage& usage = {}, const QString& reviewMetadata = {},
                 const QString& searchMetadata = {}, const std::optional<HistoryWorkspaceSearchReference>& artifact = {},

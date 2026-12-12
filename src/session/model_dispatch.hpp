@@ -14,6 +14,7 @@
 #include <loom_ai/action_receipts.hpp>
 #include <loom_ai/delegated_review.hpp>
 #include <loom_ai/skills.hpp>
+#include <loom_ai/workspace_search_skill.hpp>
 #include <loom_ai/planning.hpp>
 #include <loom_ai/user_question.hpp>
 #include <plugin_runtime/service.hpp>
@@ -26,7 +27,8 @@ class ModelDispatch final : public QObject, public ports::ModelPort, public port
                             public ports::DelegatedReviewPort, public ports::SkillModelPort, public ports::SkillRoutingPort,
                             public ports::GoalModelPort, public ports::ReminderProposalModelPort, public ports::WorkspaceSearchAuthorizationPort,
                             public ports::WorkspaceQueryAuthorizationPort, public ports::WorkspaceReadAuthorizationPort,
-                            public ports::WorkspaceReadArtifactAuthorizationPort, public ports::UserQuestionModelPort {
+                            public ports::WorkspaceReadArtifactAuthorizationPort, public ports::UserQuestionModelPort,
+                            public ports::WorkspaceSearchSkillModelPort {
 public:
     using Runner = std::function<ModelResult(const ModelRequest&, const Cancelled&, const TextDelta&)>;
     using Meter = std::function<std::optional<ModelTokenBudget>(const ModelRequest&, const Cancelled&)>;
@@ -76,10 +78,14 @@ public:
     bool admitWorkspaceSearch(QString runId, ModelRequest baseline, ports::WorkspaceSearchScope scope,
                               plugin_runtime::CancellationToken stop, std::function<bool()> scopeCurrent,
                               std::function<bool()> patternsCurrent = {}, std::function<bool()> readCurrent = {});
+    bool admitWorkspaceSearchSkill(QString runId, QString exactPreset, QString literalGeneration, ModelRequest baseline,
+                                   ports::WorkspaceSearchScope, plugin_runtime::CancellationToken, std::function<bool()> current);
+    ports::Task activate(ports::WorkspaceSearchSkillActivation, plugin_runtime::CancellationToken) override;
     bool approveWorkspaceSearch(const QString& runId, const QString& actionId, bool allow, bool retainOriginal = false);
     bool workspaceReadApproval(const QString& runId, const QString& actionId) const;
     QString workspaceSearchApprovalLabel(const QString& runId, const QString& actionId) const;
     std::optional<WorkspaceSearchResult> workspaceSearchResult(const QString& runId) const;
+    bool matchesWorkspaceSearchSkillAnswer(const QString& runId, const ports::AgentReply&) const;
     std::optional<WorkspaceQuerySearchResult> workspaceQueryResult(const QString& runId) const;
     std::optional<ports::WorkspaceSearchArtifactKey> workspaceSearchArtifactKey(const QString& runId) const;
     std::optional<RetainedWorkspaceRead> retainedWorkspaceRead(const QString& runId) const;

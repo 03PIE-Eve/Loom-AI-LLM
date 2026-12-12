@@ -5,7 +5,7 @@ option(LOOM_AI_TEST_AGENT_CONTEXT "Verify installed Agent context measurement an
 option(LOOM_AI_TEST_TEAM_RETIREMENT "Verify installed team cancellation and provider retirement with released Agent 0.17" OFF)
 find_package(WorkbenchHost CONFIG REQUIRED)
 find_package(PluginRuntime CONFIG REQUIRED COMPONENTS Ui)
-find_package(LoomAiContracts 1.32 CONFIG REQUIRED)
+find_package(LoomAiContracts 1.33 CONFIG REQUIRED)
 find_package(Qt5 5.15.2 EXACT CONFIG REQUIRED COMPONENTS Widgets)
 include(CTest)
 
@@ -30,6 +30,9 @@ option(LOOM_AI_TEST_WORKFLOW_TEMPLATE_SCHEDULE "Verify scheduled workflows with 
 option(LOOM_AI_TEST_DIRECTORY_REFERENCE "Verify composer directory references with installed LLM and Files packages" OFF)
 option(LOOM_AI_TEST_DELEGATED_REVIEW "Verify installed delegated-review providers and cold report recovery" OFF)
 option(LOOM_AI_TEST_SKILLS "Verify installed Wuwe skills, command activation and current-text model scope" OFF)
+option(LOOM_AI_TEST_WORKSPACE_SEARCH_SKILL "Verify installed explicit workspace review skill and legacy fallback with a synthetic model" OFF)
+option(LOOM_AI_TEST_WORKSPACE_SEARCH_SKILL_LIVE "Verify installed literal search skill against local vLLM" OFF)
+set(LOOM_AI_TEST_WORKSPACE_SEARCH_SKILL_PRIOR_AGENT "" CACHE FILEPATH "Optional published Agent package without the workspace search skill")
 option(LOOM_AI_TEST_SKILL_ROUTING "Verify live model skill selection, activation and direct responses" OFF)
 option(LOOM_AI_TEST_FILE_SEARCH "Verify file search and preview after upgrading the installed Files plugin" OFF)
 option(LOOM_AI_TEST_WORKSPACE_REVIEW "Verify opt-in local turn changes against an installed Files provider" OFF)
@@ -126,7 +129,8 @@ if(BUILD_TESTING)
         LOOM_AI_TEST_REPORT_PDF OR LOOM_AI_TEST_DIAGNOSTIC_CODES OR LOOM_AI_TEST_PLAN_REVIEW OR LOOM_AI_TEST_USER_QUESTION OR
         LOOM_AI_TEST_WORKFLOW_TEMPLATE OR LOOM_AI_TEST_TEAM_TEXT OR LOOM_AI_TEST_TEAM_RETIREMENT OR LOOM_AI_TEST_TEAM_PROGRESS OR
         LOOM_AI_TEST_TEAM_RESULTS_PRIOR_LLM OR LOOM_AI_TEST_GOAL_CONTROL OR LOOM_AI_TEST_GOAL_CONTROL_LIVE OR
-        LOOM_AI_TEST_GOAL_WORKSPACE_SEARCH OR LOOM_AI_TEST_GOAL_WORKSPACE_SEARCH_LIVE)
+        LOOM_AI_TEST_GOAL_WORKSPACE_SEARCH OR LOOM_AI_TEST_GOAL_WORKSPACE_SEARCH_LIVE OR
+        LOOM_AI_TEST_WORKSPACE_SEARCH_SKILL OR LOOM_AI_TEST_WORKSPACE_SEARCH_SKILL_LIVE)
         find_package(Python3 3.8 REQUIRED COMPONENTS Interpreter)
     endif()
     if((LOOM_AI_TEST_GOAL_CONTROL OR LOOM_AI_TEST_GOAL_CONTROL_LIVE) AND NOT EXISTS "${LOOM_AI_TEST_AGENT}")
@@ -164,6 +168,29 @@ if(BUILD_TESTING)
             $<TARGET_FILE:loom_ai_installed_test> "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "${LOOM_AI_TEST_AGENT}"
             "${LOOM_AI_TEST_HARNESS}" "" "${CMAKE_BINARY_DIR}/artifacts")
         set_tests_properties(ai.installed_goal_workspace_search_vllm PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 360)
+    endif()
+    if(LOOM_AI_TEST_WORKSPACE_SEARCH_SKILL OR LOOM_AI_TEST_WORKSPACE_SEARCH_SKILL_LIVE)
+        foreach(role IN ITEMS LLM AGENT HARNESS FILES)
+            if(NOT EXISTS "${LOOM_AI_TEST_${role}}")
+                message(FATAL_ERROR "Installed workspace search skill requires LOOM_AI_TEST_${role}")
+            endif()
+        endforeach()
+    endif()
+    if(LOOM_AI_TEST_WORKSPACE_SEARCH_SKILL)
+        if(LOOM_AI_TEST_WORKSPACE_SEARCH_SKILL_PRIOR_AGENT AND NOT EXISTS "${LOOM_AI_TEST_WORKSPACE_SEARCH_SKILL_PRIOR_AGENT}")
+            message(FATAL_ERROR "LOOM_AI_TEST_WORKSPACE_SEARCH_SKILL_PRIOR_AGENT must point to an Agent package")
+        endif()
+        add_test(NAME ai.installed_workspace_search_skill COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/workspace_search_skill_wire.py" synthetic "${LOOM_AI_TEST_FILES}"
+            "${LOOM_AI_TEST_WORKSPACE_SEARCH_SKILL_PRIOR_AGENT}" $<TARGET_FILE:loom_ai_installed_test>
+            "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "${LOOM_AI_TEST_AGENT}" "${LOOM_AI_TEST_HARNESS}" "" "${CMAKE_BINARY_DIR}/artifacts")
+        set_tests_properties(ai.installed_workspace_search_skill PROPERTIES LABELS synthetic TIMEOUT 230)
+    endif()
+    if(LOOM_AI_TEST_WORKSPACE_SEARCH_SKILL_LIVE)
+        add_test(NAME ai.installed_workspace_search_skill_vllm COMMAND "${Python3_EXECUTABLE}" -B
+            "${CMAKE_CURRENT_SOURCE_DIR}/workspace_search_skill_wire.py" live "${LOOM_AI_TEST_FILES}" "" $<TARGET_FILE:loom_ai_installed_test>
+            "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_LLM}" "${LOOM_AI_TEST_AGENT}" "${LOOM_AI_TEST_HARNESS}" "" "${CMAKE_BINARY_DIR}/artifacts")
+        set_tests_properties(ai.installed_workspace_search_skill_vllm PROPERTIES LABELS live RESOURCE_LOCK loom_ai_local_model TIMEOUT 210)
     endif()
     if(LOOM_AI_TEST_AUTO_COMPACTION)
         add_test(NAME ai.installed_auto_compaction COMMAND "${Python3_EXECUTABLE}" -B

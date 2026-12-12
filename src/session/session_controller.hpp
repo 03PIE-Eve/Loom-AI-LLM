@@ -20,6 +20,7 @@
 #include "summary_controller.hpp"
 #include "workbench_view.hpp"
 #include <plugin_runtime/qt/scheduler.hpp>
+#include <QElapsedTimer>
 #include <QPointer>
 #include <QSet>
 #include <QStringList>
@@ -188,6 +189,10 @@ private:
     WorkspaceFilesConnection files_;
     WorkspaceBrowserConnection fileBrowser_;
     WorkspaceSearchConnection fileSearch_;
+    QString observedLiteralGeneration_;
+    QStringList observedSearchPresets_;
+    QElapsedTimer searchPresetPoll_;
+    bool observeSearchPresets_ = false;
     WorkspaceMediaConnection fileMedia_;
     WorkspaceReviewConnection fileReview_;
     SummaryController summaries_;

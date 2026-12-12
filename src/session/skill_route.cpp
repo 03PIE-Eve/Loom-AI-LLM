@@ -1,4 +1,5 @@
 #include "skill_route.hpp"
+#include <loom_ai/workspace_search_skill.hpp>
 #include <QJsonDocument>
 #include <QRegularExpression>
 #include <QSet>
@@ -22,7 +23,7 @@ QVector<ports::SkillRouteChoice> routeDirectory(const QVector<ports::AgentPreset
     QVector<ports::SkillRouteChoice> result;
     QSet<QString> names;
     for (const auto& preset : presets) {
-        if (!ports::isSkillPreset(preset.id)) continue;
+        if (!ports::isSkillPreset(preset.id) || ports::isWorkspaceSearchSkillPreset(preset.id)) continue;
         const auto name = ports::skillRouteName(preset.id);
         if (name.isEmpty() || names.contains(name) || !publicLabel(preset.label) || result.size() >= ports::maxSkillRouteChoices)
             return {};

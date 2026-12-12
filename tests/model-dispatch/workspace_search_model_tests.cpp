@@ -117,6 +117,158 @@ void test()
     check(completed(model.shutdown()), "Model owner did not drain");
 }
 
+void testWorkspaceSearchSkill()
+{
+    const WorkspaceSearchScope scope{"group", {"C:/PRIVATE_ROOT", "root-id"}, "allowed"};
+    const QString instructions = QStringLiteral("发起一次正文检索。\n依据获准的节录审阅文字。");
+    const auto preset = skillPresetId(QString::fromLatin1(workspaceSearchSkillId), "1.0.0", QString(64, 'a'), instructions);
+    const WorkspaceSearchSkillActivation activation{"skill-run", preset, instructions, "generation-a"};
+    const WorkspaceSearchAction action{activation.runId, "step-1-action-1", "Wire.Skill/1", activation.toolGeneration,
+                                       QStringLiteral("  word: \"quoted\"  ")};
+    const QJsonArray calls{call(action.wireCallId, workspaceSearchToolName, R"( {"qu\u0065ry":"  word: \"quoted\"  "} )")};
+    const ToolDescription literal{workspaceSearchToolName, action.generation, {{"name", workspaceSearchToolName}}};
+    const WorkspaceMatches matches{{{"allowed/review.txt", 4, "Found  WORD: \"QUOTED\"  here", QByteArray(64, 'a')}}, 0, false};
+    const auto body = workspaceSearchToolBody(matches);
+    const QString awaiting = "Preparing the literal search.";
+    const QString answer = "Reviewed allowed/review.txt:4.";
+    std::atomic_int generations{0}, measurements{0};
+    bool current = true;
+    auto verifyPrompt = [&](const ModelRequest& request) {
+        check((request.messages.size() == 2 || request.messages.size() == 4) &&
+              request.messages.first().role == "system" && request.messages.first().content.endsWith("\n\n" + instructions) &&
+              request.messages.first().content.count(instructions) == 1 && request.messages.at(1).role == "user" &&
+              request.messages.at(1).content == "Review this phrase" && request.approvedEndpoint == defaultVllmEndpoint() &&
+              request.materials.isEmpty() && request.materialIds.isEmpty() && !request.image,
+              "Workspace search skill changed the approved prompt or included private context");
+        if (request.messages.size() == 2) {
+            check(request.tools.size() == 1, "Workspace search skill exposed another tool");
+            const auto function = request.tools.first().toObject().value("function").toObject();
+            check(function.value("name") == workspaceSearchToolName &&
+                  function.value("parameters").toObject().value("properties").toObject().keys() == QStringList{"query"},
+                  "Workspace search skill changed the literal provider schema");
+        } else {
+            const auto& assistant = request.messages.at(2);
+            const auto& tool = request.messages.at(3);
+            check(request.messages.size() == 4 && request.tools.isEmpty() && assistant.role == "assistant" &&
+                  assistant.content == awaiting && assistant.toolCalls == calls && tool.role == "tool" &&
+                  tool.toolCallId == action.wireCallId && tool.content.toUtf8() == body,
+                  "Workspace search skill changed its raw call or approved continuation");
+        }
+    };
+    ModelDispatch model([&](const ModelRequest& request, const Cancelled&, const TextDelta& delta) {
+        verifyPrompt(request);
+        if (++generations == 1) {
+            delta(awaiting);
+            return ModelResult{ModelStatus::Completed, {}, awaiting, calls};
+        }
+        delta(answer);
+        return ModelResult{ModelStatus::Completed, {}, answer, {}};
+    }, [&](const ModelRequest& request, const Cancelled&) -> std::optional<ModelTokenBudget> {
+        verifyPrompt(request);
+        ++measurements;
+        return ModelTokenBudget{20, 256};
+    }, nullptr);
+    ModelRequest baseline;
+    baseline.config = {ModelProvider::Vllm, "local", defaultVllmEndpoint()};
+    baseline.approvedEndpoint = baseline.config.endpoint;
+    baseline.messages = {{"system", "PRIVATE_SYSTEM"}, {"user", "Old prompt"}, {"assistant", "Old answer"}, {"user", "Review this phrase"}};
+    baseline.materials = {{"private.txt", "PRIVATE_CONTENT", true}};
+    const auto admit = [&](const QString& id) {
+        return model.admitWorkspaceSearchSkill(id, preset, action.generation, baseline, scope, {}, [&] { return current; });
+    };
+    const ModelStep first{action.runId, {}, {literal}, {}};
+    auto result = std::make_shared<ModelReply>();
+    auto measured = std::make_shared<AgentContextMeasurement>();
+    check(admit(action.runId) && !completed(model.generate(first, {}, result)) && !completed(model.measure(first, 0, measured)) &&
+          !completed(model.generateWithSkill(action.runId, preset, instructions, {}, {}, std::make_shared<AgentReply>())) &&
+          measurements == 0 && generations == 0, "The workspace search skill bypassed mandatory activation");
+    auto changed = activation;
+    changed.toolGeneration += "-changed";
+    check(!completed(model.activate(changed, {})), "Changed generation activated the skill");
+    changed = activation;
+    changed.presetId = skillPresetId(QString::fromLatin1(workspaceSearchSkillId), "1.0.1", QString(64, 'a'), instructions);
+    check(!completed(model.activate(changed, {})), "Changed revision activated the skill");
+    changed = activation;
+    changed.instructions += '\n';
+    check(!completed(model.activate(changed, {})) && completed(model.activate(activation, {})) &&
+          !completed(model.activate(activation, {})), "Activation accepted changed instructions, missed its valid call or replayed");
+    auto widened = first;
+    widened.tools.append(workspaceQueryToolDescription(WorkspaceQueryKind::Glob, "glob-binding"));
+    check(!completed(model.generate(widened, {}, result)) && !completed(model.measure(widened, 0, measured)), "Workspace search skill accepted an extra tool");
+    widened = first;
+    widened.tools.front().generation += "-changed";
+    check(!completed(model.generate(widened, {}, result)) && !completed(model.measure(widened, 0, measured)), "Workspace search skill accepted a changed tool generation");
+    check(completed(model.measure(first, 0, measured)) && !measured->preparedCall.isEmpty(), "Approved first step could not be measured");
+    QString streamed;
+    const auto delta = [&](const QString& text) { streamed += text; };
+    check(completed(model.generateMeasured(action.runId, measured->preparedCall, {}, delta, result)) && result->toolCalls == calls &&
+          streamed.isEmpty(), "First skill step did not yield its raw literal call or streamed an unverified preliminary response");
+
+    const auto reservation = model.prepare(action);
+    check(reservation.hasValue() && !model.checkout(action, reservation.value().id).hasValue(), "Workspace search skill bypassed per-query approval");
+    const auto& ticket = reservation.value();
+    check(model.approveWorkspaceSearch(action.runId, action.actionId, true) && model.checkout(action, ticket.id).hasValue(),
+          "Approved workspace search skill could not check out the scope");
+    const WorkspaceSearchReceipt receipt{action, ticket.scopeSha256, sha(body)};
+    auto forged = matches;
+    forged.matches.first().excerpt = "unrelated text";
+    check(!model.complete({action, ticket.scopeSha256, sha(workspaceSearchToolBody(forged))}, ticket.id, forged).hasValue() &&
+          model.complete(receipt, ticket.id, matches).hasValue(), "Unmatched search excerpts were accepted or exact receipt failed");
+
+    const auto continuation = [&](const QString& content) {
+        return QJsonArray{QJsonObject{{"role", "assistant"}, {"content", awaiting}, {"tool_calls", calls}},
+                          QJsonObject{{"role", "tool"}, {"tool_call_id", action.wireCallId}, {"content", content}}};
+    };
+    check(!completed(model.measure({action.runId, continuation(QString::fromUtf8(body) + ' '), {}, {}}, 0, measured)) &&
+          !completed(model.measure({action.runId, continuation(QString::fromUtf8(body)), {literal}, {}}, 0, measured)),
+          "Workspace search skill measured a forged body or allowed a second literal search");
+    check(completed(model.measure({action.runId, continuation(QString::fromUtf8(body)), {}, {}}, 0, measured)) &&
+          completed(model.generateMeasured(action.runId, measured->preparedCall, {}, delta, result)) &&
+          result->text == answer && streamed == answer && model.workspaceSearchResult(action.runId) &&
+          generations == 2 && measurements == 2, "Approved search result did not settle once through the skill");
+    current = false;
+    check(!model.workspaceSearchResult(action.runId), "Revoked skill scope retained a usable result");
+
+    current = true;
+    auto retired = activation;
+    retired.runId = "retired-skill";
+    plugin_runtime::CancellationSource stop;
+    check(admit(retired.runId) && completed(model.activate(retired, stop.token())) &&
+          completed(model.measure({retired.runId, {}, {literal}, {}}, 0, measured)) && !measured->preparedCall.isEmpty(),
+          "Revocation test could not prepare a measured skill request");
+    stop.requestCancel();
+    check(!completed(model.generateMeasured(retired.runId, measured->preparedCall, {}, {}, result)) && generations == 2,
+          "Cancelled skill activation enabled a previously measured request");
+}
+
+void testMalformedWorkspaceSearchSkillResponse()
+{
+    const WorkspaceSearchScope scope{"group", {"C:/work", "root-id"}, "allowed"};
+    const QString instructions = "Inspect the selected phrase.";
+    const auto preset = skillPresetId(QString::fromLatin1(workspaceSearchSkillId), "1.0.0", QString(64, 'a'), instructions);
+    const ToolDescription literal{workspaceSearchToolName, "generation-a", {{"name", workspaceSearchToolName}}};
+    ModelRequest baseline;
+    baseline.config = {ModelProvider::Vllm, "local", defaultVllmEndpoint()};
+    baseline.approvedEndpoint = baseline.config.endpoint;
+    baseline.messages = {{"user", "Review the selected phrase"}};
+    QJsonArray toolCalls;
+    ModelDispatch model([&](const ModelRequest&, const Cancelled&, const TextDelta&) -> ModelResult {
+        return {ModelStatus::Completed, {}, "Appears to be a report", toolCalls};
+    }, nullptr);
+    QString runId = "invalid";
+    for (const auto& response : {QJsonArray{}, QJsonArray{call("raw", workspaceSearchToolName, R"({"query":"a","qu\u0065ry":"b"})")},
+                                 QJsonArray{call("raw", workspaceSearchToolName, R"({"query":"a\nb"})")}}) {
+        toolCalls = response;
+        runId += 'x';
+        auto output = std::make_shared<ModelReply>(ModelReply{"untouched", {}});
+        check(model.admitWorkspaceSearchSkill(runId, preset, literal.generation, baseline, scope, {}, [] { return true; }) &&
+              completed(model.activate({runId, preset, instructions, literal.generation}, {})) &&
+              !completed(model.generate({runId, {}, {literal}, {}}, {}, output)) && output->text == "untouched",
+              "Workspace search skill accepted a direct report or malformed literal call");
+        model.release(runId);
+    }
+}
+
 void testPattern(WorkspaceQuerySpec query, const QString& rawArguments, WorkspaceQueryResult result)
 {
     const auto toolName = workspaceQueryToolName(query.kind);
@@ -391,6 +543,8 @@ int main(int argc, char** argv)
     QCoreApplication app(argc, argv);
     try {
         test();
+        testWorkspaceSearchSkill();
+        testMalformedWorkspaceSearchSkillResponse();
         testPattern({WorkspaceQueryKind::Glob, "**/*.{txt,md}", {}}, QStringLiteral(R"({"pattern":"**/*.{txt,md}"})"),
                     {{{"allowed/note.txt", 1}}, {}, 0, false});
         testPattern({WorkspaceQueryKind::Regex, "word[0-9]+", "**/*.txt"},

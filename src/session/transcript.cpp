@@ -1,5 +1,6 @@
 #include "transcript.hpp"
 #include "workflow_template_connection.hpp"
+#include "../skill_scope.hpp"
 
 namespace loom_ai {
 namespace ui = loom::ai::ui;
@@ -96,8 +97,9 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
                 workspaceReview = QStringLiteral(R"({"state":"unavailable","files":[]})");
             } else if (kind == "workspace_review") {
                 workspaceReview = event->text;
-            } else if (kind == "workspace_search_result" && completed && turn.presetId == loom_ai::ports::workspaceSearchPreset) {
+            } else if (kind == "workspace_search_result" && completed && usesWorkspaceSearch(turn.presetId)) {
                 answer.workspaceSearch = event->text;
+                answer.workspaceSearchRequiresLookup = ports::isWorkspaceSearchSkillPreset(turn.presetId);
             } else if (kind == "workspace_search_artifact" && completed && turn.presetId == loom_ai::ports::workspaceSearchPreset) {
                 answer.hasWorkspaceSearchArtifact = true;
             } else if (kind == "goal_workspace_search_result" && completed && turn.mode == "goal") {
@@ -116,7 +118,7 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
                        kind == "agent_preset" || kind == "plan_step" || kind.startsWith("tool_") ||
                        kind.startsWith("approval_") || kind.startsWith("decision_")) {
                 const auto detail = kind == "agent_preset" ? presetLabel(event->text) : event->text;
-                result.append({ui::Message::Kind::Tool, activityTitle(kind, turn.presetId == loom_ai::ports::workspaceSearchPreset), detail});
+                result.append({ui::Message::Kind::Tool, activityTitle(kind, usesWorkspaceSearch(turn.presetId)), detail});
             }
         }
         if (completed) {
@@ -135,7 +137,7 @@ QVector<ui::Message> projectTranscript(const QVector<HistoryTurn>& turns, const 
             const auto status = turn.status == "cancelled" ? QObject::tr("已停止") :
                                 turn.status == "interrupted" ? QObject::tr("运行已中断") : QObject::tr("运行失败");
             const auto reason = turn.text.isEmpty() || turn.text == status ? status : status + "\n" + turn.text;
-            const bool freshScope = turn.mode == "goal" || turn.presetId == loom_ai::ports::workspaceSearchPreset ||
+            const bool freshScope = turn.mode == "goal" || usesWorkspaceSearch(turn.presetId) ||
                 turn.presetId == teamTextPreset;
             ui::Message end{ui::Message::Kind::System, reason, {}, {}, turn.runId, freshScope ? QString{} : turn.taskId};
             end.workspaceReview = workspaceReview;

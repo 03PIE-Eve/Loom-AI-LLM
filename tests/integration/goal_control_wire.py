@@ -154,10 +154,13 @@ class Probe:
             assert finish == "stop" and not calls, (event, finish, text, calls)
             reports = (FIRST_REPORT,) if event == "report" else (SECOND_REPORT,)
             dispositions = ("continue",) if event == "report" else ("complete",)
-            if event == "resume-final":
+            if self.live and event == "resume-final":
                 # The model chose to pause again, and may still report the same checkpoint as unfinished.
                 reports = (FIRST_REPORT, SECOND_REPORT)
-                dispositions = ("continue", "complete")
+            accepted_pause = (event == "report" and self.tool_name("pause") == PAUSE) or (
+                event == "resume-final" and any(self.tool_name(step) == PAUSE for step in ("resume", "resume-after-read")))
+            if self.live and accepted_pause:
+                dispositions = ("continue", "complete", "blocked")
             reply = json.loads(text)
             assert set(reply) == {"report", "disposition"} and reply["report"] in reports and reply["disposition"] in dispositions, (event, text)
             report = reply["report"]

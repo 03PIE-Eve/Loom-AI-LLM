@@ -3,6 +3,7 @@
 #include "workspace_review_metadata.hpp"
 
 #include <loom_ai/delegated_review.hpp>
+#include <loom_ai/workspace_search_skill.hpp>
 
 #include <QCryptographicHash>
 #include <QDataStream>
@@ -131,6 +132,13 @@ bool hexDigest(const QByteArray& value)
     return value.size() == 64 && QByteArray::fromHex(value).toHex() == value;
 }
 
+bool validWorkspaceSearchSelection(const QString& workspaceId, const ports::WorkspaceSearchScope& scope)
+{
+    return !workspaceId.isEmpty() && workspaceId == scope.workspaceId && QDir::isAbsolutePath(scope.root.path) &&
+        !scope.root.identity.isEmpty() && (scope.relativeDirectory.isEmpty() ||
+        (ports::validWorkspaceReadPath(scope.relativeDirectory) && scope.relativeDirectory.isValidUtf16()));
+}
+
 bool validImageMetadata(const HistoryImage& image)
 {
     return !image.name.trimmed().isEmpty() && image.name.size() <= 255 &&
@@ -191,6 +199,11 @@ QByteArray fingerprint(const HistorySubmission& input)
         field(input.image->mimeType);
         stream << digest(input.image->content);
         tag.prepend("image-");
+    }
+    if (input.workspaceSearchSkill) {
+        stream << ports::workspaceSearchScopeDigest(input.workspaceSearchSkill->scope);
+        field(input.workspaceSearchSkill->generation);
+        tag.prepend("workspace-search-skill-");
     }
     return tag + digest(data);
 }
@@ -782,6 +795,95 @@ void storeEvent(sqlite3* db, const QString& runId, const QString& kind, const QS
     event.next();
 }
 
+std::optional<QString> ownedEventText(sqlite3* db, const QString& runId, const QString& kind)
+{
+    Statement event(db, "SELECT text FROM events WHERE run=? AND kind=? AND update_id IS NULL");
+    event.bind(1, runId);
+    event.bind(2, kind);
+    if (!event.next()) return std::nullopt;
+    const auto text = event.string(0);
+    require(!event.next(), "Conflicting owned history records");
+    return text;
+}
+
+constexpr auto searchSkillAuthorityKind = "workspace_search_skill_authority";
+constexpr auto searchSkillDecisionKind = "workspace_search_skill_decision";
+
+QString searchSkillAuthority(const HistoryWorkspaceSearchSkillSelection& selection, const QString& historyId)
+{
+    const auto& scope = selection.scope;
+    const QJsonObject authority{{"version", 1}, {"history", historyId}, {"workspace", scope.workspaceId},
+        {"directory", scope.relativeDirectory}, {"scope_sha256", QString::fromLatin1(ports::workspaceSearchScopeDigest(scope))},
+        {"generation", selection.generation}};
+    return QString::fromUtf8(QJsonDocument(authority).toJson(QJsonDocument::Compact));
+}
+
+struct SearchSkillRun {
+    QString taskId, attemptId, conversationId, status, preset;
+    bool archived;
+    ports::WorkspaceSearchScope scope;
+};
+
+std::optional<SearchSkillRun> searchSkillRun(sqlite3* db, const QString& runId)
+{
+    Statement run(db, R"sql(SELECT r.task,r.attempt,c.id,r.status,t.preset,c.archived,w.id,w.root_path,w.root_identity
+        FROM runs r JOIN conversations c ON c.id=r.conversation JOIN tasks t ON t.id=r.task AND t.conversation=c.id
+        LEFT JOIN workspaces w ON w.id=c.workspace
+        WHERE r.id=? AND t.mode='agent' AND NOT EXISTS(SELECT 1 FROM events origin WHERE origin.run=r.id AND origin.kind='branch_origin'))sql");
+    run.bind(1, runId);
+    if (!run.next() || !ports::isWorkspaceSearchSkillPreset(run.string(4))) return std::nullopt;
+    return SearchSkillRun{run.string(0), run.string(1), run.string(2), run.string(3), run.string(4), run.number(5) != 0,
+                          {run.string(6), {run.string(7), run.string(8)}, {}}};
+}
+
+std::optional<ports::WorkspaceSearchScope> searchSkillScope(sqlite3* db, const QString& runId, const SearchSkillRun& run,
+                                                          const QString& historyId)
+{
+    const auto stored = ownedEventText(db, runId, searchSkillAuthorityKind);
+    if (!stored || historyId.isEmpty()) return {};
+    const auto authority = QJsonDocument::fromJson(stored->toUtf8()).object();
+    auto scope = run.scope;
+    scope.relativeDirectory = authority.value("directory").toString();
+    const auto generation = authority.value("generation").toString();
+    if (!validWorkspaceSearchSelection(scope.workspaceId, scope) || !ports::goal_control_detail::validId(generation) ||
+        *stored != searchSkillAuthority({scope, generation}, historyId)) return {};
+    return scope;
+}
+
+bool validSearchSkillMetadata(const QString& metadata, const ports::WorkspaceSearchScope& scope)
+{
+    const auto bytes = metadata.toUtf8();
+    if (bytes.size() > 16384) return false;
+    const auto document = QJsonDocument::fromJson(bytes);
+    if (!document.isObject() || document.toJson(QJsonDocument::Compact) != bytes) return false;
+    const auto record = document.object();
+    const auto query = record.value("query").toString();
+    const auto hits = record.value("hits").toArray();
+    const int skippedFiles = record.value("skipped_files").toInt(-1);
+    if (record.size() != 8 || record.value("version").toInt() != 1 || record.value("workspace").toString() != scope.workspaceId ||
+        !record.value("directory").isString() || record.value("directory").toString() != scope.relativeDirectory ||
+        record.value("scope_sha256").toString().toLatin1() != ports::workspaceSearchScopeDigest(scope) ||
+        query.trimmed().isEmpty() || query.size() > 160 || !query.isValidUtf16() || query.contains(QChar::Null) ||
+        query.contains('\r') || query.contains('\n') || query.contains(QChar::LineSeparator) || query.contains(QChar::ParagraphSeparator) ||
+        !record.value("hits").isArray() || hits.size() > ports::maxWorkspaceToolMatches ||
+        !record.value("truncated").isBool() || skippedFiles < 0 || skippedFiles > 5000) return false;
+    const auto prefix = scope.relativeDirectory.isEmpty() ? QString{} : scope.relativeDirectory + '/';
+    return std::all_of(hits.cbegin(), hits.cend(), [&](const QJsonValue& value) {
+        const auto hit = value.toObject();
+        const auto file = hit.value("file").toString();
+        return hit.size() == 3 && ports::validWorkspaceReadPath(file) && file.startsWith(prefix) && file.isValidUtf16() &&
+            hit.value("line").toInt() > 0 && hexDigest(hit.value("sha256").toString().toLatin1());
+    });
+}
+
+bool approvedSearchSkillDecision(const QString& decision, const ports::WorkspaceSearchScope& scope)
+{
+    const auto record = QJsonDocument::fromJson(decision.toUtf8()).object();
+    return record.size() == 4 && record.value("version").toInt() == 1 && record.value("allow").toBool() &&
+        ports::goal_control_detail::validId(record.value("action_id").toString()) &&
+        record.value("scope_sha256").toString().toLatin1() == ports::workspaceSearchScopeDigest(scope);
+}
+
 QString createTask(sqlite3* db, const QString& conversation, const HistorySubmission& input)
 {
     const auto taskId = newId();
@@ -886,6 +988,7 @@ bool cancelRun(sqlite3* db, const QString& runId)
 void sealInterruptedTeamRuns(sqlite3* db, bool startup);
 void revokeWorkspaceGoals(sqlite3* db, const std::optional<QString>& conversationId, const QString& workspaceId,
                           bool searchOnly = false);
+void revokeWorkspaceSearchSkills(sqlite3* db, const std::optional<QString>& conversationId, const QString& workspaceId);
 
 } // namespace
 
@@ -1793,7 +1896,10 @@ void HistoryStore::changeWorkspaceRoot(const HistoryWorkspace& expected, const Q
     update.bind(5, expected.rootIdentity);
     update.next();
     require(sqlite3_changes(db) == 1, "Workspace or its selected root has changed");
-    if (path != expected.rootPath || identity != expected.rootIdentity) revokeWorkspaceGoals(db, std::nullopt, expected.id, true);
+    if (path != expected.rootPath || identity != expected.rootIdentity) {
+        revokeWorkspaceGoals(db, std::nullopt, expected.id, true);
+        revokeWorkspaceSearchSkills(db, std::nullopt, expected.id);
+    }
     transaction.commit();
 }
 
@@ -1814,6 +1920,7 @@ void HistoryStore::removeWorkspace(const QString& id)
     auto* db = database_->handle;
     Transaction transaction(db);
     revokeWorkspaceGoals(db, std::nullopt, id);
+    revokeWorkspaceSearchSkills(db, std::nullopt, id);
     Statement remove(db, "DELETE FROM workspaces WHERE id=?");
     remove.bind(1, id);
     remove.next();
@@ -1834,6 +1941,7 @@ void HistoryStore::moveConversation(const QString& id, const QString& workspaceI
         return;
     }
     revokeWorkspaceGoals(db, id, {});
+    revokeWorkspaceSearchSkills(db, id, {});
     Statement update(db, "UPDATE conversations SET workspace=NULLIF(?, '') WHERE id=?");
     update.bind(1, workspaceId);
     update.bind(2, id);
@@ -2042,7 +2150,7 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
     lineage.bind(3, branch);
     lineage.next();
 
-    Statement prefix(db, R"sql(SELECT r.id,r.task FROM runs r JOIN tasks t ON t.id=r.task
+    Statement prefix(db, R"sql(SELECT r.id,r.task,t.preset FROM runs r JOIN tasks t ON t.id=r.task
         WHERE r.conversation=? AND r.rowid<=? AND (t.preset<>'plan-review' OR r.status<>'completed' OR r.text<>'')
         AND (t.preset NOT IN ('user-question','workflow-template','team-text') OR (r.status='completed' AND r.text<>''))
         ORDER BY r.rowid)sql");
@@ -2090,12 +2198,15 @@ QString HistoryStore::branchFrom(const QString& completedRunId, const QString& t
         Statement events(db, R"sql(INSERT INTO events(run,update_id,kind,text)
             SELECT ?,update_id,kind,text FROM events WHERE run=?
             AND kind NOT IN ('branch_origin','workspace_search_artifact','goal_control_paused',
-                'goal_workspace_search_authority','goal_workspace_search_decision','goal_workspace_search_result')
+                'goal_workspace_search_authority','goal_workspace_search_decision','goal_workspace_search_result',
+                'workspace_search_skill_authority','workspace_search_skill_decision')
+            AND (NOT ? OR kind NOT IN ('workspace_search_result','approval_requested','decision_allowed','decision_denied'))
             AND (update_id IS NULL OR kind NOT IN ('workspace_review_requested','workspace_review'))
             AND (update_id IS NULL OR update_id<>'llm.decision/workflow-read'
                 OR NOT EXISTS(SELECT 1 FROM scheduled_workflow_run_authority_v1 s WHERE s.run=events.run)) ORDER BY seq)sql");
         events.bind(1, runId);
         events.bind(2, sourceRun);
+        events.bind(3, qint64(ports::isWorkspaceSearchSkillPreset(prefix.string(2))));
         events.next();
         Statement progress(db, "INSERT INTO checked_plan_steps(run,step) SELECT ?,step FROM checked_plan_steps WHERE run=?");
         progress.bind(1, runId);
@@ -2154,6 +2265,14 @@ HistoryAdmission HistoryStore::submit(const HistorySubmission& input, const std:
     require(input.presetId != "workflow-template", "Workflow templates require scoped admission");
     require(input.presetId != teamTextPreset, "Team text requires scoped admission");
     require(input.presetId.isEmpty() || input.mode == "agent", "Only Agent tasks select a preset");
+    require(ports::isWorkspaceSearchSkillPreset(input.presetId) == input.workspaceSearchSkill.has_value(),
+            "Workspace search skills require exact search admission");
+    if (input.workspaceSearchSkill) {
+        require(input.materials.isEmpty() && !input.image && !input.reviewFiles && !summary &&
+                localModelRouteValid({input.provider, input.model, input.endpoint}) &&
+                ports::goal_control_detail::validId(input.workspaceSearchSkill->generation),
+                "Workspace search skills require current text, a local model, and a valid tool generation");
+    }
     if (input.image) {
         const auto& image = *input.image;
         require(input.mode == "direct" && input.materials.isEmpty() &&
@@ -2183,7 +2302,17 @@ HistoryAdmission HistoryStore::submit(const HistorySubmission& input, const std:
             link.next();
         }
     }
+    QString searchAuthority;
+    if (input.workspaceSearchSkill) {
+        const auto owner = this->conversation(conversation);
+        const auto& scope = input.workspaceSearchSkill->scope;
+        const auto historyId = reminderScope();
+        require(owner && !owner->archived && validWorkspaceSearchSelection(owner->workspaceId, scope) && !historyId.isEmpty() &&
+                workspaceRootMatches(scope.workspaceId, scope.root.path, scope.root.identity), "Workspace search skill scope changed before admission");
+        searchAuthority = searchSkillAuthority(*input.workspaceSearchSkill, historyId);
+    }
     const auto admitted = submitInConversation(db, input, conversation, hash);
+    if (!admitted.replayed && !searchAuthority.isEmpty()) storeEvent(db, admitted.runId, searchSkillAuthorityKind, searchAuthority);
     if (!fallbackTitle.isEmpty() && input.allowAutomaticTitle && input.mode == "direct" &&
         localModelRouteValid({input.provider, input.model, input.endpoint}) &&
         QUrl(input.endpoint).path(QUrl::FullyEncoded) == "/v1/chat/completions") {
@@ -2218,11 +2347,12 @@ HistoryAdmission HistoryStore::retry(const QString& taskId, const QString& reque
     require(!requestKey.isEmpty(), "Missing retry request key");
     auto* db = database_->handle;
     Transaction transaction(db);
-    Statement task(db, R"sql(SELECT t.conversation,i.sha256,t.model,t.endpoint FROM tasks t
+    Statement task(db, R"sql(SELECT t.conversation,i.sha256,t.model,t.endpoint,t.preset FROM tasks t
         LEFT JOIN task_image_snapshots_v1 i ON i.task=t.id WHERE t.id=? AND t.mode<>'goal'
         AND t.preset NOT IN ('workflow-template','team-text'))sql");
     task.bind(1, taskId);
     require(task.next(), "Unknown task");
+    require(!ports::isWorkspaceSearchSkillPreset(task.string(4)), "Run the selected workspace search skill with a newly confirmed directory");
     const auto conversation = task.string(0);
     const auto storedImageSha256 = task.bytes(1);
     require(storedImageSha256 == approvedImageSha256, "Retry requires approval of the saved image digest");
@@ -2273,6 +2403,36 @@ bool HistoryStore::requestCancel(const QString& runId)
     auto* db = database_->handle;
     Transaction transaction(db);
     if (!cancelRun(db, runId)) return false;
+    transaction.commit();
+    return true;
+}
+
+bool HistoryStore::recordWorkspaceSearchSkillDecision(const HistoryAdmission& admission, const ports::WorkspaceSearchScope& scope,
+                                                       const QString& selectedPreset, const QString& action, bool allow,
+                                                       const QString& displayedSummary)
+{
+    if (!ports::isWorkspaceSearchSkillPreset(selectedPreset) || !ports::goal_control_detail::validId(action) || displayedSummary.trimmed().isEmpty() ||
+        displayedSummary.size() > 8192 || displayedSummary.contains(QChar::Null) || !displayedSummary.isValidUtf16()) return false;
+    auto* db = database_->handle;
+    Transaction transaction(db);
+    const auto run = searchSkillRun(db, admission.runId);
+    if (!run || run->archived || run->status != "running" || admission.taskId != run->taskId || admission.attemptId != run->attemptId ||
+        admission.conversationId != run->conversationId || selectedPreset != run->preset) return false;
+    const auto currentScope = searchSkillScope(db, admission.runId, *run, reminderScope());
+    const auto scopeDigest = ports::workspaceSearchScopeDigest(scope);
+    if (!currentScope || ports::workspaceSearchScopeDigest(*currentScope) != scopeDigest ||
+        ownedEventText(db, admission.runId, searchSkillDecisionKind)) return false;
+
+    Statement visible(db, R"sql(INSERT INTO events(run,update_id,kind,text) VALUES(?,?,?,?)
+        ON CONFLICT(run,update_id) DO NOTHING)sql");
+    visible.bind(1, admission.runId);
+    visible.bind(2, QStringLiteral("llm.decision/") + action);
+    visible.bind(3, allow ? QStringLiteral("decision_allowed") : QStringLiteral("decision_denied"));
+    visible.bind(4, displayedSummary);
+    visible.next();
+    if (sqlite3_changes(db) != 1) return false;
+    const QJsonObject decision{{"version", 1}, {"allow", allow}, {"action_id", action}, {"scope_sha256", QString::fromLatin1(scopeDigest)}};
+    storeEvent(db, admission.runId, searchSkillDecisionKind, QString::fromUtf8(QJsonDocument(decision).toJson(QJsonDocument::Compact)));
     transaction.commit();
     return true;
 }
@@ -2618,9 +2778,11 @@ bool finishRun(sqlite3* db, bool goalRound, const QString& runId, const QString&
         storeEvent(db, runId, QStringLiteral("workspace_review"), data);
     } else require(reviewMetadata.isEmpty(), "Workspace review was not requested for this attempt");
     if (!searchMetadata.isEmpty()) {
-        Statement search(db, "SELECT 1 FROM tasks t JOIN runs r ON r.task=t.id WHERE r.id=? AND t.preset='workspace-search'");
+        Statement search(db, "SELECT t.preset FROM tasks t JOIN runs r ON r.task=t.id WHERE r.id=?");
         search.bind(1, runId);
-        require(outcome == HistoryOutcome::Completed && search.next() && searchMetadata.toUtf8().size() <= 16384,
+        require(outcome == HistoryOutcome::Completed && search.next() &&
+                (search.string(0) == ports::workspaceSearchPreset || ports::isWorkspaceSearchSkillPreset(search.string(0))) &&
+                searchMetadata.toUtf8().size() <= 16384,
                 "Workspace search metadata requires a completed search run");
         storeEvent(db, runId, QStringLiteral("workspace_search_result"), searchMetadata);
     }
@@ -2670,6 +2832,24 @@ void revokeWorkspaceGoals(sqlite3* db, const std::optional<QString>& conversatio
     pause.bind(2, workspaceId);
     pause.bind(3, qint64(searchOnly));
     pause.next();
+}
+
+void revokeWorkspaceSearchSkills(sqlite3* db, const std::optional<QString>& conversationId, const QString& workspaceId)
+{
+    Statement runs(db, R"sql(SELECT r.id,r.attempt FROM runs r JOIN conversations c ON c.id=r.conversation
+        WHERE (c.id=?1 OR (?1 IS NULL AND c.workspace=?2)) AND r.status IN ('running','cancelling')
+            AND EXISTS(SELECT 1 FROM events authority WHERE authority.run=r.id
+                AND authority.kind='workspace_search_skill_authority' AND authority.update_id IS NULL))sql");
+    if (conversationId) runs.bind(1, *conversationId);
+    else runs.bindNull(1);
+    runs.bind(2, workspaceId);
+    QVector<std::pair<QString, QString>> active;
+    while (runs.next()) active.push_back({runs.string(0), runs.string(1)});
+    for (const auto& [runId, attemptId] : active) {
+        cancelRun(db, runId);
+        require(finishRun(db, false, runId, attemptId, HistoryOutcome::Cancelled, {}, {}, {}, {}),
+                "Could not revoke a workspace search skill when its scope changed");
+    }
 }
 
 std::optional<HistoryPlanReview> readPlanReview(sqlite3* db, const QString& history, const QString& conversation,
@@ -3518,6 +3698,15 @@ bool HistoryStore::finish(const QString& runId, const QString& attemptId, Histor
 {
     auto* db = database_->handle;
     Transaction transaction(db);
+    if (const auto skill = searchSkillRun(db, runId)) {
+        if (artifact || readArtifact) return false;
+        if (outcome == HistoryOutcome::Completed) {
+            const auto scope = searchSkillScope(db, runId, *skill, reminderScope());
+            const auto decision = ownedEventText(db, runId, searchSkillDecisionKind);
+            if (!scope || skill->archived || !decision || !approvedSearchSkillDecision(*decision, *scope) ||
+                !validSearchSkillMetadata(searchMetadata, *scope)) return false;
+        }
+    }
     if (!finishRun(db, false, runId, attemptId, outcome, text, references, usage, reviewMetadata, searchMetadata)) return false;
     if (outcome != HistoryOutcome::Completed) {
         Statement discard(db, "DELETE FROM pending_first_turn_titles WHERE run=?");
@@ -4781,6 +4970,16 @@ std::optional<HistoryTeamRoleResult> HistoryStore::teamRoleResult(const QString&
 std::optional<HistoryWorkspaceSearchRecord> HistoryStore::workspaceSearchRecord(
     const QString& conversationId, const QString& runId) const
 {
+    if (const auto skill = searchSkillRun(database_->handle, runId)) {
+        if (skill->status != "completed" || skill->conversationId != conversationId) return {};
+        const auto scope = searchSkillScope(database_->handle, runId, *skill, reminderScope());
+        const auto metadata = ownedEventText(database_->handle, runId, QStringLiteral("workspace_search_result"));
+        const auto decision = ownedEventText(database_->handle, runId, searchSkillDecisionKind);
+        if (!scope || !metadata || !decision || !approvedSearchSkillDecision(*decision, *scope) || !validSearchSkillMetadata(*metadata, *scope))
+            return {};
+        return HistoryWorkspaceSearchRecord{*metadata, {}};
+    }
+
     Statement goalRecord(database_->handle, R"sql(SELECT compact.text,w.id,w.root_path,w.root_identity
         FROM goal_rounds g JOIN runs r ON r.id=g.run JOIN tasks t ON t.id=r.task AND t.conversation=r.conversation
         JOIN conversations c ON c.id=r.conversation JOIN workspaces w ON w.id=c.workspace
@@ -4887,29 +5086,11 @@ bool sameGoal(const std::optional<HistoryGoal>& current, const HistoryGoal& expe
     return current && current->id == expected.id && current->revision == expected.revision;
 }
 
-bool validGoalSearchSelection(const QString& workspaceId, const ports::WorkspaceSearchScope& scope)
-{
-    return !workspaceId.isEmpty() && workspaceId == scope.workspaceId && QDir::isAbsolutePath(scope.root.path) &&
-        !scope.root.identity.isEmpty() && (scope.relativeDirectory.isEmpty() ||
-        (ports::validWorkspaceReadPath(scope.relativeDirectory) && scope.relativeDirectory.isValidUtf16()));
-}
-
 QString goalSearchAuthority(const ports::WorkspaceSearchScope& scope, const QString& generation)
 {
     const QJsonObject authority{{"version", 1}, {"workspace", scope.workspaceId}, {"directory", scope.relativeDirectory},
         {"scope_sha256", QString::fromLatin1(ports::workspaceSearchScopeDigest(scope))}, {"generation", generation}};
     return QString::fromUtf8(QJsonDocument(authority).toJson(QJsonDocument::Compact));
-}
-
-std::optional<QString> goalSearchEvent(sqlite3* db, const QString& runId, const QString& kind)
-{
-    Statement event(db, "SELECT text FROM events WHERE run=? AND kind=? AND update_id IS NULL");
-    event.bind(1, runId);
-    event.bind(2, kind);
-    if (!event.next()) return std::nullopt;
-    const auto text = event.string(0);
-    require(!event.next(), "Conflicting goal search history records");
-    return text;
 }
 
 QString goalSearchDecision(const ports::GoalWorkspaceSearchRequest& request,
@@ -5081,7 +5262,7 @@ HistoryGoalAdmission HistoryStore::submitGoalRound(const HistoryGoal& expected, 
     QString searchAuthority;
     if (search) {
         const auto& scope = search->scope;
-        require(validGoalSearchSelection(actualWorkspace, scope) &&
+        require(validWorkspaceSearchSelection(actualWorkspace, scope) &&
                 workspaceRootMatches(scope.workspaceId, scope.root.path, scope.root.identity),
                 "The selected goal search directory has changed");
         searchAuthority = goalSearchAuthority(scope, search->generation);
@@ -5095,7 +5276,7 @@ HistoryGoalAdmission HistoryStore::submitGoalRound(const HistoryGoal& expected, 
         prior.bind(3, current->admittedRounds);
         require(prior.next() && prior.string(0) == provider && prior.string(1) == model && prior.string(2) == endpoint,
                 "Confirm the new model and endpoint before resuming the goal");
-        require(goalSearchEvent(db, prior.string(3), goalSearchAuthorityKind).value_or(QString{}) == searchAuthority,
+        require(ownedEventText(db, prior.string(3), goalSearchAuthorityKind).value_or(QString{}) == searchAuthority,
                 "Confirm the new goal search scope before resuming the goal");
     }
 
@@ -5160,12 +5341,12 @@ std::optional<ports::GoalControlSnapshot> HistoryStore::goalControlSnapshot(cons
 std::optional<ports::GoalControlSnapshot> HistoryStore::goalWorkspaceSearchSnapshot(const ports::GoalWorkspaceSearchRequest& request,
                                                                                   const ports::WorkspaceSearchScope& scope) const
 {
-    if (!ports::validGoalWorkspaceSearchRequest(request) || !validGoalSearchSelection(request.scope.workspaceId, scope) ||
+    if (!ports::validGoalWorkspaceSearchRequest(request) || !validWorkspaceSearchSelection(request.scope.workspaceId, scope) ||
         ports::workspaceSearchScopeDigest(scope) != request.scopeSha256 ||
         !workspaceRootMatches(scope.workspaceId, scope.root.path, scope.root.identity)) return std::nullopt;
     const auto goal = goalControlSnapshot(request.scope);
     if (!goal) return std::nullopt;
-    const auto authority = goalSearchEvent(database_->handle, request.scope.round.runId, goalSearchAuthorityKind);
+    const auto authority = ownedEventText(database_->handle, request.scope.round.runId, goalSearchAuthorityKind);
     return authority && *authority == goalSearchAuthority(scope, request.generation) ? goal : std::nullopt;
 }
 
@@ -5176,7 +5357,7 @@ bool HistoryStore::decideGoalWorkspaceSearch(const ports::GoalWorkspaceSearchReq
     auto* db = database_->handle;
     Transaction transaction(db);
     const auto& id = request.scope.round.runId;
-    if (!goalWorkspaceSearchSnapshot(request, scope) || goalSearchEvent(db, id, goalSearchDecisionKind)) return false;
+    if (!goalWorkspaceSearchSnapshot(request, scope) || ownedEventText(db, id, goalSearchDecisionKind)) return false;
     storeEvent(db, id, goalSearchDecisionKind, goalSearchDecision(request, invocation, allow));
     transaction.commit();
     return true;
@@ -5202,7 +5383,7 @@ bool HistoryStore::finishGoalControlRound(const ports::GoalControlScope& scope, 
     const auto& round = scope.round;
     QString searchMetadata;
     if (outcome == HistoryOutcome::Completed) {
-        const auto decision = goalSearchEvent(db, round.runId, goalSearchDecisionKind);
+        const auto decision = ownedEventText(db, round.runId, goalSearchDecisionKind);
         if (search) {
             if (!decision || !ports::sameGoalControlScope(scope, search->request.scope) ||
                 !goalWorkspaceSearchSnapshot(search->request, search->scope) ||
@@ -5257,10 +5438,12 @@ bool HistoryStore::appendPublicEvent(const QString& runId, const QString& update
                                          "failed", "interrupted", "reference", "branch_origin", "model_usage", "plan_progress",
                                          "workspace_review_requested", "workspace_review", "workspace_search_result",
                                          "workspace_search_artifact", "workspace_read_artifact", "goal_control_paused",
-                                         goalSearchAuthorityKind, goalSearchDecisionKind, goalSearchResultKind};
+                                         goalSearchAuthorityKind, goalSearchDecisionKind, goalSearchResultKind,
+                                         searchSkillAuthorityKind, searchSkillDecisionKind};
     require(!ownedKinds.contains(kind), "Run transitions and report references must be committed by the history owner");
     auto* db = database_->handle;
     Transaction transaction(db);
+    if ((kind.startsWith("decision_") || updateId.startsWith("llm.decision/")) && searchSkillRun(db, runId)) return false;
     Statement existing(db, "SELECT kind,text FROM events WHERE run=? AND update_id=?");
     existing.bind(1, runId);
     existing.bind(2, updateId);
@@ -5507,6 +5690,7 @@ QVector<HistoryEvent> HistoryStore::eventsAfter(const QString& conversationId, q
     Statement query(database_->handle, R"sql(SELECT e.seq,r.task,r.id,e.kind,e.text,e.update_id,p.step IS NOT NULL
         FROM events e JOIN runs r ON r.id=e.run LEFT JOIN checked_plan_steps p ON p.run=e.run AND p.step=e.update_id
         WHERE r.conversation=? AND e.seq>? AND (e.update_id IS NULL OR e.kind NOT IN ('workspace_review_requested','workspace_review'))
+        AND e.kind NOT IN ('workspace_search_skill_authority','workspace_search_skill_decision')
         ORDER BY e.seq)sql");
     query.bind(1, conversationId);
     query.bind(2, cursor);

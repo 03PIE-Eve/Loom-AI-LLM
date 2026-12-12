@@ -124,6 +124,13 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     auto skillChild = root.inject(skill);
     if (!skillChild.hasValue()) return pr::Result<void>::failure(skillChild.error());
 
+    pr::Runtime searchSkill([session](pr::Context context) {
+        const auto port = context.provide<WorkspaceSearchSkillModelPort>({workspaceSearchSkillModelKey}, session->model());
+        return port.hasValue() ? pr::completedTask() : pr::failedTask(port.error());
+    }, {}, {pr::ServiceOutput::of<WorkspaceSearchSkillModelPort>({workspaceSearchSkillModelKey})});
+    const auto searchSkillChild = root.inject(searchSkill);
+    if (!searchSkillChild.hasValue()) return pr::Result<void>::failure(searchSkillChild.error());
+
     pr::Runtime routing([session](pr::Context context) {
         auto port = context.provide<SkillRoutingPort>({skillRoutingKey}, session->model());
         return port.hasValue() ? pr::completedTask() : pr::failedTask(port.error());
@@ -202,6 +209,9 @@ pr::Result<void> mountPorts(const pr::Context& root, const std::shared_ptr<Sessi
     if (!browser.hasValue()) return browser;
     const auto search = mountConnection<WorkspaceSearchPort>(root, session, workspaceSearchKey, &SessionController::fileSearch);
     if (!search.hasValue()) return search;
+    const auto searchTool = mountConnection<WorkspaceSearchToolPort>(root, session, workspaceSearchToolKey,
+        &SessionController::fileSearch, &loom_ai::WorkspaceSearchConnection::detachTool);
+    if (!searchTool.hasValue()) return searchTool;
     const auto query = mountConnection<WorkspaceQueryPort>(root, session, workspaceQueryKey, &SessionController::fileSearch,
         &loom_ai::WorkspaceSearchConnection::detachQuery);
     if (!query.hasValue()) return query;

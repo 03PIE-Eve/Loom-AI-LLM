@@ -1,5 +1,6 @@
 #include "schema_fixture.hpp"
 #include "history_store.hpp"
+#include <loom_ai/workspace_search_skill.hpp>
 #include <QCoreApplication>
 #include <QDir>
 #include <QFile>
@@ -80,6 +81,111 @@ static void workspaceSearchArtifacts()
     const auto record = copied.workspaceSearchRecord(admitted.conversationId, admitted.runId);
     check(record && record->metadata == compact && !record->artifact,
           "copied history opened the original owner's private artifact");
+}
+
+static void workspaceSearchSkillHistory()
+{
+    QTemporaryDir dir, copy;
+    check(dir.isValid() && copy.isValid(), "workspace search skill history fixtures");
+    HistoryAdmission saved;
+    QString compact;
+    {
+        HistoryStore store(dir.path());
+        const auto workspace = store.createWorkspace("Skill workspace");
+        const ports::WorkspaceSearchScope selection{workspace, {"C:/original-root", "volume:original"}, "selected"};
+        store.changeWorkspaceRoot(store.workspaces().front(), selection.root.path, selection.root.identity);
+        const auto away = store.createWorkspace("Other workspace");
+        const auto conversation = store.createConversation("Skill reports", workspace);
+        HistorySubmission prompt{conversation, "workspace-skill", "Review relevant notes", "vllm", "local-model",
+                                 "http://127.0.0.1:8000/v1/chat/completions"};
+        prompt.mode = "agent";
+        prompt.presetId = ports::skillPresetId(ports::workspaceSearchSkillId, "1.0.0", QString(64, 'a'), "Pinned reviewer instructions");
+        check(!prompt.presetId.isEmpty(), "Could not identify the exact skill revision");
+        rejected([&] { store.submit(prompt); });
+        prompt.workspaceSearchSkill = HistoryWorkspaceSearchSkillSelection{selection, "literal-generation"};
+        saved = store.submit(prompt);
+        check(store.turns(conversation).back().presetId == prompt.presetId, "Pinned skill revision was changed at admission");
+        auto different = prompt;
+        different.workspaceSearchSkill->generation = "replaced-generation";
+        rejected([&] { store.submit(different); });
+        const QString action = "step-1-action-1";
+        const QString summary = "Directory selected\nQuery needle\nModel local-model";
+        check(!store.appendPublicEvent(saved.runId, "llm.decision/" + action, "decision_allowed", summary), "Public update forged skill approval");
+        auto wrongAttempt = saved;
+        wrongAttempt.attemptId = "wrong-attempt";
+        auto wrongSelection = selection;
+        wrongSelection.relativeDirectory = "neighbor";
+        const auto wrongPreset = ports::skillPresetId(ports::workspaceSearchSkillId, "2.0.0", QString(64, 'a'), "Pinned reviewer instructions");
+        check(!store.recordWorkspaceSearchSkillDecision(wrongAttempt, selection, prompt.presetId, action, true, summary) &&
+              !store.recordWorkspaceSearchSkillDecision(saved, wrongSelection, prompt.presetId, action, true, summary) &&
+              !store.recordWorkspaceSearchSkillDecision(saved, selection, wrongPreset, action, true, summary),
+              "Skill approval accepted a different attempt, directory or revision");
+
+        QJsonObject metadata{{"version", 1}, {"workspace", workspace}, {"directory", "selected"}, {"query", "needle"},
+            {"scope_sha256", QString::fromLatin1(ports::workspaceSearchScopeDigest(selection))},
+            {"hits", QJsonArray{QJsonObject{{"file", "selected/notes.md"}, {"line", 2}, {"sha256", QString(64, 'b')}}}},
+            {"truncated", false}, {"skipped_files", 0}};
+        compact = QString::fromUtf8(QJsonDocument(metadata).toJson(QJsonDocument::Compact));
+        const auto finish = [&](const QString& record, const std::optional<HistoryWorkspaceSearchReference>& artifact = {}) {
+            return store.finish(saved.runId, saved.attemptId, HistoryOutcome::Completed, "Scoped review", {}, {}, {}, record, artifact);
+        };
+        check(!finish(compact), "Skill result bypassed approval");
+        check(store.recordWorkspaceSearchSkillDecision(saved, selection, prompt.presetId, action, true, summary) &&
+              !store.recordWorkspaceSearchSkillDecision(saved, selection, prompt.presetId, "step-1-action-2", true, summary),
+              "One skill Run accepted multiple permissions");
+        auto leak = metadata;
+        leak.insert("excerpt", "large raw content");
+        check(!finish({}) && !finish(QString::fromUtf8(QJsonDocument(leak).toJson(QJsonDocument::Compact))) &&
+              !finish(compact, HistoryWorkspaceSearchReference{}), "Skill settlement lost its result or accepted unapproved raw data");
+        check(finish(compact), "Skill report and compact result did not settle");
+        bool visibleDecision = false;
+        for (const auto& event : store.eventsAfter(conversation, 0))
+            if (event.runId == saved.runId && event.kind == "decision_allowed" && event.updateId == "llm.decision/" + action)
+                visibleDecision = event.text == summary;
+        check(visibleDecision, "The actual approval was not visible in the original history");
+        const auto record = store.workspaceSearchRecord(conversation, saved.runId);
+        check(record && record->metadata == compact && !record->artifact, "Original skill result lookup lost its bounded report");
+        rejected([&] { store.retry(saved.taskId, "old-permission"); });
+        const auto branch = store.branchFrom(saved.runId, "Skill branch");
+        check(!store.workspaceSearchRecord(branch, store.turns(branch).front().runId), "Branch inherited the skill's protected search result");
+        for (const auto& event : store.eventsAfter(branch, 0))
+            check(!event.kind.startsWith("workspace_search") && event.kind != "decision_allowed", "Branch inherited the source permission");
+
+        prompt.requestKey = "denied-scope";
+        const auto denied = store.submit(prompt);
+        check(store.recordWorkspaceSearchSkillDecision(denied, selection, prompt.presetId, action, false, summary) &&
+              !store.recordWorkspaceSearchSkillDecision(denied, selection, prompt.presetId, action, true, summary) &&
+              !store.finish(denied.runId, denied.attemptId, HistoryOutcome::Completed, "Denied tool", {}, {}, {}, compact) &&
+              store.finish(denied.runId, denied.attemptId, HistoryOutcome::Cancelled, {}), "Denied search yielded a report or changed its decision");
+
+        prompt.requestKey = "moving-scope";
+        const auto moving = store.submit(prompt);
+        store.moveConversation(conversation, workspace);
+        check(store.recordWorkspaceSearchSkillDecision(moving, selection, prompt.presetId, action, true, summary), "A no-op move revoked approval");
+        store.moveConversation(conversation, away);
+        check(!store.workspaceSearchRecord(conversation, saved.runId), "Destination exposed an old workspace result");
+        store.moveConversation(conversation, workspace);
+        check(!store.finish(moving.runId, moving.attemptId, HistoryOutcome::Completed, "Late result", {}, {}, {}, compact) &&
+              store.turns(conversation).back().status == "cancelled", "Moving away and back revived an approved Run");
+
+        prompt.requestKey = "root-changed";
+        const auto rootRun = store.submit(prompt);
+        const auto root = store.workspaces().front();
+        store.changeWorkspaceRoot(root, root.rootPath, root.rootIdentity);
+        check(store.turns(conversation).back().status == "running", "Same root invalidated the active skill");
+        store.changeWorkspaceRoot(root, "C:/other-root", "volume:other");
+        store.changeWorkspaceRoot(store.workspaces().front(), root.rootPath, root.rootIdentity);
+        check(!store.recordWorkspaceSearchSkillDecision(rootRun, selection, prompt.presetId, action, true, summary) &&
+              store.turns(conversation).back().status == "cancelled", "Replacing and restoring the root revived an old Run");
+    }
+    {
+        HistoryStore reopened(dir.path());
+        const auto record = reopened.workspaceSearchRecord(saved.conversationId, saved.runId);
+        check(record && record->metadata == compact, "Cold reopen lost the original search skill result");
+    }
+    check(QFile::copy(dir.filePath("history.sqlite3"), copy.filePath("history.sqlite3")), "Cannot copy search skill history");
+    HistoryStore copied(copy.path());
+    check(!copied.workspaceSearchRecord(saved.conversationId, saved.runId), "Copied history inherited the owner's search authorization");
 }
 
 static void restoreV1Layout(const QString& dir)
@@ -563,6 +669,7 @@ int main(int argc, char** argv)
         workspaces();
         workspaceRootsUpgrade();
         workspaceSearchArtifacts();
+        workspaceSearchSkillHistory();
         indexedMessageSearch();
         firstTurnTitles();
         recentCatalogOrder();
