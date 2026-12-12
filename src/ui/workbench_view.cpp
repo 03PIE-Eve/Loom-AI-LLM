@@ -1312,6 +1312,7 @@ void WorkbenchView::updateControls()
     if (historyImageUse_)
         historyImageUse_->setEnabled(historyImage_ && historyImage_->reference && canUseHistoryImage(*historyImage_->reference));
     updateWorkspaceReadArtifactSelection();
+    reviewTurn_->setVisible(!searchSkill && !reviewRoot_.workspace.isEmpty());
     reviewTurn_->setEnabled(!teamText && !running_ && !historyLoading_ && !historyRequired_);
     mode_->setEnabled(agentAvailable_ && !running_ && !historyRequired_);
     preset_->setVisible(enhanced && preset_->count() > 0);
@@ -1473,7 +1474,7 @@ void WorkbenchView::setReviewScope(WorkspaceReviewScope scope)
     if (!(reviewRoot_ == scope)) reviewTurn_->setChecked(false);
     reviewRoot_ = std::move(scope);
     reviewTurn_->setToolTip(tr("在发送前和回答结束时比较目录 %1 下可读取的文本文件。差异只在本地显示。").arg(reviewRoot_.root.path));
-    reviewTurn_->setVisible(!reviewRoot_.workspace.isEmpty());
+    updateControls();
 }
 void WorkbenchView::setWorkspaceSearchScope(loom_ai::ports::WorkspaceSearchScope scope, QString skillGeneration)
 {

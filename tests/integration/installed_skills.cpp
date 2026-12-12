@@ -434,7 +434,8 @@ void exerciseInstalledWorkspaceSearchSkill(InstalledHost& host, const QString& t
     verify(menu->isHidden() && presets->currentData() == token && mode->currentData().toBool() &&
            skillScope->isVisible() && skillScope->toolTip() == token && editor->toPlainText().trimmed() == question &&
            control<QLabel>(host, "loomAiMaterial")->text().contains("draft.md") &&
-           control<QCheckBox>(host, "loomAiAllowMaterialUpload")->isHidden(),
+           control<QCheckBox>(host, "loomAiAllowMaterialUpload")->isHidden() &&
+           control<QCheckBox>(host, "loomAiReviewThisTurn")->isHidden(),
            "workspace review lost its selected identity, unsent draft, or text-only input boundary");
     auto* scope = control<QComboBox>(host, "loomAiWorkspaceSearchScope");
     until([&] { return scope->isVisible() && scope->isEnabled() && scope->itemText(1).contains("north"); },
