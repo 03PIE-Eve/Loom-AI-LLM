@@ -1,14 +1,12 @@
 """Forward only the three expected test prompts to the local vLLM server."""
 import contextlib
-import http.client
-import json
 import sqlite3
 import subprocess
 import sys
 import tempfile
-import threading
-from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
+
+from loopback_audit import audit
 
 
 FIRST = "What is nine squared? Answer with digits only."
@@ -31,38 +29,6 @@ def expected_calls(model):
             for seq in sequences]
 
 
-class Audit(BaseHTTPRequestHandler):
-    def log_message(self, *args):
-        pass
-
-    def do_POST(self):
-        server = self.server
-        index = len(server.events)
-        server.events.append(False)
-        payload = self.rfile.read(int(self.headers["Content-Length"]))
-        if (self.path != "/v1/chat/completions" or index >= len(server.expected)
-                or json.loads(payload) != server.expected[index]
-                or not (server.root / f"permit-{index}").is_file()):
-            self.send_error(400, "Unexpected request during file-panel verification")
-            return
-        server.events[index] = True
-        with contextlib.closing(http.client.HTTPConnection("127.0.0.1", server.upstream, timeout=75)) as upstream:
-            upstream.request("POST", self.path, payload, {"Content-Type": "application/json", "Accept": "text/event-stream"})
-            response = upstream.getresponse()
-            self.send_response(response.status)
-            self.send_header("Content-Type", response.getheader("Content-Type", "text/event-stream"))
-            self.end_headers()
-            for line in iter(response.readline, b""):
-                self.wfile.write(line)
-                self.wfile.flush()
-
-    def do_GET(self):
-        self.server.events.append(False)
-        self.send_error(400, "Unexpected non-chat request")
-
-    do_HEAD = do_GET
-
-
 def check_history(root):
     uri = (root / "history/history.sqlite3").as_uri() + "?mode=ro"
     with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
@@ -83,7 +49,7 @@ def check_history(root):
 
 
 def run(exe, runtime, packages, model, port):
-    with tempfile.TemporaryDirectory(prefix="loom-file-panel-") as trial, HTTPServer(("127.0.0.1", 0), Audit) as server:
+    with tempfile.TemporaryDirectory(prefix="loom-file-panel-") as trial:
         root = Path(trial)
         records = root / "records"
         (records / "north").mkdir(parents=True)
@@ -91,21 +57,16 @@ def run(exe, runtime, packages, model, port):
         (records / "north" / FILE).write_bytes(b"Field notes\nInitial entry\nJuniperTrail OLD_PRIVATE_339\n")
         (records / "south/entry.md").write_bytes(b"South records\nJuniperTrail NEIGHBOR_PRIVATE_339\n")
         (root / "revised.md").write_bytes(REVISION.encode())
-        server.upstream = int(port)
-        server.events = []
-        server.expected = expected_calls(model)
-        server.root = root
-        worker = threading.Thread(target=server.serve_forever, daemon=True)
-        worker.start()
-        try:
+        expected = expected_calls(model)
+
+        def permitted(index, packet):
+            return (index < len(expected) and packet == expected[index]
+                    and (root / f"permit-{index}").is_file())
+
+        with audit(port, permitted, len(expected)) as local:
             for stage in ("--file-panel", "--reopen-file-panel"):
-                subprocess.run([exe, runtime, packages, stage, model, str(server.server_port), trial],
+                subprocess.run([exe, runtime, packages, stage, model, str(local), trial],
                                check=True, timeout=225 if stage == "--file-panel" else 45)
-        finally:
-            server.shutdown()
-            worker.join()
-        if server.events != [True, True, True]:
-            raise AssertionError(f"Unexpected loopback call sequence: {server.events}")
         check_history(root)
         print("Only two direct prompts and the approved revision reached vLLM. No local preview entered history.")
 

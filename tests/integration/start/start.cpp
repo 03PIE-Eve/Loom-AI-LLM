@@ -11,6 +11,9 @@
 #ifdef LOOM_AI_TEST_FILE_PANEL
 #include "file_panel_cases.hpp"
 #endif
+#ifdef LOOM_AI_TEST_PLAN_REVIEW
+#include "plan_review_cases.hpp"
+#endif
 #ifdef LOOM_AI_TEST_LIFECYCLE
 #include "lifecycle_cases.hpp"
 #endif
@@ -140,13 +143,16 @@ int main(int argc, char** argv)
     try {
         const auto args = app.arguments();
         const bool reopening = args.size() == 5 && args[3] == "--reopen";
-        bool panel = false;
+        bool panel = false, plans = false;
 #ifdef LOOM_AI_TEST_FILE_PANEL
         panel = args.size() == 7 && (args[3] == "--file-panel" || args[3] == "--reopen-file-panel");
 #endif
-        verify(trial.isValid() && (args.size() == 3 || args.size() == 4 || reopening || panel),
+#ifdef LOOM_AI_TEST_PLAN_REVIEW
+        plans = args.size() == 7 && (args[3] == "--plan-drafts" || args[3] == "--review-plans" || args[3] == "--reopen-plans");
+#endif
+        verify(trial.isValid() && (args.size() == 3 || args.size() == 4 || reopening || panel || plans),
                "expected runtime packages [local-model]");
-        const auto workspace = reopening || panel ? args.last() : trial.path();
+        const auto workspace = reopening || panel || plans ? args.last() : trial.path();
         QCoreApplication::setApplicationName("LoomStart-" + QDir(workspace).dirName());
         const int font = QFontDatabase::addApplicationFont(QDir(qEnvironmentVariable("WINDIR")).filePath("Fonts/msyh.ttc"));
         if (font >= 0) app.setFont(QFont(QFontDatabase::applicationFontFamilies(font).value(0)));
@@ -154,6 +160,13 @@ int main(int argc, char** argv)
         uiRuntime.setLoadHints(QLibrary::PreventUnloadHint);
         if (!uiRuntime.load()) throw std::runtime_error(uiRuntime.errorString().toStdString());
         InstalledHost host(args[1], workspace);
+#ifdef LOOM_AI_TEST_PLAN_REVIEW
+        if (plans) {
+            exercisePlanReview(host, QDir(args[2]), QDir(workspace), args[4], args[5].toUShort(), args[3]);
+            host.close();
+            return 0;
+        }
+#endif
 #ifdef LOOM_AI_TEST_FILE_PANEL
         if (panel) {
             exerciseFilePanel(host, QDir(args[2]), QDir(workspace), args[4], args[5].toUShort(), args[3] == "--reopen-file-panel");
