@@ -50,6 +50,11 @@ public:
     bool hasExtension(const QString& moduleId) const;
     void setEnabled(const QString& moduleId, bool enabled);
     void remove(const QString& moduleId, bool removeWorkspaceConfiguration = false);
+#ifdef LOOM_AI_TEST_PURGE
+    void purgeData(const QString& moduleId);
+    bool rejectsPurge(const QString& moduleId, const QString& hash);
+    QStringList createHarnessCopy(const QString& path, const QByteArray& bytes, const QString& journal);
+#endif
     void configureHistory(const QString& directory);
     void configureEntry(const std::string& pluginId, const QJsonObject& settings);
     void publishIncompatibleAgent();
@@ -78,6 +83,9 @@ public:
     }
 
 private:
+#ifdef LOOM_AI_TEST_PURGE
+    void mountPurgeFixtures(const QString& workspace);
+#endif
     plugin_runtime::RuntimeId mount(const QString& manifest, plugin_runtime::module::QtPlugin contract,
                                     const plugin_runtime::RealmMap& realms = {});
     plugin_runtime::Result<plugin_runtime::workbench::LoadedWorkspaceRuntime> loadWorkspacePackage(

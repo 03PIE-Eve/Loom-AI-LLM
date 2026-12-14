@@ -259,8 +259,9 @@ private:
     {
         verify(state.questionAvailable, "question provider unavailable");
         send("/ask");
-        send("请先调用一次 ask_user_question 工具，只问我一个问题，问题 id 为 color，问题内容是喜欢什么颜色。"
-             "等我答复后直接重复我的答复，不要再提问。");
+        send("先调用一次 ask_user_question，参数精确使用"
+             R"({"questions":[{"id":"color","question":"你喜欢什么颜色？"}]})"
+             "。不添加选项或额外字段。收到工具结果后只输出用户填写的答案，不再调用工具。");
         const auto pending = awaitTurn([](const auto& row) { return row.question.has_value(); }, "no question was asked");
         verify(pending.presetId == "user-question" && pending.question->questions.size() == 1 &&
                !visible<QPlainTextEdit>("LoomAiComposer"), "question did not pause the composer");

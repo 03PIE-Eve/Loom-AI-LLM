@@ -58,6 +58,11 @@ InstalledHost::InstalledHost(const QString& runtime, const QString& workspace, O
     inputs->loadQt = [this](const auto& package, auto) { return loadWorkspacePackage(package); };
     inputs->platformVersion = QStringLiteral("1.1.0");
     inputs->workbenchContract = QStringLiteral("7");
+#ifdef LOOM_AI_TEST_PURGE
+    verify(inputs->githubOAuthClientId.isEmpty() && !inputs->platformReleaseSource,
+           "purge host cannot accept an account or platform update source");
+    mountPurgeFixtures(workspace);
+#endif
     auto hostInputs = checked(kernel_->registerPlugin("test.installed.workbench.inputs",
         [this, inputs](pr::Context context) {
             const auto translator = std::make_shared<pr::detail::DesktopMessageTranslator>(bootstrap_->translations);
