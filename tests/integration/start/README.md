@@ -16,6 +16,25 @@ ctest --preset msvc-release
 
 实时测试会在工作目录生成会话截图，并启动新进程验证冷启动后可以从侧栏回看记录。
 
+### 手动卸载的离线验收
+
+`start.installed_purge` 单独构建测试宿主，使用已安装的桌面、工作区扩展和真实插件清理接口。宿主只提供内存模型替身，不安装 LLM，也不调用系统凭据库。每次执行在构建目录的 `trials` 下创建独立测试配置，子进程退出后清除临时目录。测试通过扩展管理服务发起已确认的动作，不操作正式工作台或平台卸载程序。
+
+准备与所用 SDK 匹配的 `LOOM_AI_TEST_PLATFORM_SOURCE` 和 `LOOM_AI_TEST_MODULE_BUILD`，分别指向 Loom 源码和构建目录。`LOOM_AI_TEST_PURGE_INPUT` 指向已核验的本地测试副本。其 `runtime/` 与上文的工作台测试树相同，`packages/` 仅放 UI、Session、Files、Harness 四个原生包。开启 Agent 场景时再加入 Agent 和 Materials。使用 Contracts 2.9 或更高版本。选择较短的构建路径，避免 Windows 的文件路径长度限制。
+
+以下示例在 `tests/integration` 下运行，使用支持完全删除的 Agent 0.23 和 Harness 0.15。
+
+```powershell
+cmake --preset msvc-release "-DLOOM_AI_TEST_PLATFORM_SOURCE=$env:LOOM_AI_TEST_PLATFORM_SOURCE" "-DLOOM_AI_TEST_MODULE_BUILD=$env:LOOM_AI_TEST_MODULE_BUILD" "-DLOOM_AI_TEST_PURGE_INPUT=$env:LOOM_AI_TEST_PURGE_INPUT" -DLOOM_AI_TEST_PURGE=ON -DLOOM_AI_TEST_AGENT_PURGE=ON -DLOOM_AI_TEST_HARNESS_PURGE=ON
+cmake --build --preset msvc-release --target loom_ai_installed_purge
+ctest --preset msvc-release -R '^start[.]installed_purge$' -V
+```
+
+- UI 检查普通卸载后偏好仍在，文件被占用时恢复两份工作区配置。完全删除后重新安装，应恢复默认设置和启用状态。
+- Session 检查默认历史、先前指定和当前使用的两份自定义历史、SQLite 附属文件与目录登记。Files 只移除当前实例，重新安装仍可读取合成文档。
+- `LOOM_AI_TEST_HARNESS_PURGE=ON` 检查原文副本、动作回执和提醒已消失，原文和同目录文档仍在。旧 Harness 0.14 使用 `OFF`，必须验证移除实例后这些本机数据仍在。
+- `LOOM_AI_TEST_AGENT_PURGE=ON` 运行资料摘要、需求覆盖、委派、团队与用户问询，核对检查点、锁文件、回执和提问库已删除，其他插件的历史与文档保留。
+
 ### 可选实时场景
 
 在上面的 CMake 配置命令末尾加入下列开关，可单独使用，也可以同时启用。除离线升级外，以下场景都需要设置 `LOOM_AI_TEST_LIVE_VLLM` 并准备对应包，缺少配置或包会导致配置失败。
