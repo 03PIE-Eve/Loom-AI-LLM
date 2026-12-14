@@ -1,4 +1,13 @@
 #include "../installed_host.hpp"
+#ifdef LOOM_AI_TEST_SEARCH_SKILL
+#include "search_skill_cases.hpp"
+#endif
+#ifdef LOOM_AI_TEST_GOAL_SEARCH
+#include "goal_search_cases.hpp"
+#endif
+#ifdef LOOM_AI_TEST_PERIODIC
+#include "periodic_cases.hpp"
+#endif
 #ifdef LOOM_AI_TEST_RETRY
 #include "retry_cases.hpp"
 #endif
@@ -162,6 +171,18 @@ int main(int argc, char** argv)
         if (args.size() == 7) {
             const QDir packages(args[2]), profile(args[6]);
             const auto port = args[5].toUShort();
+#ifdef LOOM_AI_TEST_SEARCH_SKILL
+            if (stage.startsWith("--search-skill-"))
+                audited = [=](auto& host) { exerciseSearchSkill(host, packages, profile, args[4], port, stage); };
+#endif
+#ifdef LOOM_AI_TEST_GOAL_SEARCH
+            if (stage.startsWith("--goal-search-"))
+                audited = [=](auto& host) { exerciseGoalSearch(host, packages, profile, args[4], port, stage); };
+#endif
+#ifdef LOOM_AI_TEST_PERIODIC
+            if (preparePeriodic(profile, stage))
+                audited = [=](auto& host) { exercisePeriodic(host, packages, profile, args[4], port, stage); };
+#endif
 #ifdef LOOM_AI_TEST_LIFECYCLE
             if (stage == "--grant-compaction" || stage == "--measure-attachment" || stage == "--check-compaction")
                 audited = [=](auto& host) { exerciseMeasuredAttachments(host, packages, profile, args[4], port, stage); };
