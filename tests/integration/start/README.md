@@ -5,7 +5,7 @@
 - `LOOM_AI_TEST_MODULE_BUILD` 指向构建同版本 Loom 的 CMake 目录，供测试宿主链接私有模块加载器。
 - `LOOM_AI_TEST_RUNTIME` 是含 `plugin_runtime_ui.dll`、桌面及工作区扩展模块目录的测试树。可将语言包的 `l10n.desktop.json` 放在根目录。
 - `LOOM_AI_TEST_PACKAGES` 是同一批次的四个基础包所在目录。加入 Agent 包时还需同时提供 Harness、Files 和 Materials。
-- `LOOM_AI_TEST_LIVE_VLLM` 仅在已经启动本机模型时指定。测试使用回环端口 8000，只发送合成测试提问。省略时只测试安装与启停。
+- `LOOM_AI_TEST_LIVE_VLLM` 仅在已经启动本机模型时指定。测试默认使用回环端口 8000，可用 `-DLOOM_AI_TEST_PORT=8013` 指定其他本机端口。只发送合成测试提问。省略模型名称时只测试安装与启停。
 
 ```powershell
 Set-Location tests/integration
@@ -21,6 +21,8 @@ ctest --preset msvc-release
 在上面的 CMake 配置命令末尾加入下列开关，可单独使用，也可以同时启用。每个开关都需要设置 `LOOM_AI_TEST_LIVE_VLLM` 并准备对应包，缺少配置或包会导致配置失败。
 
 - `-DLOOM_AI_TEST_LIFECYCLE=ON` 使用 LLM、UI、Session 和 Compaction 四个包。测试中途停止生成、停用 UI 后后台完成回答、手动预览与还原摘要，并通过本机模型的 `/tokenize` 实测预算生成足够长的合成对话，触发自动摘要并核对原始记录。
+- `-DLOOM_AI_TEST_HISTORY=ON` 使用四个基础包和仅文本模型即可。发送合成文档，重开后拒绝再授权使用历史文字，单独引用回答中的部分文字，并验证只发送本轮。
+- `-DLOOM_AI_TEST_IMAGES=ON` 使用四个基础包，需要本机 vLLM 已开启图片输入。测试在临时目录绘制几何图，确认发送后移除原件，重开会话核对历史图片字节和授权。复用时测试先取消再只发本轮，随后单独授权历史文字。测试只切换临时工作区内的图片开关，不修改 vLLM 服务。
 - `-DLOOM_AI_TEST_FEATURES=ON` 需要全部八个包和支持工具调用及结构化输出的模型。测试计划勾选、资料审批和拒绝、工作区搜索及单独读取授权、用户询问、摘要技能、委派审核、团队双角色和需求覆盖工作流。用例重新打开各项报告，核对导出的 Markdown 与保存的内容。
 - `-DLOOM_AI_TEST_GOALS=ON` 需要全部八个包。测试自动标题授权、目标暂停与恢复，在新进程核对标题、目标状态和执行记录，并验证清除目标后仍能回看报告。
 - `-DLOOM_AI_TEST_REMINDERS=ON` 需要全部八个包。创建并修改合成提醒，先拒绝再确认模型的取消建议。另一个提醒到期后，验证原有草稿未被改写，点击加入草稿才追加内容，始终不自动发送。

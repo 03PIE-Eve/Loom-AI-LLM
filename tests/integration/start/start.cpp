@@ -1,4 +1,7 @@
 #include "../installed_host.hpp"
+#if defined(LOOM_AI_TEST_HISTORY) || defined(LOOM_AI_TEST_IMAGES)
+#include "attachment_cases.hpp"
+#endif
 #ifdef LOOM_AI_TEST_FEATURES
 #include "feature_cases.hpp"
 #endif
@@ -53,7 +56,7 @@ void liveQuestion(InstalledHost& host, QString model, const QDir& packages, [[ma
 {
     click("LoomAiModel");
     until([] { return visible<QLineEdit>("LoomAiModelId"); }, "model settings did not open");
-    visible<QLineEdit>("LoomAiEndpoint")->setText("http://127.0.0.1:8000/v1/chat/completions");
+    visible<QLineEdit>("LoomAiEndpoint")->setText(loopbackEndpoint());
     visible<QLineEdit>("LoomAiModelId")->setText(model);
     click("LoomAiSaveModel");
     until([] { return !visible<QLineEdit>("LoomAiModelId"); }, "model settings did not save");
@@ -80,6 +83,9 @@ void liveQuestion(InstalledHost& host, QString model, const QDir& packages, [[ma
     host.showChat();
     ask("请再重复一次刚才的数字。", 2);
     host.capture(QDir::current().filePath("start-live.png"));
+#if defined(LOOM_AI_TEST_HISTORY) || defined(LOOM_AI_TEST_IMAGES)
+    exerciseAttachments(host);
+#endif
 #ifdef LOOM_AI_TEST_LIFECYCLE
     exerciseLifecycle(host);
 #endif

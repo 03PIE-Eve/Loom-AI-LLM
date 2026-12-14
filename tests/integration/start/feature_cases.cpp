@@ -191,7 +191,7 @@ private:
         const auto summary = control<QLabel>("LoomAiToolSummary")->text();
         verify(summary.contains(turn.pendingActionSummary) && turn.pendingActionSummary.contains(scope) &&
                !turn.model.isEmpty() && summary.contains(turn.model) && summary.contains(turn.endpoint) &&
-               turn.endpoint == "http://127.0.0.1:8000/v1/chat/completions", "wrong tool scope or destination");
+               turn.endpoint == loopbackEndpoint(), "wrong tool scope or destination");
         if (!capture.isEmpty()) host.capture(QDir::current().filePath(capture));
         click(allow ? "LoomAiAllowTool" : "LoomAiDenyTool");
         return "session.decision/" + turn.pendingActionId;

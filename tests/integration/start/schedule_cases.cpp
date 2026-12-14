@@ -178,7 +178,7 @@ private:
         const auto text = control<QPlainTextEdit>("LoomAiScheduledWorkflowReviewPrompt")->toPlainText();
         verify(control<QLabel>("LoomAiScheduledWorkflowReviewSha256")->text() == QString::fromLatin1(digest) &&
                control<QLabel>("LoomAiScheduledWorkflowReviewModel")->text() == state.turns.first().model &&
-               control<QLabel>("LoomAiScheduledWorkflowReviewEndpoint")->text() == "http://127.0.0.1:8000/v1/chat/completions" &&
+               control<QLabel>("LoomAiScheduledWorkflowReviewEndpoint")->text() == loopbackEndpoint() &&
                read().rows.size() == oldCount, "wrong review scope or schedule created without confirmation");
         if (material) {
             verify(text == prompt && control<QPlainTextEdit>("LoomAiScheduledWorkflowReviewPreview")->toPlainText().toUtf8() == bytes,

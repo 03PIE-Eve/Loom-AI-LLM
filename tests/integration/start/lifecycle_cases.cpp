@@ -226,7 +226,7 @@ private:
         std::optional<plugin_runtime::Task<TokenBudget>> pending;
         checked(host.service<GatewayPort>({gatewayKey}).withService([&](GatewayPort& gateway) {
             request.route = gateway.current();
-            verify(request.route.endpoint == "http://127.0.0.1:8000/v1/chat/completions", "expected local tokenization");
+            verify(request.route.endpoint == loopbackEndpoint(), "expected local tokenization");
             pending.emplace(gateway.measure(request));
         }));
         return settled(*pending);

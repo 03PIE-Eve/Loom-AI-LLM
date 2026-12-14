@@ -12,6 +12,10 @@ T checked(plugin_runtime::Result<T> result)
 }
 
 void verify(bool condition, const char* message);
+inline QString loopbackEndpoint()
+{
+    return QStringLiteral("http://127.0.0.1:%1/v1/chat/completions").arg(LOOM_AI_TEST_PORT);
+}
 void until(std::function<bool()> condition, const char* message, int timeoutMs = 10000);
 
 template<class T>
