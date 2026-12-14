@@ -3,7 +3,7 @@
 #include <QDir>
 #include <QJsonDocument>
 #include <QJsonObject>
-#include <QRegularExpression>
+#include "gateway_data.hpp"
 #include <QSaveFile>
 #include <QSet>
 #include <QTimer>
@@ -17,7 +17,7 @@ namespace pr = plugin_runtime;
 namespace loom_ai {
 using namespace ports;
 namespace {
-constexpr auto settingsName = "loom-ai-model.json";
+using gateway_data::settingsName;
 
 // Keep one owner across validation, thread launch, cancellation and completion.
 // QByteArray can share storage with the caller even after a move.
@@ -338,25 +338,6 @@ pr::Task<void> Gateway::drain()
 
 pr::Result<void> removeGatewayData(const QString& directory)
 {
-    using Result = pr::Result<void>;
-    DWORD count = 0;
-    PCREDENTIALW* records = nullptr;
-    if (CredEnumerateW(L"org.loom.ai.llm/vllm/*", 0, &count, &records)) {
-        const QRegularExpression owned(QStringLiteral("\\Aorg\\.loom\\.ai\\.llm/vllm/[0-9a-f]{64}\\z"));
-        bool failed = false;
-        for (DWORD i = 0; i < count; ++i) {
-            auto record = records[i];
-            if (record->Type == CRED_TYPE_GENERIC && owned.match(QString::fromWCharArray(record->TargetName)).hasMatch()
-                && !CredDeleteW(record->TargetName, CRED_TYPE_GENERIC, 0) && GetLastError() != ERROR_NOT_FOUND) failed = true;
-            if (record->CredentialBlobSize) SecureZeroMemory(record->CredentialBlob, record->CredentialBlobSize);
-        }
-        CredFree(records);
-        if (failed) return Result::failure(pr::makeError(pr::ErrorCode::CleanupFailed,"Cannot remove gateway credentials"));
-    } else if (GetLastError() != ERROR_NOT_FOUND)
-        return Result::failure(pr::makeError(pr::ErrorCode::CleanupFailed,"Cannot enumerate gateway credentials"));
-    QFile file(QDir(directory).filePath(settingsName));
-    if (file.exists() && !file.remove())
-        return Result::failure(pr::makeError(pr::ErrorCode::CleanupFailed, file.errorString().toStdString()));
-    return Result::success();
+    return gateway_data::removeGatewayData<::CredEnumerateW, ::CredDeleteW, ::CredFree>(directory);
 }
 }

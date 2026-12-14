@@ -12,6 +12,12 @@ Loom 工作台契约 7 的本机模型网关。提供 `loom.ai.gateway`、`loom.
 
 选择完全卸载 LLM 才清理本插件设置和凭据。会话数据由 Session 单独管理。旧工作台契约的插件需重新构建，本版不导入旧 LLM 历史和设置。
 
+## 卸载与验证
+
+普通卸载保留模型设置。选择完全清除时，网关移除本地模型设置文件及当前 Windows 用户下所有符合本插件完整目标格式的本机 vLLM 凭据。清理范围可跨工作区。凭据清理失败会返回错误并保留设置文件以便重试，已删除的凭据无法回滚。
+
+为了避免在开发机验证清理时触及真实凭据，网关将清理逻辑与系统调用分开，生产入口绑定 Windows 凭据 API，独立测试只绑定内存替身。运行 `ctest --preset msvc-release -R "^loom_ai[.]gateway_data_isolated$"` 会先检查导入表，再使用独立临时目录验证归属、并发删除、部分失败与重试。此用例不执行系统卸载。
+
 ## 开发与验收
 
 使用 Windows x64、MSVC、Qt 5.15.2、PluginRuntime SDK 0.4.0 和单独安装的 [LoomAiContracts 2.4.0](https://github.com/03PIE-Eve/Loom-AI-Contracts)。设置 `PLUGIN_RUNTIME_WORKBENCH_SDK`、`PLUGIN_RUNTIME_QT5152_ROOT`、`LOOM_AI_CONTRACTS`。
