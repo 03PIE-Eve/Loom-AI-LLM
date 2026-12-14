@@ -162,6 +162,10 @@ int main(int argc, char** argv)
         if (args.size() == 7) {
             const QDir packages(args[2]), profile(args[6]);
             const auto port = args[5].toUShort();
+#ifdef LOOM_AI_TEST_LIFECYCLE
+            if (stage == "--grant-compaction" || stage == "--measure-attachment" || stage == "--check-compaction")
+                audited = [=](auto& host) { exerciseMeasuredAttachments(host, packages, profile, args[4], port, stage); };
+#endif
 #ifdef LOOM_AI_TEST_RETRY
             if (stage == "--retry-failure" || stage == "--retry-once" || stage == "--check-retry")
                 audited = [=](auto& host) { exerciseRetry(host, packages, profile, args[4], port, stage); };

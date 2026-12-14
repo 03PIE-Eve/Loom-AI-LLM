@@ -65,8 +65,16 @@ if(LOOM_AI_TEST_LIFECYCLE OR LOOM_AI_TEST_HISTORY OR LOOM_AI_TEST_IMAGES OR LOOM
     endforeach()
 endif()
 if(LOOM_AI_TEST_LIFECYCLE)
+    if(LoomAiContracts_VERSION VERSION_LESS "2.6")
+        message(FATAL_ERROR "Automatic compaction consent requires LoomAiContracts 2.6 or above")
+    endif()
+    find_package(Python3 3.9 REQUIRED COMPONENTS Interpreter)
     target_sources(loom_start_integration PRIVATE lifecycle_cases.cpp)
     target_compile_definitions(loom_start_integration PRIVATE LOOM_AI_TEST_LIFECYCLE)
+    add_test(NAME start.measured_attachments COMMAND "${Python3_EXECUTABLE}" -B "${CMAKE_CURRENT_SOURCE_DIR}/compaction_wire.py"
+        $<TARGET_FILE:loom_start_integration> "${LOOM_AI_TEST_RUNTIME}" "${LOOM_AI_TEST_PACKAGES}"
+        "${LOOM_AI_TEST_LIVE_VLLM}" "${LOOM_AI_TEST_PORT}")
+    set_tests_properties(start.measured_attachments PROPERTIES TIMEOUT 300)
 endif()
 if(LOOM_AI_TEST_FEATURES)
     target_sources(loom_start_integration PRIVATE feature_cases.cpp)

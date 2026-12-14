@@ -1,11 +1,16 @@
 #include "lifecycle_cases.hpp"
 #include "../installed_host.hpp"
 
-#include <loom_ai/compaction.hpp>
+#include <loom_ai/auto_compaction.hpp>
 #include <QAbstractButton>
+#include <QAction>
 #include <QComboBox>
 #include <QDialog>
+#include <QDir>
+#include <QFileDialog>
 #include <QLabel>
+#include <QLineEdit>
+#include <QMenu>
 #include <QPlainTextEdit>
 #include <QPointer>
 #include <QTextBrowser>
@@ -17,17 +22,19 @@ using namespace loom_ai::ports;
 
 // Keep observing the installed services independently of the UI's lifetime.
 class Lifecycle {
+    enum class Decision { Decline, Approve, Revoke };
 public:
     explicit Lifecycle(InstalledHost& app) : host(app), sessions(app.service<SessionPort>({sessionKey}))
     {
         checked(sessions.withService([this](SessionPort& service) {
             listener = service.subscribe([this](const SessionSnapshot& snapshot) { state = snapshot; });
         }));
-        verify(listener && state.turns.size() == 2 && !state.selectedId.isEmpty(), "expected the two direct replies");
+        verify(bool(listener), "cannot observe the installed Session");
     }
 
     void exercise()
     {
+        verify(state.turns.size() == 2 && !state.selectedId.isEmpty(), "expected the two direct replies");
         const auto original = state.selectedId;
         command(SessionAction::Select);
         stop();
@@ -44,13 +51,49 @@ public:
         wait([&] { return summaryListener && summary.available; }, "Compaction did not bind to Session");
         manual();
         archive();
+        consent(Decision::Decline);
+        consent(Decision::Approve);
         automatic();
         archive();
         summaryListener.reset();
         host.setEnabled("org.loom.ai.compaction", false);
         host.showChat();
+        consent(Decision::Revoke);
         command(SessionAction::Select, original);
         verify(state.selectedId == original && state.turns.size() == 2, "lost the original direct conversation");
+    }
+
+    void attachments(const QDir& workspace, const QString& model, const QString& endpoint, const QString& stage)
+    {
+        const auto configure = [&](const QString& name) {
+            click("LoomAiModel");
+            control<QLineEdit>("LoomAiModelId")->setText(name);
+            control<QLineEdit>("LoomAiEndpoint")->setText(endpoint);
+            click("LoomAiSaveModel");
+            wait([&] { return !visible<QDialog>("LoomAiModelSettings"); }, "model settings not saved");
+        };
+        if (stage == "--grant-compaction") {
+            configure(model);
+            permission(false);
+            document(workspace, "first.txt", "请仅输出附件中的五位活动编号。", "73169", false);
+            consent(Decision::Approve);
+            return;
+        }
+        verify(state.sessions.size() == 1 && !workspace.exists("first.txt"), "unexpected compaction profile");
+        command(SessionAction::Select, state.sessions.first().id);
+        if (stage == "--measure-attachment") {
+            permission(true);
+            verify(state.turns.size() == 1 && !state.historyApproval.isEmpty(), "missing history consent");
+            document(workspace, "second.txt", "请仅输出第二份附件的五位活动编号。", "83257", false);
+            document(workspace, "third.txt", "请只回复本轮附件中的五位活动编号。", "94526", true);
+            configure(model + "-different");
+            configure(model);
+            permission(false);
+            std::cout << "Measured two approved attachments. Round-trip model changes revoked consent.\n" << std::flush;
+        } else {
+            permission(false);
+            verify(state.turns.size() == 3, "reopening lost a measured turn");
+        }
     }
 
 private:
@@ -84,6 +127,70 @@ private:
     }
 
     void click(const char* id) const { control<QAbstractButton>(id)->click(); }
+
+    ModelRoute permission(bool expected, bool supported = true) const
+    {
+        ModelRoute route;
+        checked(host.service<GatewayPort>(gatewayKey).withService([&](GatewayPort& port) { route = port.current(); }));
+        AutoCompactionState grant;
+        auto settings = host.service<AutoCompactionSessionPort>({autoCompactionSessionKey});
+        wait([&] {
+            checked(settings.withService([&](AutoCompactionSessionPort& port) { grant = port.autoCompaction(route); }));
+            return grant.supported == supported && !grant.historyId.isEmpty() && grant.enabled == expected;
+        }, expected ? "missing automatic compaction grant" : "unexpected automatic compaction grant");
+        return route;
+    }
+
+    void consent(Decision decision)
+    {
+        const bool revoke = decision == Decision::Revoke;
+        const bool accept = decision == Decision::Approve;
+        const bool supported = host.published<MeasuredCompactionPort>(measuredCompactionKey);
+        const auto route = permission(revoke, supported);
+        if (!visible<QAbstractButton>("LoomAiSessionMenu")) click("LoomAiSessionsToggle");
+        click("LoomAiSessionMenu");
+        QMenu* menu = nullptr;
+        QAction* action = nullptr;
+        wait([&] {
+            for (auto* item : host.chat()->findChildren<QMenu*>()) {
+                if (!item->isVisible()) continue;
+                action = item->findChild<QAction*>("LoomAiAutoCompaction");
+                if (action) { menu = item; return true; }
+            }
+            return false;
+        }, "automatic compaction setting missing");
+        verify(action->isEnabled() && action->isCheckable() && action->isChecked() == revoke,
+               "automatic compaction setting did not reflect the current grant");
+        action->trigger();
+        menu->close();
+        if (!revoke) {
+            auto* dialog = control<QDialog>("LoomAiAutoCompactionConsent");
+            const auto text = control<QLabel>("LoomAiConfirmMessage")->text();
+            verify(text.contains(route.model) && text.contains(route.endpoint), "missing route in compaction consent");
+            permission(false);
+            if (accept) verify(dialog->grab().save("start-auto-consent.png"), "cannot capture compaction consent");
+            click(accept ? "LoomAiApprove" : "LoomAiReject");
+            wait([&] { return !visible<QDialog>("LoomAiAutoCompactionConsent"); }, "consent still open");
+        }
+        permission(accept, supported);
+        click("LoomAiSessionsToggle");
+    }
+
+    void document(const QDir& root, const QString& name, const QString& question, const QString& number, bool current)
+    {
+        const auto count = state.turns.size();
+        send("/attach");
+        auto* picker = control<QFileDialog>("LoomAiDocumentPicker");
+        picker->selectFile(root.filePath(name));
+        static_cast<QDialog*>(picker)->accept();
+        control<QAbstractButton>("LoomAiRemoveAttachment");
+        send(question);
+        control<QDialog>(count ? "LoomAiHistoryConsent" : "LoomAiApproveAttachment");
+        verify(control<QLabel>("LoomAiConfirmMessage")->text().contains(name), "wrong attachment in consent");
+        click(current ? "LoomAiCurrentOnly" : "LoomAiApprove");
+        wait([&] { return state.turns.size() == count + 1 && !state.busy; }, "attachment did not settle", 75000);
+        verify(state.turns.last().answer.contains(number), "missing number from synthetic attachment");
+    }
 
     void command(SessionAction action, const QString& id = {})
     {
@@ -246,8 +353,25 @@ private:
         const auto limit = base.contextLimit;
         verify(limit >= 2048 && limit <= 256 * 1024 && delta > 0, "unsupported tokenizer budget for this fixture");
         const auto reserve = qMin(1024, limit / 4);
+        const auto tooLarge = sample((limit - reserve / 2 - base.promptTokens) * 16 / delta);
+        auto* editor = control<QPlainTextEdit>("LoomAiComposer");
+        editor->setPlainText(tooLarge);
+        auto* submit = control<QAbstractButton>("LoomAiSend");
+        submit->click();
+        until([&] {
+            auto* error = visible<QLabel>("LoomAiError");
+            return error && error->text().contains("上下文预算") && submit->isEnabled();
+        }, "oversized first question did not report its budget", 30000);
+        verify(state.turns.isEmpty() && state.selectedId.isEmpty() && editor->toPlainText() == tooLarge,
+               "oversized input was committed or its draft lost");
+        host.capture("start-over-budget.png");
+        std::cout << "Rejected an oversized first turn without losing the draft.\n" << std::flush;
         const auto first = sample((limit * 2 / 5 - base.promptTokens) * 16 / delta);
-        complete(first);
+        editor->setPlainText(first);
+        submit->click();
+        wait([&] { return state.turns.size() == 1 && !state.busy; }, "shortened question did not settle", 75000);
+        verify(state.turns.first().prompt == first && !state.turns.first().answer.trimmed().isEmpty(),
+               "shortened prompt did not replace the refused draft");
         complete("请只回复数字 43。");
         verify(summary.activeText.isEmpty(), "short context was summarized prematurely");
         const auto offset = measure(sample(0)).promptTokens;
@@ -277,4 +401,16 @@ private:
 void exerciseLifecycle(InstalledHost& host)
 {
     Lifecycle(host).exercise();
+}
+
+void exerciseMeasuredAttachments(InstalledHost& host, const QDir& packages, const QDir& workspace, const QString& model,
+                                 unsigned short port, const QString& stage)
+{
+    verify(port && !model.isEmpty(), "missing local compaction test route");
+    if (stage == "--grant-compaction") {
+        host.install(packages.filePath("loom_ai_llm.pluginpkg"), "org.loom.ai.llm");
+        host.configureHistory(workspace.filePath("history"));
+    }
+    host.showChat();
+    Lifecycle(host).attachments(workspace, model, QString("http://127.0.0.1:%1/v1/chat/completions").arg(port), stage);
 }
