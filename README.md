@@ -12,7 +12,7 @@ Loom 工作台契约 7 的本机模型网关。提供 `loom.ai.gateway` 和 `loo
 
 ## 开发与验收
 
-使用 Windows x64、MSVC、Qt 5.15.2、PluginRuntime SDK 0.4.0 和单独安装的 [LoomAiContracts 2](https://github.com/03PIE-Eve/Loom-AI-Contracts)。设置 `PLUGIN_RUNTIME_WORKBENCH_SDK`、`PLUGIN_RUNTIME_QT5152_ROOT`、`LOOM_AI_CONTRACTS`。
+使用 Windows x64、MSVC、Qt 5.15.2、PluginRuntime SDK 0.4.0 和单独安装的 [LoomAiContracts 2.1](https://github.com/03PIE-Eve/Loom-AI-Contracts)。设置 `PLUGIN_RUNTIME_WORKBENCH_SDK`、`PLUGIN_RUNTIME_QT5152_ROOT`、`LOOM_AI_CONTRACTS`。
 
 ```powershell
 cmake --preset msvc-release
