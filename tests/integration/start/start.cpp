@@ -1,4 +1,13 @@
 #include "../installed_host.hpp"
+#ifdef LOOM_AI_TEST_SKILL_MENU
+#include "skill_menu_cases.hpp"
+#endif
+#ifdef LOOM_AI_TEST_DIAGNOSTICS
+#include "diagnostics_cases.hpp"
+#endif
+#ifdef LOOM_AI_TEST_WORKFLOW_RECOVERY
+#include "workflow_recovery_cases.hpp"
+#endif
 #ifdef LOOM_AI_TEST_SEARCH_RETENTION
 #include "search_retention_cases.hpp"
 #endif
@@ -180,6 +189,20 @@ int main(int argc, char** argv)
         if (args.size() == 7) {
             const QDir packages(args[2]), profile(args[6]);
             const auto port = args[5].toUShort();
+#ifdef LOOM_AI_TEST_SKILL_MENU
+            if (stage.startsWith("--skill-menu-")) {
+                verifySkillTrial(profile.absolutePath());
+                audited = [=](auto& host) { exerciseSkillMenu(host, packages, profile, args[4], port, stage); };
+            }
+#endif
+#ifdef LOOM_AI_TEST_DIAGNOSTICS
+            if (stage.startsWith("--diagnostics-"))
+                audited = [=](auto& host) { exerciseDiagnostics(host, packages, profile, args[4], port, stage); };
+#endif
+#ifdef LOOM_AI_TEST_WORKFLOW_RECOVERY
+            if (stage.startsWith("--workflow-recovery-"))
+                audited = [=](auto& host) { exerciseWorkflowRecovery(host, packages, profile, args[4], port, stage); };
+#endif
 #ifdef LOOM_AI_TEST_SEARCH_RETENTION
             if (stage.startsWith("--search-retention-"))
                 audited = [=](auto& host) { exerciseSearchRetention(host, packages, profile, args[4], port, stage); };
@@ -229,12 +252,20 @@ int main(int argc, char** argv)
                "expected runtime packages [local-model]");
         const auto workspace = reopening || audited || upgradeReopen ? args.last() : trial.path();
         QCoreApplication::setApplicationName("LoomStart-" + QDir(workspace).dirName());
+#ifdef LOOM_AI_TEST_WORKFLOW_RECOVERY
+        if (stage.startsWith("--workflow-recovery-"))
+            verifyWorkflowTrial(workspace);
+#endif
         const int font = QFontDatabase::addApplicationFont(QDir(qEnvironmentVariable("WINDIR")).filePath("Fonts/msyh.ttc"));
         if (font >= 0) app.setFont(QFont(QFontDatabase::applicationFontFamilies(font).value(0)));
         QLibrary uiRuntime(QDir(args[1]).absoluteFilePath("plugin_runtime_ui.dll"));
         uiRuntime.setLoadHints(QLibrary::PreventUnloadHint);
         if (!uiRuntime.load()) throw std::runtime_error(uiRuntime.errorString().toStdString());
-        InstalledHost host(args[1], workspace);
+        auto output = InstalledHost::OutputSupport::Live;
+#ifdef LOOM_AI_TEST_DIAGNOSTICS
+        if (stage.startsWith("--diagnostics-")) output = diagnosticOutput(workspace, stage);
+#endif
+        InstalledHost host(args[1], workspace, output);
 #ifdef LOOM_AI_TEST_PACKAGE_UPGRADE
         if (upgrade) {
             const QDir previous(args[4]), current(args[2]), profile(workspace);
