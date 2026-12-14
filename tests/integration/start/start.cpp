@@ -1,4 +1,7 @@
 #include "../installed_host.hpp"
+#ifdef LOOM_AI_TEST_WORKSPACE_REVIEW
+#include "workspace_review_cases.hpp"
+#endif
 #ifdef LOOM_AI_TEST_REFERENCES
 #include "references_cases.hpp"
 #endif
@@ -174,6 +177,10 @@ int main(int argc, char** argv)
         if (args.size() == 7) {
             const QDir packages(args[2]), profile(args[6]);
             const auto port = args[5].toUShort();
+#ifdef LOOM_AI_TEST_WORKSPACE_REVIEW
+            if (stage.startsWith("--workspace-review-"))
+                audited = [=](auto& host) { exerciseWorkspaceReview(host, packages, profile, args[4], port, stage); };
+#endif
 #ifdef LOOM_AI_TEST_REFERENCES
             if (stage.startsWith("--references-"))
                 audited = [=](auto& host) { exerciseReferences(host, packages, profile, args[4], port, stage); };

@@ -37,6 +37,7 @@ ctest --preset msvc-release
 - `-DLOOM_AI_TEST_GOALS=ON` 需要全部八个包。测试自动标题授权、目标暂停与恢复，在新进程核对标题、目标状态和执行记录，并验证清除目标后仍能回看报告。
 - `-DLOOM_AI_TEST_GOAL_SEARCH=ON` 启用 `start.goal_search`。需八个包、UI 0.8 和 Python 3.9 以上。目标检索被拒后，重开并重新选定目录和批准查询。批准场景由本机 vLLM 选择工具并汇报，其余场景使用合成响应。核对工具调用编号、回执、Files 停用及移动会话后的取消，冷启动不重发。
 - `-DLOOM_AI_TEST_SEARCH_SKILL=ON` 启用 `start.search_skill`。需八个包、Contracts 2.7、UI 和 Session 0.8、Python 3.9 以上。回环服务提供固定的工具选择，本机 vLLM 负责批准场景的两次计量和最终总结。检查审批过期、拒绝、Files 停用、21 条命中只发送前 20 条、重开不重放。回答可引用已批准的片段，其他会话事件只留位置和摘要值。
+- `-DLOOM_AI_TEST_WORKSPACE_REVIEW=ON` 启用 `start.workspace_review`。安装 LLM、UI、Session、Compaction 和 Files 五包，使用 Contracts 2.9、UI 和 Session 0.10 及 Python 3.9 以上。三次启动只连接本机合成服务。核对默认关闭、单轮授权、三种文件变更、模型请求不含文件差异以及重启后只留清单。
 - `-DLOOM_AI_TEST_PERIODIC=ON` 启用 `start.periodic`。需八个包和 Python 3.9 以上。跨三个真实 UTC 分钟边界，四次启动工作台，确认拒绝不创建计划、源文档移除后两次到期按快照执行，再次重启不重播。工作台和模型服务应保持可用，单独预留约三分钟。
 - `-DLOOM_AI_TEST_REMINDERS=ON` 需要全部八个包。创建并修改合成提醒，先拒绝再确认模型的取消建议。另一个提醒到期后，验证原有草稿未被改写，点击加入草稿才追加内容，始终不自动发送。
 - `-DLOOM_AI_TEST_SCHEDULES=ON` 需要全部八个包。通过开始页授权即时资料摘要，分别预约资料摘要和需求覆盖工作流。验证拒绝预约不创建任务、删除合成文件后仍按已确认快照执行，并核对重新打开会话后的报告和执行次数。

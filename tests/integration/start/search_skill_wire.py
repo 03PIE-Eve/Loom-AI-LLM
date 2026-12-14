@@ -165,6 +165,8 @@ class SkillAudit(Audit):
 
 def validate(probe, endpoint):
     root, case = probe.root, probe.case
+    require(not any(p.is_file() for p in (root / "journal" / "workspace-search-artifacts").rglob("*")),
+            "Search skill retained extended hits outside the approved projection")
     uri = (root / "history/history.sqlite3").as_uri() + "?mode=ro"
     receipts = [json.loads(path.read_bytes()) for path in (root / "journal").glob("*.json")]
     with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:

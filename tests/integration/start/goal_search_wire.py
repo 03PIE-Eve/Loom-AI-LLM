@@ -213,6 +213,8 @@ def verify_turn(probe, db, row, owner, journal, stage):
 
 
 def verify_history(probe, endpoint, stages):
+    require(not any(p.is_file() for p in (probe.root / "journal" / "workspace-search-artifacts").rglob("*")),
+            "Goal search retained extended hits outside the approved projection")
     uri = (probe.root / "history/history.sqlite3").as_uri() + "?mode=ro"
     receipts = [json.loads(path.read_text(encoding="utf-8")) for path in (probe.root / "journal").glob("*.json")]
     with contextlib.closing(sqlite3.connect(uri, uri=True)) as db:
