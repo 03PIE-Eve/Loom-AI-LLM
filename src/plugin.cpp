@@ -23,8 +23,11 @@ public:
             const auto inference = ctx.provide<GatewayPort>({gatewayKey}, gateway);
             if (!inference.hasValue()) return pr::failedTask(inference.error());
             const auto settings = ctx.provide<ModelSettingsPort>({modelSettingsKey}, gateway);
-            return settings.hasValue() ? effect.value().ready() : pr::failedTask(settings.error());
-        }, {}, {pr::ServiceOutput::of<GatewayPort>({gatewayKey}), pr::ServiceOutput::of<ModelSettingsPort>({modelSettingsKey})});
+            if (!settings.hasValue()) return pr::failedTask(settings.error());
+            const auto catalog = ctx.provide<ModelCatalogPort>({modelCatalogKey}, gateway);
+            return catalog.hasValue() ? effect.value().ready() : pr::failedTask(catalog.error());
+        }, {}, {pr::ServiceOutput::of<GatewayPort>({gatewayKey}), pr::ServiceOutput::of<ModelSettingsPort>({modelSettingsKey}),
+                pr::ServiceOutput::of<ModelCatalogPort>({modelCatalogKey})});
         const auto child = root.inject(publisher);
         return child.hasValue() ? pr::completedTask() : pr::failedTask(child.error());
     }

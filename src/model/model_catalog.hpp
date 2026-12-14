@@ -10,6 +10,11 @@ struct ModelCatalogResult {
     QStringList models;
 };
 
+inline bool validModelId(const QString& id)
+{
+    return id.size() <= 512 && !id.contains(QChar::Null) && !id.trimmed().isEmpty();
+}
+
 QUrl modelCatalogEndpoint(const QUrl& chatEndpoint);
 /** nullopt reads the saved credential for this exact chat endpoint. An empty override omits authorization. */
 ModelCatalogResult discoverLocalModels(const QUrl& chatEndpoint, const std::optional<QByteArray>& keyOverride,

@@ -19,6 +19,22 @@ using namespace ports;
 namespace {
 constexpr auto settingsName = "loom-ai-model.json";
 
+// Keep one owner across validation, thread launch, cancellation and completion.
+// QByteArray can share storage with the caller even after a move.
+struct ScopedCredential {
+    explicit ScopedCredential(std::optional<QByteArray> bytes) : value(std::move(bytes))
+    {
+        if (value && !value->isEmpty()) value->detach();
+    }
+    ScopedCredential(ScopedCredential&&) noexcept = default;
+    ScopedCredential(const ScopedCredential&) = delete;
+    ~ScopedCredential()
+    {
+        if (value && !value->isEmpty()) SecureZeroMemory(value->data(), value->size());
+    }
+    std::optional<QByteArray> value;
+};
+
 template<class T>
 pr::Task<T> rejected(QString message, pr::ErrorCode code = pr::ErrorCode::InvalidArgument)
 {
@@ -29,8 +45,7 @@ pr::Task<T> rejected(QString message, pr::ErrorCode code = pr::ErrorCode::Invali
 
 bool valid(const ModelRoute& route)
 {
-    return isLocalModelEndpoint(QUrl(route.endpoint, QUrl::StrictMode)) &&
-        !route.model.trimmed().isEmpty() && route.model.size() <= 512 && !route.model.contains(QChar::Null);
+    return isLocalModelEndpoint(QUrl(route.endpoint, QUrl::StrictMode)) && validModelId(route.model);
 }
 
 bool validToolExchange(const GatewayRequest& input)
@@ -128,22 +143,22 @@ ModelRoute Gateway::current() const
 
 pr::Task<void> Gateway::save(ModelSettingsChange change)
 {
+    ScopedCredential key(std::move(change.newCredential));
     auto& next = change.route;
     next.model = next.model.trimmed();
     next.endpoint = next.endpoint.trimmed();
     if (active_ || lifetime_.isCancellationRequested() || stopping_.token().isCancellationRequested() ||
         next.revision != route_.revision)
         return rejected<void>(tr("模型正在使用或设置已变化，请稍后重试。"), pr::ErrorCode::ConfigConflict);
-    if (!valid(next) || (change.clearCredential && !change.newCredential.isEmpty()))
+    if (!valid(next) || (change.clearCredential && !key.value->isEmpty()))
         return rejected<void>(tr("请选择有效的本机模型和回环端点。"));
     QSaveFile file(file_);
     const auto bytes = QJsonDocument(QJsonObject{{"model", next.model}, {"endpoint", next.endpoint},
                                                 {"image", next.imageInputEnabled}}).toJson(QJsonDocument::Compact);
     if (!QDir().mkpath(QFileInfo(file_).absolutePath()) || !file.open(QIODevice::WriteOnly) ||
         file.write(bytes) != bytes.size()) return rejected<void>(file.errorString(), pr::ErrorCode::ConfigIo);
-    const auto error = commitModelSettings(QUrl(next.endpoint), change.newCredential, change.clearCredential,
+    const auto error = commitModelSettings(QUrl(next.endpoint), *key.value, change.clearCredential,
         [&file] { return file.commit() ? QString{} : file.errorString(); });
-    change.newCredential.fill('\0');
     if (!error.isEmpty()) return rejected<void>(error, pr::ErrorCode::ConfigIo);
     next.revision = route_.revision + 1;
     route_ = next;
@@ -228,11 +243,28 @@ bool Gateway::accepts(const GatewayRequest& request) const
 
 pr::Task<QStringList> Gateway::discover(QString endpoint, pr::CancellationToken cancel)
 {
+    return discover(std::move(endpoint), route_.revision, std::nullopt, cancel);
+}
+
+bool Gateway::supports(const QString& endpoint) const
+{
+    return modelCatalogEndpoint(QUrl(endpoint, QUrl::StrictMode)).isValid();
+}
+
+pr::Task<QStringList> Gateway::discover(QString endpoint, quint64 settingsRevision,
+                                        std::optional<QByteArray> credentialOverride, pr::CancellationToken cancel)
+{
+    ScopedCredential key(std::move(credentialOverride));
+    if (settingsRevision != route_.revision)
+        return rejected<QStringList>(tr("模型设置已变化，请重新打开设置。"), pr::ErrorCode::ConfigConflict);
     const QUrl url(endpoint, QUrl::StrictMode);
     if (!modelCatalogEndpoint(url).isValid()) return rejected<QStringList>(tr("此端点不支持本机模型发现。"));
-    return launch<QStringList>(cancel, [url](const Cancelled& stopped, const TextDelta&, QString& error)
+    // A draft endpoint must not select any stored credential, even one saved
+    // for that exact endpoint during an earlier session.
+    if (!key.value && endpoint != route_.endpoint) key.value.emplace();
+    return launch<QStringList>(cancel, [url, key = std::move(key)](const Cancelled& stopped, const TextDelta&, QString& error)
         -> std::optional<QStringList> {
-        auto result = discoverLocalModels(url, std::nullopt, stopped);
+        auto result = discoverLocalModels(url, key.value, stopped);
         if (result.status == ModelStatus::Completed) return result.models;
         error = result.error;
         return {};

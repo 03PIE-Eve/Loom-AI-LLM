@@ -1,6 +1,7 @@
 #include "gateway.hpp"
 #include <QCoreApplication>
 #include <QTemporaryDir>
+#include <QUuid>
 #include <iostream>
 #include <stdexcept>
 
@@ -19,12 +20,11 @@ void exercise()
     QTemporaryDir directory;
     if (!directory.isValid()) throw std::runtime_error("missing profile");
     Gateway gateway(directory.path(), {});
-    auto route = gateway.current();
-    route.model = "test model";
-    route.endpoint = "https://example.invalid/v1/chat/completions";
+    ModelRoute route{"test model", "https://example.invalid/v1/chat/completions", false, false, 1};
     expect(gateway.save({route}), false, "accepted remote route");
     expect(gateway.discover(route.endpoint, {}), false, "discovery used remote route");
-    route.endpoint = "http://127.0.0.1:25301/v1/chat/completions";
+    route.endpoint = QStringLiteral("http://127.0.0.1:25301/%1/v1/chat/completions")
+        .arg(QUuid::createUuid().toString(QUuid::WithoutBraces));
     expect(gateway.save({route}), true, "save local settings");
     expect(gateway.save({route}), false, "accepted stale editor");
     if (Gateway(directory.path(), {}).current().model != route.model) throw std::runtime_error("lost model");
