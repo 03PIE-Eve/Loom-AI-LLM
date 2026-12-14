@@ -5,6 +5,9 @@
 #ifdef LOOM_AI_TEST_FEATURES
 #include "feature_cases.hpp"
 #endif
+#ifdef LOOM_AI_TEST_READ_ARTIFACT
+#include "read_artifact_cases.hpp"
+#endif
 #ifdef LOOM_AI_TEST_LIFECYCLE
 #include "lifecycle_cases.hpp"
 #endif
@@ -104,6 +107,9 @@ void liveQuestion(InstalledHost& host, QString model, const QDir& packages, [[ma
     host.capture(QDir::current().filePath("start-agent.png"));
 #ifdef LOOM_AI_TEST_FEATURES
     exerciseFeatures(host, packages);
+#endif
+#ifdef LOOM_AI_TEST_READ_ARTIFACT
+    exerciseReadArtifact(host);
 #endif
 #ifdef LOOM_AI_TEST_REMINDERS
     exerciseReminders(host);
