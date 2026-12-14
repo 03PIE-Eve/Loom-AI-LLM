@@ -1,6 +1,6 @@
 # Loom AI LLM
 
-Loom 工作台契约 7 的本机模型网关。提供 `loom.ai.gateway` 和 `loom.ai.model-settings`。负责本机模型列表、模型设置、系统凭据、上下文用量测量、流式调用和取消。插件不创建页签，也不直接读写会话数据库。
+Loom 工作台契约 7 的本机模型网关。提供 `loom.ai.gateway`、`loom.ai.model-settings` 和 `loom.ai.model-catalog`。负责本机模型列表、模型设置、系统凭据、上下文用量测量、流式调用和取消。插件不创建页签，也不直接读写会话数据库。
 
 ## 使用
 
@@ -8,11 +8,13 @@ Loom 工作台契约 7 的本机模型网关。提供 `loom.ai.gateway` 和 `loo
 
 打开「开始」页抽屉，进入模型设置。填写本机 vLLM 的回环端点，例如 `http://127.0.0.1:8000/v1/chat/completions`，刷新模型列表或输入模型 ID，保存后即可发送。无需先配置工作区文件夹。图片输入需当前模型已支持并手动开启。停用压缩后仍可短问答。
 
-凭据按端点存入 Windows 凭据管理器。选择完全卸载 LLM 才清理本插件设置和凭据。会话数据由 Session 单独管理。旧工作台契约的插件需重新构建，本版不导入旧 LLM 历史和设置。
+刷新列表时，当前已保存的端点可以使用原密钥。切换地址或选择清除密钥后默认匿名刷新。新输入的密钥可用于本次刷新，只有保存设置后才会按端点存入 Windows 凭据管理器。
+
+选择完全卸载 LLM 才清理本插件设置和凭据。会话数据由 Session 单独管理。旧工作台契约的插件需重新构建，本版不导入旧 LLM 历史和设置。
 
 ## 开发与验收
 
-使用 Windows x64、MSVC、Qt 5.15.2、PluginRuntime SDK 0.4.0 和单独安装的 [LoomAiContracts 2.1](https://github.com/03PIE-Eve/Loom-AI-Contracts)。设置 `PLUGIN_RUNTIME_WORKBENCH_SDK`、`PLUGIN_RUNTIME_QT5152_ROOT`、`LOOM_AI_CONTRACTS`。
+使用 Windows x64、MSVC、Qt 5.15.2、PluginRuntime SDK 0.4.0 和单独安装的 [LoomAiContracts 2.4.0](https://github.com/03PIE-Eve/Loom-AI-Contracts)。设置 `PLUGIN_RUNTIME_WORKBENCH_SDK`、`PLUGIN_RUNTIME_QT5152_ROOT`、`LOOM_AI_CONTRACTS`。
 
 ```powershell
 cmake --preset msvc-release

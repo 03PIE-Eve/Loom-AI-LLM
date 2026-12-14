@@ -41,6 +41,7 @@ int main(int argc, char** argv)
     // The local peer accepts TCP but never responds to TLS. No certificate or external network is used.
     const QUrl endpoint(QStringLiteral("https://127.0.0.1:%1/%2").arg(ntohs(address.sin_port))
                         .arg(QUuid::createUuid().toString(QUuid::WithoutBraces)));
+    if (hasModelCredential(endpoint)) return 1;
     Key cleanup{endpoint};
     if (!saveModelCredential(endpoint, "offline-loopback-test").isEmpty()) return 1;
     ModelRequest request;
