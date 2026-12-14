@@ -1,0 +1,155 @@
+#include "../installed_host.hpp"
+#include <loom_ai/gateway.hpp>
+#include <QApplication>
+#include <QAbstractButton>
+#include <QDir>
+#include <QFontDatabase>
+#include <QLabel>
+#include <QLineEdit>
+#include <QListWidget>
+#include <QLibrary>
+#include <QPlainTextEdit>
+#include <QProcess>
+#include <QStandardPaths>
+#include <QTemporaryDir>
+#include <QTextBrowser>
+#include <QToolButton>
+#include <iostream>
+
+namespace {
+template<class T>
+T* visible(const char* name)
+{
+    for (auto* top : QApplication::topLevelWidgets()) {
+        for (auto* child : top->findChildren<T*>(QString::fromLatin1(name)))
+            if (child->isVisible()) return child;
+    }
+    return nullptr;
+}
+
+void click(const char* name)
+{
+    QAbstractButton* control = nullptr;
+    until([&] { control = visible<QAbstractButton>(name); return control && control->isEnabled(); }, name);
+    control->click();
+}
+
+void liveQuestion(InstalledHost& host, QString model, const QDir& packages)
+{
+    click("LoomAiModel");
+    until([] { return visible<QLineEdit>("LoomAiModelId"); }, "model settings did not open");
+    visible<QLineEdit>("LoomAiEndpoint")->setText("http://127.0.0.1:8000/v1/chat/completions");
+    visible<QLineEdit>("LoomAiModelId")->setText(model);
+    click("LoomAiSaveModel");
+    until([] { return !visible<QLineEdit>("LoomAiModelId"); }, "model settings did not save");
+    const auto ask = [](QString question, int replies) {
+        auto* composer = visible<QPlainTextEdit>("LoomAiComposer");
+        verify(composer && composer->isEnabled(), "start composer is disabled");
+        composer->setPlainText(question);
+        click("LoomAiSend");
+        until([&] {
+            if (auto* error = visible<QLabel>("LoomAiError"); error && !error->text().isEmpty())
+                throw std::runtime_error(error->text().toStdString());
+            int count = 0;
+            for (auto* top : QApplication::topLevelWidgets()) {
+                for (auto* reply : top->findChildren<QTextBrowser*>("LoomAiReply"))
+                    if (reply->isVisible() && !reply->toPlainText().trimmed().isEmpty()) ++count;
+            }
+            return count >= replies && !visible<QAbstractButton>("LoomAiStop");
+        }, "local model did not reply", 75000);
+        std::cout << "Local model reply " << replies << " displayed.\n" << std::flush;
+    };
+    ask("仅回复数字 42。", 1);
+    click("PluginRuntimeStartPageDrawer");
+    until([&] { return !host.chat(); }, "expanded list did not hide chat");
+    host.showChat();
+    ask("请再重复一次刚才的数字。", 2);
+    host.capture(QDir::current().filePath("start-live.png"));
+    if (!packages.exists("loom_ai_agent.pluginpkg")) return;
+    verify(!visible<QAbstractButton>("LoomAiMode"), "Agent available without a provider");
+    host.install(packages.filePath("loom_ai_tool_files.pluginpkg"), "org.loom.ai.tool.files");
+    host.install(packages.filePath("loom_ai_tool_materials.pluginpkg"), "org.loom.ai.tool.materials");
+    host.install(packages.filePath("loom_ai_agent.pluginpkg"), "org.loom.ai.agent");
+    host.installed("org.loom.ai.harness");
+    host.showChat();
+    click("LoomAiMode");
+    ask("请直接回复数字 43，不使用任何工具。", 3);
+    host.capture(QDir::current().filePath("start-agent.png"));
+    click("LoomAiMode");
+    host.setEnabled("org.loom.ai.harness", false);
+    until([] { return !visible<QAbstractButton>("LoomAiMode"); }, "invalid agent mode after losing Harness");
+    verify(host.chat() != nullptr, "lost basic chat after disabling Harness");
+}
+}
+
+int main(int argc, char** argv)
+{
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+    QApplication app(argc, argv);
+    QStandardPaths::setTestModeEnabled(true);
+    QCoreApplication::setOrganizationName("LoomAiIntegration");
+    QTemporaryDir trial;
+    try {
+        const auto args = app.arguments();
+        const bool reopening = args.size() == 5 && args[3] == "--reopen";
+        verify(trial.isValid() && (args.size() == 3 || args.size() == 4 || reopening), "expected runtime packages [local-model]");
+        const auto workspace = reopening ? args.last() : trial.path();
+        QCoreApplication::setApplicationName("LoomStart-" + QDir(workspace).dirName());
+        const int font = QFontDatabase::addApplicationFont(QDir(qEnvironmentVariable("WINDIR")).filePath("Fonts/msyh.ttc"));
+        if (font >= 0) app.setFont(QFont(QFontDatabase::applicationFontFamilies(font).value(0)));
+        QLibrary uiRuntime(QDir(args[1]).absoluteFilePath("plugin_runtime_ui.dll"));
+        uiRuntime.setLoadHints(QLibrary::PreventUnloadHint);
+        if (!uiRuntime.load()) throw std::runtime_error(uiRuntime.errorString().toStdString());
+        InstalledHost host(args[1], workspace);
+        if (!reopening) {
+            auto absent = [&] { return !host.chat() && !visible<QToolButton>("PluginRuntimeStartPageDrawer"); };
+            verify(absent(), "drawer present without plugins");
+            host.install(QDir(args[2]).filePath("loom_ai_llm.pluginpkg"), "org.loom.ai.llm");
+            for (auto id : {"org.loom.ai.ui", "org.loom.ai.session", "org.loom.ai.compaction"}) host.installed(id);
+            host.showChat();
+            host.setEnabled("org.loom.ai.compaction", false);
+            host.showChat();
+            if (args.size() == 4) liveQuestion(host, args[3], QDir(args[2]));
+            for (auto id : {"org.loom.ai.ui", "org.loom.ai.session", "org.loom.ai.llm"}) {
+                host.setEnabled(id, false);
+                until(absent, "unavailable provider left a clickable drawer");
+                host.setEnabled(id, true);
+                host.showChat();
+            }
+        }
+        if (args.size() == 4 || reopening) {
+            host.showChat();
+            click("LoomAiSessionsToggle");
+            QListWidget* list = nullptr;
+            until([&] {
+                list = visible<QListWidget>("LoomAiSessions");
+                return list && list->count() > 0;
+            }, "lost saved conversation on reactivation");
+            for (int i = 0; i < list->count(); ++i)
+                if (!list->item(i)->data(Qt::UserRole).toString().isEmpty()) {
+                    list->itemActivated(list->item(i));
+                    break;
+                }
+            until([&] {
+                auto replies = host.chat()->findChildren<QTextBrowser*>("LoomAiReply");
+                return replies.size() == (QDir(args[2]).exists("loom_ai_agent.pluginpkg") ? 3 : 2)
+                       && !replies.front()->toPlainText().isEmpty()
+                       && !replies.back()->toPlainText().isEmpty();
+            }, "saved conversation did not replay all replies");
+            verify(!visible<QAbstractButton>("LoomAiStop"), "replay restarted generation");
+            if (reopening) host.capture(QDir::current().filePath("start-reopen.png"));
+        }
+        host.close();
+        if (args.size() == 4) {
+            QProcess reopened;
+            reopened.setProcessChannelMode(QProcess::ForwardedChannels);
+            reopened.start(app.applicationFilePath(), {args[1], args[2], "--reopen", workspace});
+            verify(reopened.waitForFinished(30000) && reopened.exitStatus() == QProcess::NormalExit &&
+                   reopened.exitCode() == 0, "new process could not reload saved conversation");
+        }
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << "Start integration: " << error.what() << '\n';
+        return 1;
+    }
+}

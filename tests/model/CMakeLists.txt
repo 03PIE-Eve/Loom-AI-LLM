@@ -1,3 +1,6 @@
+add_executable(loom_ai_gateway_tests gateway_service.cpp)
+target_link_libraries(loom_ai_gateway_tests PRIVATE loom_ai_gateway)
+add_test(NAME loom_ai.gateway_service COMMAND loom_ai_gateway_tests)
 add_executable(loom_ai_model_tests model_tests.cpp)
 target_link_libraries(loom_ai_model_tests PRIVATE loom_ai_model LoomAi::Contracts)
 if(MSVC)

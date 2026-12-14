@@ -1,15 +1,41 @@
 {
-  "formatVersion": 1,
-  "kind": "business",
-  "name": "Loom AI",
+  "formatVersion": 2,
+  "kind": "service",
+  "name": "Loom AI LLM",
   "publisher": "Loom AI",
   "categories": [
     "Workspace"
   ],
-  "description": "Multi-turn AI conversations, model settings and session history.",
+  "description": "Local model discovery, credentials, token measurement and streamed inference.",
   "repository": "https://github.com/03PIE-Eve/Loom-AI-LLM",
   "updateSource": {
     "repository": "https://github.com/03PIE-Eve/Loom-AI-LLM",
     "repositoryId": 1489708266
-  }
+  },
+  "companions": [
+    {
+      "moduleId": "org.loom.ai.ui",
+      "repository": "https://github.com/03PIE-Eve/Loom-AI-UI",
+      "repositoryId": 1495785156,
+      "minVersion": "0.1.0",
+      "maxVersion": "1.0.0",
+      "optional": false
+    },
+    {
+      "moduleId": "org.loom.ai.session",
+      "repository": "https://github.com/03PIE-Eve/Loom-AI-Session",
+      "repositoryId": 1495785245,
+      "minVersion": "0.1.0",
+      "maxVersion": "1.0.0",
+      "optional": false
+    },
+    {
+      "moduleId": "org.loom.ai.compaction",
+      "repository": "https://github.com/03PIE-Eve/Loom-AI-Compaction",
+      "repositoryId": 1495785348,
+      "minVersion": "0.1.0",
+      "maxVersion": "1.0.0",
+      "optional": true
+    }
+  ]
 }
