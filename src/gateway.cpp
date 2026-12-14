@@ -246,12 +246,28 @@ pr::Task<QStringList> Gateway::discover(QString endpoint, pr::CancellationToken 
 pr::Task<GatewayReply> Gateway::generate(GatewayRequest input, std::function<void(QString)> delta)
 {
     if (!accepts(input)) return rejected<GatewayReply>(tr("模型未配置、路由已更改或消息为空。"));
-    return launch<GatewayReply>(input.cancel, [request = toRequest(input)](const Cancelled& stopped,
+    auto wire = toRequest(input);
+    if (input.output == GatewayOutput::ConversationTitle) {
+        if (input.messages.size() != 1 || input.messages.front().role != "user")
+            return rejected<GatewayReply>(tr("自动标题只接受首条提问。"));
+        auto title = conversationTitleRequest(wire.config, input.messages.front().text);
+        if (!title) return rejected<GatewayReply>(tr("该模型或提问不支持自动标题。"));
+        wire = std::move(*title);
+    }
+    return launch<GatewayReply>(input.cancel, [request = std::move(wire)](const Cancelled& stopped,
         const TextDelta& receive, QString& error) -> std::optional<GatewayReply> {
-        const auto result = runModel(request, stopped, receive);
+        auto result = runModel(request, stopped, receive);
         if (result.status == ModelStatus::Failed) {
             error = result.error;
             return {};
+        }
+        if (request.output == ModelOutput::ConversationTitle && result.status == ModelStatus::Completed) {
+            auto title = decodeConversationTitle(result.text);
+            if (!title) {
+                error = QStringLiteral("模型未返回有效的会话标题。");
+                return {};
+            }
+            result.text = std::move(*title);
         }
         QSet<QString> names, ids;
         for (const auto& tool : request.tools)

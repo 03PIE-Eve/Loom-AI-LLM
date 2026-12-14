@@ -47,6 +47,11 @@ void exercise()
     expect(gateway.generate(request, {}), false, "unpaired tool result");
     request.continuation = {};
     request.tools.clear();
+    request.output = GatewayOutput::ConversationTitle;
+    request.messages.prepend({"system", "do not forward this"});
+    expect(gateway.generate(request, {}), false, "accepted system message for automatic title");
+    request.messages.removeFirst();
+    request.output = GatewayOutput::Text;
     request.image = GatewayImage{{}, "image/jpeg", route.model, route.endpoint};
     expect(gateway.generate(request, {}), false, "image disabled");
     request.image.reset();

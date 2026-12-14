@@ -3,15 +3,20 @@
 
 #include <loom_ai/session.hpp>
 #include <loom_ai/skills.hpp>
+#include <loom_ai/workflow_session.hpp>
 #include <QAbstractButton>
 #include <QCheckBox>
+#include <QComboBox>
 #include <QDir>
 #include <QFile>
 #include <QFileDialog>
 #include <QLabel>
 #include <QListWidget>
 #include <QPlainTextEdit>
+#include <QSet>
 #include <QTemporaryDir>
+#include <QTextBrowser>
+#include <QTreeWidget>
 #include <algorithm>
 #include <iostream>
 
@@ -59,6 +64,12 @@ public:
         question();
         archive();
         skill();
+        archive();
+        children("delegated-review", "delegated", {"delegated-review"});
+        archive();
+        children("team-text", "team", {"reviewer", "summarizer"});
+        archive();
+        workflow();
         archive();
         command(SessionAction::Select, original);
         send("/agent");
@@ -274,6 +285,115 @@ private:
             return event.kind == "skill_activated" && event.text == version;
         }), "selected skill version was not activated");
         std::cout << "Activated the installed summary skill.\n" << std::flush;
+    }
+
+    template<class Port, class Snapshot>
+    Snapshot projection(const char* key) const
+    {
+        Snapshot result;
+        checked(host.service<Port>({key}).withService([&](Port& service) {
+            auto subscription = service.watch([&](const Snapshot& value) { result = value; });
+            verify(subscription && result.sessionId == state.selectedId, "stale session projection");
+        }));
+        return result;
+    }
+
+    void openResource(const QString& type)
+    {
+        const auto session = state.selectedId;
+        command(SessionAction::Select);
+        command(SessionAction::Select, session);
+        auto* resource = control<QAbstractButton>("LoomAiTurnResource");
+        verify(resource->property("resourceType").toString() == type, "wrong resource on a reopened turn");
+        resource->click();
+    }
+
+    void exportedReport(const QString& expected)
+    {
+        QTemporaryDir exportDir;
+        verify(exportDir.isValid() && !expected.trimmed().isEmpty(), "missing report or export directory");
+        auto* dialog = control<QDialog>("LoomAiReportPreview");
+        verify(!control<QTextBrowser>("LoomAiReportContent")->toPlainText().trimmed().isEmpty(), "empty report preview");
+        click("LoomAiExportMarkdown");
+        auto* picker = control<QFileDialog>("LoomAiReportPicker");
+        const auto path = exportDir.filePath("result.md");
+        picker->selectFile(path);
+        const auto selection = picker->selectedFiles();
+        verify(selection.size() == 1 && selection.first() == path, "export path outside the test directory");
+        static_cast<QDialog*>(picker)->accept();
+        QFile exported(path);
+        verify(exported.open(QIODevice::ReadOnly) && QString::fromUtf8(exported.readAll()).trimmed() == expected.trimmed(),
+               "exported report differs from the saved report");
+        dialog->reject();
+    }
+
+    void children(const QString& preset, const QString& resource, QSet<QString> expected)
+    {
+        verify(std::any_of(state.presets.cbegin(), state.presets.cend(), [&](const auto& item) {
+            return item.id == preset;
+        }), "missing child report preset");
+        send("/" + preset);
+        send("虚构的活动方案如下。周日举办纸飞机展示，场地限容十人，已报名十二人，请简短评估。");
+        const auto turn = completed();
+        verify(turn.presetId == preset, "wrong child report preset");
+        openResource(resource);
+        const auto details = projection<SessionDetailsPort, SessionDetailsSnapshot>(sessionDetailsKey);
+        auto* roles = control<QComboBox>("LoomAiChildRoles");
+        verify(roles->count() == expected.size() && roles->count() == details.reports.size(), "missing child reports");
+        for (int i = 0; i < roles->count(); ++i) {
+            roles->setCurrentIndex(i);
+            const auto& child = details.reports.at(i);
+            verify(child.runId == turn.runId && !child.childId.isEmpty() && expected.remove(child.role) &&
+                   child.status == "completed" && child.error.isEmpty() &&
+                   !control<QTextBrowser>("LoomAiChildReportText")->toPlainText().trimmed().isEmpty(),
+                   "incomplete or unrelated child report");
+            click("LoomAiChildExport");
+            exportedReport(child.report);
+        }
+        auto* dialog = control<QDialog>("LoomAiChildReports");
+        verify(dialog->grab().save("start-" + preset + ".png"), "cannot capture child report");
+        dialog->reject();
+        std::cout << "Reopened and exported verified " << preset.toStdString() << " reports.\n" << std::flush;
+    }
+
+    void workflow()
+    {
+        send("/workflow");
+        auto* names = control<QComboBox>("LoomAiWorkflowTemplate");
+        const QString id = "requirements-coverage/v1";
+        const int index = names->findData(id);
+        verify(index >= 0, "requirements workflow is unavailable");
+        names->setCurrentIndex(index);
+        const QVector<WorkflowTextField> inputs{{"requirements", "允许登录。"}, {"proposal", "登录页允许登录。"}};
+        const auto fields = control<QDialog>("LoomAiWorkflowEditor")->findChildren<QPlainTextEdit*>("LoomAiWorkflowInput");
+        for (auto* field : fields)
+            for (const auto& input : inputs)
+                if (field->isVisible() && field->property("fieldId").toString() == input.id) field->setPlainText(input.text);
+        click("LoomAiWorkflowStart");
+        until([&] { return !visible<QDialog>("LoomAiWorkflowEditor"); }, "workflow form was not accepted");
+        const auto turn = completed();
+        verify(turn.presetId == "workflow-template", "workflow did not create its own turn");
+        openResource("workflow");
+        const auto saved = projection<WorkflowSessionPort, WorkflowSessionSnapshot>(workflowSessionKey);
+        verify(saved.workflows.size() == 1, "expected one persisted workflow");
+        const auto& result = saved.workflows.first();
+        verify(validWorkflowIdentity(result.identity) && result.identity.templateId == id &&
+               result.identity.owner.runId == turn.runId && result.identity.owner.conversationId == state.selectedId &&
+               result.identity.inputSha256 == workflowInputDigest(id, inputs) && result.status == WorkflowStatus::Completed,
+               "workflow result does not match the approved inputs");
+        const QStringList order{"extract-requirements", "review-coverage", "publish-report"};
+        auto* stages = control<QTreeWidget>("LoomAiWorkflowStages");
+        verify(result.stages.size() == order.size() && stages->topLevelItemCount() == order.size(),
+               "incomplete workflow timeline");
+        for (int i = 0; i < result.stages.size(); ++i)
+            verify(result.stages[i].status == WorkflowStatus::Completed && result.stages[i].id == order[i] &&
+                   stages->topLevelItem(i)->data(0, Qt::UserRole).toString() == order[i],
+                   "wrong workflow stage status or order");
+        verify(control<QDialog>("LoomAiWorkflowStatus")->grab().save("start-workflow.png"), "cannot capture workflow status");
+        click("LoomAiWorkflowReport");
+        exportedReport(result.report);
+        control<QDialog>("LoomAiWorkflowStatus")->reject();
+        std::cout << "Completed all three workflow stages and exported the persisted report.\n" << std::flush;
     }
 
     InstalledHost& host;
