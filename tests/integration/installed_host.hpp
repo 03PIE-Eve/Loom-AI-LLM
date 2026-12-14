@@ -64,6 +64,12 @@ public:
         return kernel_->services().find<T>({key}).hasValue();
     }
 
+    template<class T>
+    plugin_runtime::ServiceRef<T> service(const plugin_runtime::ServiceKey& key) const
+    {
+        return checked(kernel_->services().find<T>({key}));
+    }
+
 private:
     plugin_runtime::RuntimeId mount(const QString& manifest, plugin_runtime::module::QtPlugin contract,
                                     const plugin_runtime::RealmMap& realms = {});

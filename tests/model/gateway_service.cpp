@@ -37,6 +37,9 @@ void exercise()
     request.tools.append({"inspect", "1", {{"name", "inspect"}}});
     expect(gateway.generate(request, {}), false, "included direct bytes in tool request");
     request.materials.clear();
+    request.output = GatewayOutput::Plan;
+    expect(gateway.generate(request, {}), false, "plan has tools");
+    request.output = GatewayOutput::Text;
     request.tools.append(request.tools.front());
     expect(gateway.generate(request, {}), false, "duplicate tool");
     request.tools.removeLast();

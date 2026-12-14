@@ -66,7 +66,15 @@ ModelRequest toRequest(const GatewayRequest& input)
     ModelRequest request;
     request.config = {ModelProvider::Vllm, input.route.model, QUrl(input.route.endpoint), input.route.imageInputEnabled};
     request.approvedEndpoint = request.config.endpoint;
-    if (input.summary) request.output = ModelOutput::ContextSummary;
+    switch (input.output) {
+    case GatewayOutput::Text: request.output = input.summary ? ModelOutput::ContextSummary : ModelOutput::Text; break;
+    case GatewayOutput::Plan: request.output = ModelOutput::Plan; break;
+    case GatewayOutput::GoalRound: request.output = ModelOutput::GoalRound; break;
+    case GatewayOutput::GoalControl: request.output = ModelOutput::GoalControl; break;
+    case GatewayOutput::ReminderProposal: request.output = ModelOutput::ReminderProposal; break;
+    case GatewayOutput::ConversationTitle: request.output = ModelOutput::ConversationTitle; break;
+    case GatewayOutput::WorkflowStage: request.output = ModelOutput::WorkflowStage; break;
+    }
     for (const auto& item : input.materials)
         request.materials.append(ModelMaterial{item.name, item.text, true});
     if (input.image) {
@@ -200,6 +208,11 @@ pr::Task<T> Gateway::launch(pr::CancellationToken cancel, Work work, std::functi
 bool Gateway::accepts(const GatewayRequest& request) const
 {
     const auto& selected = request.route;
+    if (request.output != GatewayOutput::Text) {
+        if (request.summary || request.image || !request.materials.isEmpty() || !request.materialIds.isEmpty()) return false;
+        if (request.output != GatewayOutput::GoalControl &&
+            (!request.tools.isEmpty() || !request.continuation.isEmpty())) return false;
+    }
     if (!request.tools.isEmpty() || !request.continuation.isEmpty() || !request.materialIds.isEmpty()) {
         if (request.summary || request.image || !request.materials.isEmpty() || !validToolExchange(request)) return false;
     }

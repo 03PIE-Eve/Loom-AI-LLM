@@ -1,4 +1,7 @@
 #include "../installed_host.hpp"
+#ifdef LOOM_AI_TEST_FEATURES
+#include "feature_cases.hpp"
+#endif
 #include <loom_ai/gateway.hpp>
 #include <QApplication>
 #include <QAbstractButton>
@@ -65,6 +68,9 @@ void liveQuestion(InstalledHost& host, QString model, const QDir& packages)
     host.showChat();
     ask("请再重复一次刚才的数字。", 2);
     host.capture(QDir::current().filePath("start-live.png"));
+#ifdef LOOM_AI_TEST_FEATURES
+    verify(packages.exists("loom_ai_agent.pluginpkg"), "feature testing requires the Agent package");
+#endif
     if (!packages.exists("loom_ai_agent.pluginpkg")) return;
     verify(!visible<QAbstractButton>("LoomAiMode"), "Agent available without a provider");
     host.install(packages.filePath("loom_ai_tool_files.pluginpkg"), "org.loom.ai.tool.files");
@@ -75,6 +81,9 @@ void liveQuestion(InstalledHost& host, QString model, const QDir& packages)
     click("LoomAiMode");
     ask("请直接回复数字 43，不使用任何工具。", 3);
     host.capture(QDir::current().filePath("start-agent.png"));
+#ifdef LOOM_AI_TEST_FEATURES
+    exerciseFeatures(host, packages);
+#endif
     click("LoomAiMode");
     host.setEnabled("org.loom.ai.harness", false);
     until([] { return !visible<QAbstractButton>("LoomAiMode"); }, "invalid agent mode after losing Harness");
