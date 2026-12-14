@@ -37,8 +37,8 @@ class Audit(BaseHTTPRequestHandler):
 
 
 @contextlib.contextmanager
-def audit(port, permitted, count):
-    with HTTPServer(("127.0.0.1", 0), Audit) as server:
+def audit(port, permitted, count, handler=Audit):
+    with HTTPServer(("127.0.0.1", 0), handler) as server:
         server.upstream = int(port)
         if server.server_port == server.upstream:
             raise RuntimeError("Loopback model port is unavailable")
