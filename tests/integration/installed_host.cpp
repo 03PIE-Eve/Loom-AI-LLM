@@ -170,12 +170,22 @@ pr::Result<wb::LoadedWorkspaceRuntime> InstalledHost::loadWorkspacePackage(const
     }
 }
 
+pr::Task<pr::ui::ExtensionPreview> InstalledHost::previewPackage(const QString& package) const
+{
+    return controls_->preview(package);
+}
+
+pr::Task<void> InstalledHost::installReviewed(const pr::ui::ExtensionPreview& review)
+{
+    return controls_->installReviewed(review);
+}
+
 QString InstalledHost::install(const QString& package, const QString& expectedModuleId)
 {
-    const auto review = settled(controls_->preview(package));
+    const auto review = settled(previewPackage(package));
     verify(review.item.id == expectedModuleId && !review.sha256.isEmpty(),
         "the package review did not identify the expected module");
-    settled(controls_->installReviewed(review));
+    settled(installReviewed(review));
     verify(installed(expectedModuleId).packageHash == review.sha256, "reviewed archive digest was not installed");
     return review.sha256;
 }
@@ -194,6 +204,24 @@ bool InstalledHost::hasExtension(const QString& moduleId) const
     const auto inventory = checked(controls_->list());
     return std::any_of(inventory.cbegin(), inventory.cend(),
         [&](const auto& entry) { return entry.id == moduleId || entry.moduleId == moduleId; });
+}
+
+QString InstalledHost::activeModuleVersion(const QString& moduleId) const
+{
+    // The catalog can already select a newer package while the previous DLL remains active.
+    const auto sources = checked(controls_->outputSources());
+    const auto running = checked(kernel_->snapshot());
+    for (const auto& source : sources) {
+        if (source.moduleId != moduleId.toStdString()) continue;
+        for (const auto& instance : running.instances) {
+            if (instance.runtime != source.runtime || instance.state != pr::InstanceState::Active) continue;
+            const auto origin = checked(pr::module::ModuleManager().runtimeOrigin(instance.runtime));
+            verify(origin && origin->generation == source.generation && origin->moduleId == source.moduleId &&
+                   origin->pluginId == source.pluginId, "active module does not match the loaded generation");
+            return QString::fromStdString(source.moduleVersion);
+        }
+    }
+    return {};
 }
 
 void InstalledHost::setEnabled(const QString& moduleId, bool enabled)

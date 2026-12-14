@@ -19,6 +19,10 @@ class Audit(BaseHTTPRequestHandler):
             self.send_error(400, "Unexpected request during installed verification")
             return
         server.events[index] = True
+        self.forward(index, payload)
+
+    def forward(self, index, payload):
+        server = self.server
         with contextlib.closing(http.client.HTTPConnection("127.0.0.1", server.upstream, timeout=75)) as upstream:
             upstream.request("POST", self.path, payload, {"Content-Type": "application/json", "Accept": "text/event-stream"})
             response = upstream.getresponse()

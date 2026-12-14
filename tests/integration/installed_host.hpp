@@ -42,8 +42,11 @@ public:
     InstalledHost(const QString& runtime, const QString& workspace, OutputSupport output = OutputSupport::Live);
     ~InstalledHost();
 
+    plugin_runtime::Task<plugin_runtime::ui::ExtensionPreview> previewPackage(const QString& package) const;
+    plugin_runtime::Task<void> installReviewed(const plugin_runtime::ui::ExtensionPreview& review);
     QString install(const QString& package, const QString& expectedModuleId);
     plugin_runtime::ui::ExtensionItem installed(const QString& moduleId) const;
+    QString activeModuleVersion(const QString& moduleId) const;
     bool hasExtension(const QString& moduleId) const;
     void setEnabled(const QString& moduleId, bool enabled);
     void remove(const QString& moduleId, bool removeWorkspaceConfiguration = false);
