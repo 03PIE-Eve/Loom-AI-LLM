@@ -141,14 +141,10 @@ pr::Task<void> Gateway::save(ModelSettingsChange change)
                                                 {"image", next.imageInputEnabled}}).toJson(QJsonDocument::Compact);
     if (!QDir().mkpath(QFileInfo(file_).absolutePath()) || !file.open(QIODevice::WriteOnly) ||
         file.write(bytes) != bytes.size()) return rejected<void>(file.errorString(), pr::ErrorCode::ConfigIo);
-    QString error;
-    if (change.clearCredential) error = clearModelCredential(QUrl(next.endpoint));
-    else if (!change.newCredential.isEmpty()) {
-        error = saveModelCredential(QUrl(next.endpoint), QString::fromUtf8(change.newCredential));
-        change.newCredential.fill('\0');
-    }
+    const auto error = commitModelSettings(QUrl(next.endpoint), change.newCredential, change.clearCredential,
+        [&file] { return file.commit() ? QString{} : file.errorString(); });
+    change.newCredential.fill('\0');
     if (!error.isEmpty()) return rejected<void>(error, pr::ErrorCode::ConfigIo);
-    if (!file.commit()) return rejected<void>(file.errorString(), pr::ErrorCode::ConfigIo);
     next.revision = route_.revision + 1;
     route_ = next;
     return pr::completedTask();

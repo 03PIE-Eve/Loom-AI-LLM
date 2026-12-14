@@ -212,8 +212,16 @@ static bool credentialScope()
     const QUrl b(QStringLiteral("http://127.0.0.1/%1/b").arg(path));
     struct Clean { QUrl endpoint; ~Clean() { clearModelCredential(endpoint); } } clean{a};
     VERIFY(!hasModelCredential(a) && !hasModelCredential(b));
+    const auto fail = [] { return QStringLiteral("simulated write failure"); };
+    VERIFY(commitModelSettings(a, "temporary-test-token", false, fail) == fail());
+    VERIFY(!hasModelCredential(a));
     VERIFY(saveModelCredential(a, "offline-test-token").isEmpty());
     VERIFY(hasModelCredential(a) && !hasModelCredential(b));
+    VERIFY(commitModelSettings(a, {}, true, fail) == fail());
+    VERIFY(hasModelCredential(a));
+    bool committed = false;
+    VERIFY(!commitModelSettings(a, "invalid\nkey", false, [&] { committed = true; return QString{}; }).isEmpty());
+    VERIFY(!committed && hasModelCredential(a));
     VERIFY(clearModelCredential(b).isEmpty() && hasModelCredential(a));
     VERIFY(clearModelCredential(a).isEmpty() && !hasModelCredential(a));
     return true;

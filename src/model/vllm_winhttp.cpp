@@ -217,6 +217,28 @@ QString clearModelCredential(const QUrl& endpoint)
     return QStringLiteral("Windows Credential Manager could not remove the model credential.");
 }
 
+QString commitModelSettings(const QUrl& endpoint, const QByteArray& replacement, bool clear,
+                            const std::function<QString()>& commit)
+{
+    if (!clear && replacement.isEmpty()) return commit();
+    if (!isLocalModelEndpoint(endpoint) || (clear && !replacement.isEmpty()))
+        return QStringLiteral("Invalid model credential change.");
+    CREDENTIALW* raw = nullptr;
+    if (!CredReadW(credentialTarget(endpoint).c_str(), CRED_TYPE_GENERIC, 0, &raw)
+        && GetLastError() != ERROR_NOT_FOUND)
+        return QStringLiteral("Could not check the local model credential.");
+    Credential previous(raw);
+    if (clear && !previous) return commit();
+    const auto changed = clear ? clearModelCredential(endpoint)
+                               : saveModelCredential(endpoint, QString::fromUtf8(replacement));
+    if (!changed.isEmpty()) return changed;
+    const auto error = commit();
+    if (error.isEmpty()) return {};
+    const bool restored = previous ? CredWriteW(previous.get(), 0) != FALSE
+                                   : clearModelCredential(endpoint).isEmpty();
+    return restored ? error : QStringLiteral("配置保存失败，原有凭据未能恢复，请检查该端点的系统凭据。");
+}
+
 bool hasModelCredential(const QUrl& endpoint)
 {
     if (!isLocalModelEndpoint(endpoint)) return false;
