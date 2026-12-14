@@ -11,6 +11,7 @@
 #include <QFile>
 #include <QFileDialog>
 #include <QLabel>
+#include <QLineEdit>
 #include <QListWidget>
 #include <QPlainTextEdit>
 #include <QSet>
@@ -65,11 +66,12 @@ public:
         archive();
         skill();
         archive();
-        children("delegated-review", "delegated", {"delegated-review"});
-        archive();
-        children("team-text", "team", {"reviewer", "summarizer"});
-        archive();
-        workflow();
+        // Reuse one parent so that a run-only child picker and a per-message
+        // report button cannot accidentally satisfy the catalog checks.
+        const auto delegated = children("delegated-review", "delegated", {"delegated-review"});
+        const auto team = children("team-text", "team", {"reviewer", "summarizer"});
+        const auto report = workflow();
+        browseResults(delegated, team, report);
         archive();
         command(SessionAction::Select, original);
         send("/agent");
@@ -280,6 +282,10 @@ private:
             if (skillCommandName(preset.id) == "loom.summary") version = preset.id;
         verify(!version.isEmpty(), "summary skill unavailable");
         send("/loom.summary");
+        auto* scope = control<QLabel>("LoomAiSkillScope");
+        verify(scope->textFormat() == Qt::PlainText && scope->toolTip() == version &&
+               scope->text().contains("仅发送本轮输入的文字") && scope->text().contains("不附加历史"),
+               "installed text skill omitted the exact identity or message scope");
         send("摘要这份虚构的活动记录。周一准备纸张，周二举办纸飞机比赛，周三公布获奖名单。");
         const auto turn = completed();
         verify(turn.presetId == version && std::any_of(turn.events.cbegin(), turn.events.cend(), [&](const auto& event) {
@@ -299,12 +305,22 @@ private:
         return result;
     }
 
-    void openResource(const QString& type)
+    void openResource(const QString& type, const QString& run)
     {
         const auto session = state.selectedId;
         command(SessionAction::Select);
         command(SessionAction::Select, session);
-        auto* resource = control<QAbstractButton>("LoomAiTurnResource");
+        QAbstractButton* resource = nullptr;
+        until([&] {
+            checkUi();
+            if (!host.chat()) return false;
+            for (auto* button : host.chat()->findChildren<QAbstractButton*>("LoomAiTurnResource")) {
+                if (!button->isVisible() || !button->isEnabled() || button->property("runId").toString() != run) continue;
+                resource = button;
+                return true;
+            }
+            return false;
+        }, "missing saved resource for the reopened turn");
         verify(resource->property("resourceType").toString() == type, "wrong resource on a reopened turn");
         resource->click();
     }
@@ -328,37 +344,76 @@ private:
         dialog->reject();
     }
 
-    void children(const QString& preset, const QString& resource, QSet<QString> expected)
+    void verifyParentFocus(const QString& run) const
+    {
+        until([&] {
+            checkUi();
+            auto* page = host.chat();
+            auto* target = page ? qobject_cast<QTextBrowser*>(page->focusWidget()) : nullptr;
+            if (!target || !target->isVisible() || target->objectName() != "LoomAiReply") return false;
+            const auto* marker = target->parentWidget()->findChild<QAbstractButton*>("LoomAiTurnResource");
+            return marker && marker->property("runId").toString() == run;
+        }, "did not locate the exact parent response");
+    }
+
+    void verifyNoReplay(const SessionDetailsSnapshot& before) const
+    {
+        const auto after = projection<SessionDetailsPort, SessionDetailsSnapshot>(sessionDetailsKey);
+        verify(after.sessionId == before.sessionId && after.historyId == before.historyId && !state.busy &&
+               after.tasks == before.tasks && after.runs == before.runs && after.completedRuns == before.completedRuns &&
+               after.completedCalls == before.completedCalls && after.reports.size() == before.reports.size(),
+               "read-only navigation started work or replaced its parent");
+    }
+
+    SessionTurn children(const QString& preset, const QString& resource, QSet<QString> expected)
     {
         verify(std::any_of(state.presets.cbegin(), state.presets.cend(), [&](const auto& item) {
             return item.id == preset;
         }), "missing child report preset");
+        const auto count = state.turns.size();
         send("/" + preset);
-        send("虚构的活动方案如下。周日举办纸飞机展示，场地限容十人，已报名十二人，请简短评估。");
+        send(preset == "team-text" ? "虚构的活动方案如下。周日举办纸飞机展示，场地限容十人，已报名十二人，请简短评估。" :
+                                      "虚构活动将于周六举行，纸船展厅限容八人，预计到场十人，请简短评估。");
+        until([&] { checkUi(); return state.turns.size() == count + 1; }, "child task did not append a new turn");
         const auto turn = completed();
         verify(turn.presetId == preset, "wrong child report preset");
-        openResource(resource);
+        openResource(resource, turn.runId);
         const auto details = projection<SessionDetailsPort, SessionDetailsSnapshot>(sessionDetailsKey);
         auto* roles = control<QComboBox>("LoomAiChildRoles");
-        verify(roles->count() == expected.size() && roles->count() == details.reports.size(), "missing child reports");
+        auto* page = control<QDialog>("LoomAiChildReports");
+        verify(!page->isWindow() && !visible<QPlainTextEdit>("LoomAiComposer") &&
+               roles->currentData().toString() == turn.runId && roles->count() == details.reports.size(),
+               "per-turn child shortcut did not select its run inside the parent");
         for (int i = 0; i < roles->count(); ++i) {
+            if (roles->itemData(i).toString() != turn.runId) continue;
             roles->setCurrentIndex(i);
-            const auto& child = details.reports.at(i);
-            verify(child.runId == turn.runId && !child.childId.isEmpty() && expected.remove(child.role) &&
-                   child.status == "completed" && child.error.isEmpty() &&
+            const auto childId = roles->currentData(Qt::UserRole + 1).toString();
+            const auto child = std::find_if(details.reports.cbegin(), details.reports.cend(), [&](const auto& row) {
+                return row.runId == turn.runId && row.childId == childId;
+            });
+            verify(child != details.reports.cend() && !childId.isEmpty() && expected.remove(child->role) &&
+                   child->role == roles->currentData(Qt::UserRole + 2).toString() &&
+                   page->property("childId").toString() == childId && page->property("runId").toString() == turn.runId &&
+                   child->status == "completed" && child->error.isEmpty() &&
+                   control<QPlainTextEdit>("LoomAiChildPrompt")->isReadOnly() &&
+                   control<QPlainTextEdit>("LoomAiChildPrompt")->toPlainText() == child->prompt &&
                    !control<QTextBrowser>("LoomAiChildReportText")->toPlainText().trimmed().isEmpty(),
                    "incomplete or unrelated child report");
             click("LoomAiChildExport");
-            exportedReport(child.report);
+            exportedReport(child->report);
         }
-        auto* dialog = control<QDialog>("LoomAiChildReports");
-        verify(dialog->grab().save("start-" + preset + ".png"), "cannot capture child report");
-        dialog->reject();
+        verify(expected.isEmpty(), "not all child roles were available");
+        verify(page->grab().save("start-" + preset + ".png"), "cannot capture child report");
+        click("LoomAiChildParent");
+        verifyParentFocus(turn.runId);
+        verifyNoReplay(details);
         std::cout << "Reopened and exported verified " << preset.toStdString() << " reports.\n" << std::flush;
+        return turn;
     }
 
-    void workflow()
+    SessionTurn workflow()
     {
+        const auto count = state.turns.size();
         send("/workflow");
         auto* names = control<QComboBox>("LoomAiWorkflowTemplate");
         const QString id = "requirements-coverage/v1";
@@ -372,9 +427,10 @@ private:
                 if (field->isVisible() && field->property("fieldId").toString() == input.id) field->setPlainText(input.text);
         click("LoomAiWorkflowStart");
         until([&] { return !visible<QDialog>("LoomAiWorkflowEditor"); }, "workflow form was not accepted");
+        until([&] { checkUi(); return state.turns.size() == count + 1; }, "workflow did not append a new turn");
         const auto turn = completed();
         verify(turn.presetId == "workflow-template", "workflow did not create its own turn");
-        openResource("workflow");
+        openResource("workflow", turn.runId);
         const auto saved = projection<WorkflowSessionPort, WorkflowSessionSnapshot>(workflowSessionKey);
         verify(saved.workflows.size() == 1, "expected one persisted workflow");
         const auto& result = saved.workflows.first();
@@ -395,6 +451,63 @@ private:
         exportedReport(result.report);
         control<QDialog>("LoomAiWorkflowStatus")->reject();
         std::cout << "Completed all three workflow stages and exported the persisted report.\n" << std::flush;
+        return turn;
+    }
+
+    void browseResults(const SessionTurn& delegated, const SessionTurn& team, const SessionTurn& workflowTurn)
+    {
+        const auto details = projection<SessionDetailsPort, SessionDetailsSnapshot>(sessionDetailsKey);
+        verify(state.turns.size() == 3 && details.reports.size() == 3, "cross-turn results lost their common parent");
+        const QString draft = "本条仅为子会话返回测试草稿，不应提交";
+        control<QPlainTextEdit>("LoomAiComposer")->setPlainText(draft);
+        click("LoomAiDeliverables");
+        auto* list = control<QListWidget>("LoomAiDeliverableList");
+        auto* query = control<QLineEdit>("LoomAiDeliverableQuery");
+        verify(list->count() == 2 && list->item(0)->data(Qt::UserRole).toString() == team.runId &&
+               list->item(1)->data(Qt::UserRole).toString() == workflowTurn.runId &&
+               list->item(0)->data(Qt::UserRole + 1).toString() == "团队报告" &&
+               list->item(1)->data(Qt::UserRole + 1).toString() == "工作流报告",
+               "deliverables were not scoped to the completed team and workflow reports");
+        verify(control<QDialog>("LoomAiDeliverablesDialog")->grab().save("start-deliverables.png"),
+               "cannot capture the session deliverables");
+        list->setCurrentRow(1);
+        click("LoomAiPreviewDeliverable");
+        exportedReport(workflowTurn.answer);
+        query->setText(team.prompt);
+        verify(list->count() == 1 && list->currentItem() && list->currentItem()->data(Qt::UserRole).toString() == team.runId,
+               "filter did not select the exact report by its original question");
+        click("LoomAiPreviewDeliverable");
+        exportedReport(team.answer);
+        click("LoomAiRevealDeliverable");
+        verifyParentFocus(team.runId);
+
+        click("LoomAiChildSessions");
+        auto* roles = control<QComboBox>("LoomAiChildRoles");
+        auto* page = control<QDialog>("LoomAiChildReports");
+        verify(roles->count() == 3 && control<QTextBrowser>("LoomAiChildReportText")->isReadOnly(),
+               "incomplete read-only children catalog");
+        const auto switchTo = [&](const QString& run, const QString& role) {
+            for (int i = 0; i < roles->count(); ++i) {
+                if (roles->itemData(i).toString() != run || roles->itemData(i, Qt::UserRole + 2).toString() != role) continue;
+                roles->setCurrentIndex(i);
+                verify(page->property("runId").toString() == run && page->property("childId") == roles->itemData(i, Qt::UserRole + 1) &&
+                       state.selectedId == details.sessionId && !visible<QPlainTextEdit>("LoomAiComposer"),
+                       "switching children lost the parent or selected the wrong role");
+                return;
+            }
+            throw std::runtime_error("missing child in the parent catalog");
+        };
+        switchTo(team.runId, "summarizer");
+        switchTo(delegated.runId, "delegated-review");
+        host.capture(QDir::current().filePath("start-child-return.png"));
+        click("LoomAiChildParent");
+        verifyParentFocus(delegated.runId);
+        auto* editor = control<QPlainTextEdit>("LoomAiComposer");
+        verify(editor->toPlainText() == draft && state.turns.size() == 3, "browsing reports consumed the draft");
+        editor->clear();
+        verifyNoReplay(details);
+        std::cout << "Filtered and exported deliverables, switched children, and located both parent answers without new calls.\n"
+                  << std::flush;
     }
 
     InstalledHost& host;
