@@ -2,6 +2,18 @@
 #ifdef LOOM_AI_TEST_FEATURES
 #include "feature_cases.hpp"
 #endif
+#ifdef LOOM_AI_TEST_LIFECYCLE
+#include "lifecycle_cases.hpp"
+#endif
+#ifdef LOOM_AI_TEST_GOALS
+#include "goal_cases.hpp"
+#endif
+#ifdef LOOM_AI_TEST_REMINDERS
+#include "reminder_cases.hpp"
+#endif
+#ifdef LOOM_AI_TEST_SCHEDULES
+#include "schedule_cases.hpp"
+#endif
 #include <loom_ai/gateway.hpp>
 #include <QApplication>
 #include <QAbstractButton>
@@ -37,7 +49,7 @@ void click(const char* name)
     control->click();
 }
 
-void liveQuestion(InstalledHost& host, QString model, const QDir& packages)
+void liveQuestion(InstalledHost& host, QString model, const QDir& packages, [[maybe_unused]] const QDir& workspace)
 {
     click("LoomAiModel");
     until([] { return visible<QLineEdit>("LoomAiModelId"); }, "model settings did not open");
@@ -68,8 +80,11 @@ void liveQuestion(InstalledHost& host, QString model, const QDir& packages)
     host.showChat();
     ask("请再重复一次刚才的数字。", 2);
     host.capture(QDir::current().filePath("start-live.png"));
-#ifdef LOOM_AI_TEST_FEATURES
-    verify(packages.exists("loom_ai_agent.pluginpkg"), "feature testing requires the Agent package");
+#ifdef LOOM_AI_TEST_LIFECYCLE
+    exerciseLifecycle(host);
+#endif
+#ifdef LOOM_AI_TEST_REQUIRE_AGENT
+    verify(packages.exists("loom_ai_agent.pluginpkg"), "enhanced testing requires the Agent package");
 #endif
     if (!packages.exists("loom_ai_agent.pluginpkg")) return;
     verify(!visible<QAbstractButton>("LoomAiMode"), "Agent available without a provider");
@@ -83,6 +98,15 @@ void liveQuestion(InstalledHost& host, QString model, const QDir& packages)
     host.capture(QDir::current().filePath("start-agent.png"));
 #ifdef LOOM_AI_TEST_FEATURES
     exerciseFeatures(host, packages);
+#endif
+#ifdef LOOM_AI_TEST_REMINDERS
+    exerciseReminders(host);
+#endif
+#ifdef LOOM_AI_TEST_SCHEDULES
+    exerciseSchedules(host);
+#endif
+#ifdef LOOM_AI_TEST_GOALS
+    exerciseGoals(host, workspace);
 #endif
     click("LoomAiMode");
     host.setEnabled("org.loom.ai.harness", false);
@@ -118,7 +142,7 @@ int main(int argc, char** argv)
             host.showChat();
             host.setEnabled("org.loom.ai.compaction", false);
             host.showChat();
-            if (args.size() == 4) liveQuestion(host, args[3], QDir(args[2]));
+            if (args.size() == 4) liveQuestion(host, args[3], QDir(args[2]), QDir(workspace));
             for (auto id : {"org.loom.ai.ui", "org.loom.ai.session", "org.loom.ai.llm"}) {
                 host.setEnabled(id, false);
                 until(absent, "unavailable provider left a clickable drawer");
@@ -147,6 +171,9 @@ int main(int argc, char** argv)
             }, "saved conversation did not replay all replies");
             verify(!visible<QAbstractButton>("LoomAiStop"), "replay restarted generation");
             if (reopening) host.capture(QDir::current().filePath("start-reopen.png"));
+#ifdef LOOM_AI_TEST_GOALS
+            if (reopening) verifyGoalsReopened(host, QDir(workspace));
+#endif
         }
         host.close();
         if (args.size() == 4) {
