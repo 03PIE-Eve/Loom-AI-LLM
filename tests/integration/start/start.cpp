@@ -1,4 +1,10 @@
 #include "../installed_host.hpp"
+#ifdef LOOM_AI_TEST_RETRY
+#include "retry_cases.hpp"
+#endif
+#ifdef LOOM_AI_TEST_PACKAGE_UPGRADE
+#include "package_upgrade_cases.hpp"
+#endif
 #ifdef LOOM_AI_TEST_LOCAL_CATALOG
 #include "local_catalog_cases.hpp"
 #endif
@@ -146,19 +152,36 @@ int main(int argc, char** argv)
     try {
         const auto args = app.arguments();
         const bool reopening = args.size() == 5 && args[3] == "--reopen";
-        bool panel = false, plans = false, catalog = false;
+        const auto stage = args.value(3);
+        std::function<void(InstalledHost&)> audited;
+        bool upgrade = false, upgradeReopen = false;
+#ifdef LOOM_AI_TEST_PACKAGE_UPGRADE
+        upgradeReopen = args.size() == 6 && (stage == "--upgrade-reopen" || stage == "--companions-reopen");
+        upgrade = (args.size() == 5 && stage == "--upgrade") || upgradeReopen;
+#endif
+        if (args.size() == 7) {
+            const QDir packages(args[2]), profile(args[6]);
+            const auto port = args[5].toUShort();
+#ifdef LOOM_AI_TEST_RETRY
+            if (stage == "--retry-failure" || stage == "--retry-once" || stage == "--check-retry")
+                audited = [=](auto& host) { exerciseRetry(host, packages, profile, args[4], port, stage); };
+#endif
 #ifdef LOOM_AI_TEST_LOCAL_CATALOG
-        catalog = args.size() == 7 && (args[3] == "--catalog" || args[3] == "--reopen-catalog");
+            if (stage == "--catalog" || stage == "--reopen-catalog")
+                audited = [=](auto& host) { exerciseLocalCatalog(host, packages, profile, args[4], port, stage == "--reopen-catalog"); };
 #endif
 #ifdef LOOM_AI_TEST_FILE_PANEL
-        panel = args.size() == 7 && (args[3] == "--file-panel" || args[3] == "--reopen-file-panel");
+            if (stage == "--file-panel" || stage == "--reopen-file-panel")
+                audited = [=](auto& host) { exerciseFilePanel(host, packages, profile, args[4], port, stage == "--reopen-file-panel"); };
 #endif
 #ifdef LOOM_AI_TEST_PLAN_REVIEW
-        plans = args.size() == 7 && (args[3] == "--plan-drafts" || args[3] == "--review-plans" || args[3] == "--reopen-plans");
+            if (stage == "--plan-drafts" || stage == "--review-plans" || stage == "--reopen-plans")
+                audited = [=](auto& host) { exercisePlanReview(host, packages, profile, args[4], port, stage); };
 #endif
-        verify(trial.isValid() && (args.size() == 3 || args.size() == 4 || reopening || panel || plans || catalog),
+        }
+        verify(trial.isValid() && (args.size() == 3 || args.size() == 4 || reopening || audited || upgrade),
                "expected runtime packages [local-model]");
-        const auto workspace = reopening || panel || plans || catalog ? args.last() : trial.path();
+        const auto workspace = reopening || audited || upgradeReopen ? args.last() : trial.path();
         QCoreApplication::setApplicationName("LoomStart-" + QDir(workspace).dirName());
         const int font = QFontDatabase::addApplicationFont(QDir(qEnvironmentVariable("WINDIR")).filePath("Fonts/msyh.ttc"));
         if (font >= 0) app.setFont(QFont(QFontDatabase::applicationFontFamilies(font).value(0)));
@@ -166,27 +189,30 @@ int main(int argc, char** argv)
         uiRuntime.setLoadHints(QLibrary::PreventUnloadHint);
         if (!uiRuntime.load()) throw std::runtime_error(uiRuntime.errorString().toStdString());
         InstalledHost host(args[1], workspace);
-#ifdef LOOM_AI_TEST_LOCAL_CATALOG
-        if (catalog) {
-            exerciseLocalCatalog(host, QDir(args[2]), QDir(workspace), args[4], args[5].toUShort(), args[3] == "--reopen-catalog");
+#ifdef LOOM_AI_TEST_PACKAGE_UPGRADE
+        if (upgrade) {
+            const QDir previous(args[4]), current(args[2]), profile(workspace);
+            if (stage == "--upgrade") exercisePackageUpgrade(host, previous, current, profile);
+            if (stage == "--upgrade-reopen") verifyPackageReopened(host, previous, current, profile);
+            if (stage == "--companions-reopen") verifyCompanionsReopened(host, previous, current, profile);
             host.close();
+            if (!upgradeReopen) {
+                for (auto next : {"--upgrade-reopen", "--companions-reopen"}) {
+                    QProcess process;
+                    process.setProcessChannelMode(QProcess::ForwardedChannels);
+                    process.start(app.applicationFilePath(), {args[1], args[2], next, args[4], workspace});
+                    verify(process.waitForFinished(45000) && process.exitStatus() == QProcess::NormalExit &&
+                           process.exitCode() == 0, "updated packages did not activate on restart");
+                }
+            }
             return 0;
         }
 #endif
-#ifdef LOOM_AI_TEST_PLAN_REVIEW
-        if (plans) {
-            exercisePlanReview(host, QDir(args[2]), QDir(workspace), args[4], args[5].toUShort(), args[3]);
+        if (audited) {
+            audited(host);
             host.close();
             return 0;
         }
-#endif
-#ifdef LOOM_AI_TEST_FILE_PANEL
-        if (panel) {
-            exerciseFilePanel(host, QDir(args[2]), QDir(workspace), args[4], args[5].toUShort(), args[3] == "--reopen-file-panel");
-            host.close();
-            return 0;
-        }
-#endif
         if (!reopening) {
             auto absent = [&] { return !host.chat() && !visible<QToolButton>("PluginRuntimeStartPageDrawer"); };
             verify(absent(), "drawer present without plugins");
