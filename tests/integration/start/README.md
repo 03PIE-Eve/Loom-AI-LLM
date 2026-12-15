@@ -21,9 +21,21 @@ ctest --preset msvc-release
 - `-DLOOM_AI_TEST_SKILL_MENU=ON` 注册 `start.skill_menu`。需要八个安装包。用两个同名技能版本核对选择前的范围说明、手动执行、自动选技、直接回答和双调用拒绝。三次启动逐条比对七次请求，确保未发送的附件仍在草稿、移走技能后可以回看原版本、停用 Agent 和 Harness 后仍可直接问答。
 
 - `-DLOOM_AI_TEST_WORKFLOW_RECOVERY=ON` 注册 `start.workflow_recovery`。需要基础四包、Agent、Harness 和 Materials。测试仅让自己启动的临时宿主在合成摘要请求开始后以 86 退出。移除合成原件，破坏私有回执，确认重试不能读取或推理，再还原回执。校验同一任务三次运行、一次读取、一次成功摘要、再次冷开无请求。
-- `-DLOOM_AI_TEST_DIAGNOSTICS=ON` 注册 `start.diagnostics`。需要基础四包和带 Runtime Logs 的工作台测试树。验证日志来源、关联码、分支与导出范围，以及没有输出服务时的问答。
+- `-DLOOM_AI_TEST_DIAGNOSTICS=ON` 注册 `start.diagnostics`。需要基础四包和带 Runtime Logs 的工作台测试树。验证日志来源、关联码、分支与导出范围，以及没有输出服务时的问答。另用两个默认工作区和一个显式历史目录分别写入和冷开，核对三份独立数据库。
 
 这些用例使用 Python 3.9 以上、临时配置、Qt offscreen 和本地回环模拟响应，不需运行 vLLM。测试专用 LLM 应使用编译期隔离的空凭据后端。仅切换 Qt 测试目录不能隔离 Windows 凭据库。
+
+### 自动压缩与 Agent 上下文
+
+两项测试需要 Python 3.9 及以上版本和 LoomAiContracts 2.6 及以上版本。仅使用临时配置、随机本机回环端口和合成资料，无需模型服务。可单独开启。
+
+- `-DLOOM_AI_TEST_AUTO_PREFIX=ON` 注册 `start.auto_prefix`。要求四个基础包，UI 版本至少 0.11.1。五次启动覆盖首次压缩、复用、生成摘要途中点击停止、增量合并和冷启动回看。逐次核对计量和推理请求、原始问答、覆盖边界、摘要校验值与取消后保留的草稿。
+- `-DLOOM_AI_TEST_AGENT_CONTEXT=ON` 注册 `start.agent_context`。另需 Harness 和 Materials，宿主提供测试 Agent。校验授权前不可读取、删去最早一对问答后的计量内容与实际生成内容相同，拒绝伪造资料、跨任务和重复使用凭据。最后核对历史、快照和批准记录。
+
+### 恢复与离线目录
+
+- `-DLOOM_AI_TEST_RETIREMENT=ON` 注册四项隔离回归。使用 UI、Session 0.11.1 或后续兼容版本，另需 LLM、Compaction、Agent 和 Harness。LLM 使用不访问系统凭据的测试后端。运行 `ctest --preset msvc-release -R "question_recovery|team_retirement|template_recovery|template_schedule_receipts" --output-on-failure`。脚本在临时用户目录启动测试宿主和回环模拟服务，检查多批询问跨进程继续及取消、部分失败与 Agent 退役、预约撤销与改模失效、精确到期确认。模板恢复仅让本次创建的宿主在第二阶段请求挂起时以 87 退出，随后验证继续或取消时不会重跑已完成阶段。
+- `-DLOOM_AI_TEST_SESSION_CATALOG=ON` 注册 `start.session_catalog`。需要基础四包和 Poppler 的 `pdftotext`、`pdftoppm`。临时库内使用合成记录，检查目录、移动与手动排序、跨会话重开、导出撤销、中文多页报告的可见页边距和内容。Qt 可能在裁剪区外保留一行文字，未裁剪的文本提取结果可能出现重复行。
 
 ### 手动卸载的离线验收
 
@@ -64,9 +76,12 @@ ctest --preset msvc-release -R '^start[.]installed_purge$' -V
 - `-DLOOM_AI_TEST_FILE_PANEL=ON` 需要八个包及 Python 3.9 以上版本，仅使用标准库。独立用例 `start.file_panel` 验证字面查找、目录范围、路径通配、正则、失效命中、PNG 像素、PDF 翻页与替换、Markdown 格式切换、冷启动和 Files 停用再启用。临时回环代理只转发两条普通问答和一次确认后的文件发送，核对相对路径留在本地，模型与历史只收到文件名及已批准的版本。用例还只读检查临时会话库，确保预览内容没有写入历史。PDF 与图片均在本地预览，模型无需支持图片输入。
 - `-DLOOM_AI_TEST_GOALS=ON` 需要全部八个包。测试自动标题授权、目标暂停与恢复，在新进程核对标题、目标状态和执行记录，并验证清除目标后仍能回看报告。
 - `-DLOOM_AI_TEST_GOAL_SEARCH=ON` 启用 `start.goal_search`。需八个包、UI 0.8 和 Python 3.9 以上。目标检索被拒后，重开并重新选定目录和批准查询。批准场景由本机 vLLM 选择工具并汇报，其余场景使用合成响应。核对工具调用编号、回执、Files 停用及移动会话后的取消，冷启动不重发。
-- `-DLOOM_AI_TEST_SEARCH_SKILL=ON` 启用 `start.search_skill`。需八个包、Contracts 2.9、UI 和 Session 0.10、Harness 0.14、Python 3.9 以上。回环服务提供固定的工具选择，本机 vLLM 负责批准场景的两次计量和最终总结。检查审批过期、拒绝、Files 停用、21 条命中只发送前 20 条、重开不重放。回答可引用已批准的片段，其他会话事件只留位置和摘要值。技能与目标检索均核对没有额外的本地检索工件。
+- 同一目标检索开关注册 `start.goal_control_synthetic` 和 `start.goal_control_live`，分别用合成流和本机 vLLM 执行目标查询、提出暂停与再启动。核对原始调用编号、用量、报告与暂停共同落盘、用户明确恢复后新建运行和两次静默重开。
+- `-DLOOM_AI_TEST_SEARCH_SKILL=ON` 启用 `start.search_skill`。需八个包、Contracts 2.9、UI 和 Session 0.10、Harness 0.14、Python 3.9 以上。批准场景的两次计量、首次选工具和最终总结均转交本机 vLLM，逐条核对返回的工具编号。种子问答、拒绝与停用场景使用合成响应。检查审批过期、拒绝、Files 停用、21 条命中只发送前 20 条、重开不重放。回答可引用已批准的片段，其他会话事件只留位置和摘要值。技能与目标检索均核对没有额外的本地检索工件。
 - `-DLOOM_AI_TEST_WORKSPACE_REVIEW=ON` 启用 `start.workspace_review`。安装 LLM、UI、Session、Compaction 和 Files 五包，使用 Contracts 2.9、UI 和 Session 0.10 及 Python 3.9 以上。三次启动只连接本机合成服务。核对默认关闭、单轮授权、三种文件变更、模型请求不含文件差异以及重启后只留清单。
 - `-DLOOM_AI_TEST_PERIODIC=ON` 启用 `start.periodic`。需八个包和 Python 3.9 以上。跨三个真实 UTC 分钟边界，四次启动工作台，确认拒绝不创建计划、源文档移除后两次到期按快照执行，再次重启不重播。工作台和模型服务应保持可用，单独预留约三分钟。
 - `-DLOOM_AI_TEST_REMINDERS=ON` 需要全部八个包。创建并修改合成提醒，先拒绝再确认模型的取消建议。另一个提醒到期后，验证原有草稿未被改写，点击加入草稿才追加内容，始终不自动发送。
 - `-DLOOM_AI_TEST_SCHEDULES=ON` 需要全部八个包。通过开始页授权即时资料摘要，分别预约资料摘要和需求覆盖工作流。验证拒绝预约不创建任务、删除合成文件后仍按已确认快照执行，并核对重新打开会话后的报告和执行次数。
 - `-DLOOM_AI_TEST_SEARCH_RETENTION=ON` 启用 `start.search_retention`。使用同组八个包和回环合成服务，验证普通字面检索只有前 20 条进入模型，24 条可在本机回看。冷启动后打开第 24 条，篡改测试副本后再启动，只显示原先的 20 条且不会重新查询。
+- `-DLOOM_AI_TEST_WORKSPACE_QUERY=ON` 启用 `start.workspace_query`。需要八个包、Contracts 2.9 和 Python 3.9 以上。每个用例启动独立工作台并再次冷开。默认只使用随机端口的回环合成服务，无需配置模型。分别核验字面检索、路径通配、正则和命中后读取的批准与拒绝，检查每次计量、调用编号、审批与 Harness 回执。路径和正则各验证 24 条命中仅送出前 20 条，并用 Files 打开第 24 条，核对路径和 UTF-16 列位置。
+- `-DLOOM_AI_TEST_WORKSPACE_QUERY_LIVE=ON` 可单独启用 `start.workspace_query_live`。另行指定 `LOOM_AI_TEST_LIVE_VLLM` 和 `LOOM_AI_TEST_PORT`。仅将通过同一范围检查的合成请求转交给本机 vLLM，每轮按模型返回的真实调用编号复核后续请求和回执。两种模式的验收结果分开记录。

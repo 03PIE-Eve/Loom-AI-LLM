@@ -38,13 +38,70 @@ public:
               "goal search requires Session, Files, Agent and Harness");
     }
 
-    void prepare(bool move)
+    void setupModel()
     {
         click("LoomAiModel");
         control<QLineEdit>("LoomAiEndpoint")->setText(endpoint);
         control<QLineEdit>("LoomAiModelId")->setText(model);
         click("LoomAiSaveModel");
         until([&] { return !visible<QDialog>("LoomAiModelSettings"); }, "could not save goal model");
+    }
+
+    void modelControl(const QString& stage)
+    {
+        const bool first = stage == "--goal-control-start";
+        const bool resume = stage == "--goal-control-resume";
+        const bool reopened = stage == "--goal-control-reopen";
+        if (first) {
+            setupModel();
+            QFile file(root.filePath("seed.txt"));
+            verify(file.open(QIODevice::ReadOnly), "missing seed");
+            control<QPlainTextEdit>("LoomAiComposer")->setPlainText(QString::fromUtf8(file.readAll()));
+            click("LoomAiSend");
+            until([&] { return state.turns.size() == 1 && !state.busy; }, "seed did not settle", 75000);
+            verify(state.turns.first().answer == "49", "wrong seed answer");
+        } else {
+            verify(state.sessions.size() == 1, "previous conversation unavailable");
+            const auto id = state.sessions.first().id;
+            command({SessionAction::Select, id, {}});
+            until([&] { return !state.busy && goal.sessionId == id && !goal.goalId.isEmpty(); }, "no saved goal");
+            verify(goal.objective == objective && goal.roundLimit == 3 && !goal.mayPause &&
+                   goal.admittedRounds == (reopened ? 2 : 1) && state.turns.size() == goal.admittedRounds + 1 &&
+                   (reopened || goal.mayResume) && !visible<QAbstractButton>("LoomAiStop"), "goal replay on cold start");
+            if (!resume) return;
+        }
+        until([&] { return goal.modelControl && goal.maySave; }, "model control missing");
+        if (first) {
+            control<QPlainTextEdit>("LoomAiComposer")->setPlainText("/goal");
+            click("LoomAiSend");
+            control<QPlainTextEdit>("LoomAiGoalObjective")->setPlainText(objective);
+            control<QSpinBox>("LoomAiGoalBudget")->setValue(3);
+        } else click("LoomAiGoal");
+        auto* allow = control<QCheckBox>("LoomAiGoalModelControl");
+        verify(!allow->isChecked(), "control permission carried over");
+        allow->click();
+        click(first ? "LoomAiGoalStart" : "LoomAiGoalResume");
+        if (first) {
+            until([&] {
+                checkUi();
+                return root.exists("goal-report-pending");
+            }, "pause proposal missing", 95000);
+            verify(state.busy && state.turns.size() == 2 && state.turns.last().running &&
+                   goal.mayPause && !goal.mayResume, "proposal committed before report");
+            QFile marker(root.filePath("goal-running-confirmed"));
+            verify(marker.open(QIODevice::WriteOnly | QIODevice::NewOnly), "cannot confirm pending report");
+        }
+        until([&] {
+            checkUi();
+            return !state.busy && goal.admittedRounds == (first ? 1 : 2);
+        }, "goal control failed to settle", 120000);
+        verify((!first || goal.mayResume) && !goal.mayPause && !state.turns.last().cancelled &&
+               !state.turns.last().answer.isEmpty(), "goal report missing or resumed unexpectedly");
+    }
+
+    void prepare(bool move)
+    {
+        setupModel();
         if (move) {
             command({SessionAction::CreateWorkspace, {}, "Separate destination"});
             destination = state.selectedWorkspaceId;
@@ -188,9 +245,11 @@ private:
 void exerciseGoalSearch(InstalledHost& host, const QDir& packages, const QDir& workspace,
                         const QString& model, unsigned short port, const QString& stage)
 {
-    const bool fresh = stage == "--goal-search-deny" || stage == "--goal-search-revoke" || stage == "--goal-search-move";
+    const bool modelControl = stage == "--goal-control-start" || stage == "--goal-control-resume" ||
+                              stage == "--goal-control-inspect" || stage == "--goal-control-reopen";
+    const bool fresh = stage == "--goal-control-start" || stage == "--goal-search-deny" || stage == "--goal-search-revoke" || stage == "--goal-search-move";
     const bool approve = stage == "--goal-search-approve";
-    verify(port && !model.isEmpty() && (fresh || approve || stage == "--goal-search-inspect" ||
+    verify(port && !model.isEmpty() && (modelControl || fresh || approve || stage == "--goal-search-inspect" ||
            stage == "--goal-search-reopen"), "invalid goal search stage");
     if (fresh) {
         host.install(packages.filePath("loom_ai_llm.pluginpkg"), "org.loom.ai.llm");
@@ -204,6 +263,7 @@ void exerciseGoalSearch(InstalledHost& host, const QDir& packages, const QDir& w
         host.installed(QString("org.loom.ai.") + id);
     host.showChat();
     GoalSearch test(host, workspace, model, port);
+    if (modelControl) return test.modelControl(stage);
     if (fresh) test.prepare(stage == "--goal-search-move");
     else test.restore(stage == "--goal-search-reopen");
     if (fresh || approve) test.run(stage);
