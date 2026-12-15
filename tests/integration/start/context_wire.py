@@ -2,6 +2,7 @@
 from contextlib import closing
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 import subprocess
@@ -192,8 +193,15 @@ def check_agent(proof):
 
 
 def run(exe, runtime, packages, scenario):
+    if not __debug__:
+        raise RuntimeError("Context audit requires Python assertions")
     with tempfile.TemporaryDirectory(prefix="loom-ctx-") as trial:
-        root = Path(trial)
+        # On Windows tempfile may return an 8.3 alias while Qt expands the
+        # parent. Compare the same canonical path without relaxing the guard.
+        root = Path(trial).resolve(strict=True)
+        env = dict(os.environ, TMP=str(root.parent), TEMP=str(root.parent))
+        for key in ("USERPROFILE", "APPDATA", "LOCALAPPDATA"):
+            env[key] = str(root)
         (root / ".context-fixture").touch()
         proof = SimpleNamespace(root=root, agent=scenario == "agent_context", identity="", requests=[])
         phases = {"seed": 4, "reuse": 5, "cancel": 5, "merge": 6, "verify": 6}
@@ -203,7 +211,8 @@ def run(exe, runtime, packages, scenario):
             proof.requests = [item for name in phases for item in prefix(name)]
         with audit(0, proof, 6 if proof.agent else len(proof.requests), Synthetic) as port:
             def start(stage):
-                subprocess.run([exe, runtime, packages, stage, MODEL, str(port), trial], check=True, timeout=45)
+                subprocess.run([exe, runtime, packages, stage, MODEL, str(port), root.as_posix()],
+                               env=env, check=True, timeout=45)
 
             if proof.agent:
                 start("--agent-context")
