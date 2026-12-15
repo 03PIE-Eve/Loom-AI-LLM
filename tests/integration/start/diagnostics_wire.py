@@ -108,5 +108,42 @@ def run(exe, runtime, packages):
           "No-output chat succeeded.")
 
 
+def history_locations(exe, runtime, packages):
+    exe, runtime, packages = (str(Path(p).resolve(strict=True)) for p in (exe, runtime, packages))
+    names = ("alpha", "beta", "explicit")
+
+    def permitted(index, packet):
+        return not cold and index < len(names) and names[index] == name and packet == {
+            "model": MODEL, "stream": True, "stream_options": {"include_usage": True},
+            "messages": [{"role": "user", "content": "PRIVATE-STORE-" + name}]}
+
+    class Synthetic(Audit):
+        def forward(self, index, payload):
+            delta = {"role": "assistant", "content": "ANSWER-" + names[index]}
+            event = {"choices": [{"index": 0, "delta": delta, "finish_reason": "stop"}]}
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.write(b"data: " + json.dumps(event).encode() + b"\n\ndata: [DONE]\n\n")
+
+    with tempfile.TemporaryDirectory(prefix="dg-") as trial, audit(0, permitted, 3, Synthetic) as port:
+        root = Path(trial).resolve()
+        (root / "private-diagnostic-test").touch()
+        env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
+        for key in ("USERPROFILE", "APPDATA", "LOCALAPPDATA", "TEMP", "TMP"):
+            env[key] = str(root)
+        for name, cold in (("alpha", False), ("beta", False), ("alpha", True), ("beta", True),
+                           ("explicit", False), ("explicit", True)):
+            folder = root / ("beta" if name == "beta" else "alpha")
+            folder.mkdir(exist_ok=True)
+            stage = "--diagnostics-store-" + name + ("-cold" if cold else "")
+            subprocess.run([exe, "--workspace=" + folder.as_posix(), runtime, packages, stage, MODEL, str(port),
+                            root.as_posix()], cwd=root, env=env, timeout=40, check=True)
+        dbs = list(root.rglob("history.sqlite3"))
+        require(len(dbs) == 3 and root / "explicit/history.sqlite3" in dbs, "expected three independent databases")
+    print("Two default workspaces and one explicit directory, three isolated answers, three silent restarts.")
+
+
 if __name__ == "__main__":
     run(*sys.argv[1:])
+    history_locations(*sys.argv[1:])

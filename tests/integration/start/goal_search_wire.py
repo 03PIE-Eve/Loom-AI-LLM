@@ -9,7 +9,7 @@ import subprocess
 import sys
 import tempfile
 
-from loopback_audit import Audit, audit
+from loopback_audit import Audit, audit, assistant
 
 TOOL = "search_workspace_text"
 QUERY = "LoomGoalSearchNeedle"
@@ -46,27 +46,6 @@ def fixture(root):
     (root / "corpus/south").mkdir()
     (root / "corpus" / FILE).write_bytes(NORTH)
     (root / "corpus/south/entry.md").write_bytes(f"{QUERY} PRIVATE_OTHER_FOLDER 90909090\n".encode())
-
-
-def assistant(lines):
-    """Recover the exact assistant envelope, including streamed argument fragments."""
-    text, calls = [], {}
-    require(any(line.strip() == b"data: [DONE]" for line in lines), "Incomplete model stream")
-    for line in lines:
-        if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
-            continue
-        for choice in json.loads(line[5:]).get("choices", []):
-            require(choice.get("index", 0) == 0, "Unexpected provider choice")
-            delta = choice.get("delta", {})
-            text.append(delta.get("content") or "")
-            for part in delta.get("tool_calls") or []:
-                call = calls.setdefault(part["index"], {"id": "", "type": "function",
-                                                        "function": {"name": "", "arguments": ""}})
-                call["id"] += part.get("id") or ""
-                function = part.get("function") or {}
-                for key in ("name", "arguments"):
-                    call["function"][key] += function.get(key) or ""
-    return {"role": "assistant", "content": "".join(text), "tool_calls": list(calls.values())}
 
 
 def synthetic(event, stage):

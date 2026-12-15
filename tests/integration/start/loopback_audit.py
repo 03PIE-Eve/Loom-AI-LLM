@@ -55,5 +55,28 @@ def audit(port, permitted, count, handler=Audit):
         finally:
             server.shutdown()
             worker.join()
-        if server.events != [True] * count:
+        if not all(server.events) or (count is not None and len(server.events) != count):
             raise AssertionError(f"Unexpected loopback call sequence: {server.events}")
+
+
+def assistant(lines):
+    """Recover the exact assistant envelope, including streamed argument fragments."""
+    text, calls = [], {}
+    if not any(line.strip() == b"data: [DONE]" for line in lines):
+        raise AssertionError("Incomplete model stream")
+    for line in lines:
+        if not line.startswith(b"data:") or line[5:].strip() == b"[DONE]":
+            continue
+        for choice in json.loads(line[5:]).get("choices", []):
+            if choice.get("index", 0) != 0:
+                raise AssertionError("Unexpected provider choice")
+            delta = choice.get("delta", {})
+            text.append(delta.get("content") or "")
+            for part in delta.get("tool_calls") or []:
+                call = calls.setdefault(part["index"], {"id": "", "type": "function",
+                                                        "function": {"name": "", "arguments": ""}})
+                call["id"] += part.get("id") or ""
+                function = part.get("function") or {}
+                for key in ("name", "arguments"):
+                    call["function"][key] += function.get(key) or ""
+    return {"role": "assistant", "content": "".join(text), "tool_calls": list(calls.values())}

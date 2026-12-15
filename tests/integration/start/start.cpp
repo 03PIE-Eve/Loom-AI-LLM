@@ -1,4 +1,13 @@
 #include "../installed_host.hpp"
+#ifdef LOOM_AI_TEST_WORKSPACE_QUERY
+#include "workspace_query_cases.hpp"
+#endif
+#ifdef LOOM_AI_TEST_RETIREMENT
+#include "retirement_cases.hpp"
+#endif
+#if defined(LOOM_AI_TEST_AUTO_PREFIX) || defined(LOOM_AI_TEST_AGENT_CONTEXT)
+#include "context_cases.hpp"
+#endif
 #ifdef LOOM_AI_TEST_SKILL_MENU
 #include "skill_menu_cases.hpp"
 #endif
@@ -32,7 +41,7 @@
 #ifdef LOOM_AI_TEST_PACKAGE_UPGRADE
 #include "package_upgrade_cases.hpp"
 #endif
-#ifdef LOOM_AI_TEST_LOCAL_CATALOG
+#if defined(LOOM_AI_TEST_LOCAL_CATALOG) || defined(LOOM_AI_TEST_SESSION_CATALOG)
 #include "local_catalog_cases.hpp"
 #endif
 #if defined(LOOM_AI_TEST_HISTORY) || defined(LOOM_AI_TEST_IMAGES)
@@ -177,7 +186,13 @@ int main(int argc, char** argv)
     QCoreApplication::setOrganizationName("LoomAiIntegration");
     QTemporaryDir trial;
     try {
-        const auto args = app.arguments();
+        auto args = app.arguments();
+#ifdef LOOM_AI_TEST_DIAGNOSTICS
+        // Keep the real desktop workspace argument visible to the installed
+        // Session plugin. Only remove it from the test driver's argument list.
+        if (args.size() == 8 && args[1].startsWith("--workspace=") && args[4].startsWith("--diagnostics-store-"))
+            args.removeAt(1);
+#endif
         const bool reopening = args.size() == 5 && args[3] == "--reopen";
         const auto stage = args.value(3);
         std::function<void(InstalledHost&)> audited;
@@ -189,6 +204,28 @@ int main(int argc, char** argv)
         if (args.size() == 7) {
             const QDir packages(args[2]), profile(args[6]);
             const auto port = args[5].toUShort();
+#ifdef LOOM_AI_TEST_WORKSPACE_QUERY
+            if (stage == "--workspace-query" || stage == "--workspace-query-reopen")
+                audited = [=](auto& host) { exerciseWorkspaceQuery(host, packages, profile, args[4], port, stage.endsWith("-reopen")); };
+#endif
+#ifdef LOOM_AI_TEST_RETIREMENT
+            if (stage.startsWith("--retire-"))
+                audited = [=](auto& host) { exerciseRetirement(host, packages, profile, args[4], port, stage.mid(9)); };
+#endif
+#ifdef LOOM_AI_TEST_SESSION_CATALOG
+            if (stage.startsWith("--session-catalog-")) {
+                verifyCatalogTrial(profile.absolutePath());
+                audited = [=](auto& host) { exerciseSessionCatalog(host, packages, profile, stage); };
+            }
+#endif
+#ifdef LOOM_AI_TEST_AUTO_PREFIX
+            if (stage.startsWith("--auto-prefix-"))
+                audited = [=](auto& host) { exerciseContext(host, packages, profile, args[4], port, stage); };
+#endif
+#ifdef LOOM_AI_TEST_AGENT_CONTEXT
+            if (stage == "--agent-context")
+                audited = [=](auto& host) { exerciseContext(host, packages, profile, args[4], port, stage); };
+#endif
 #ifdef LOOM_AI_TEST_SKILL_MENU
             if (stage.startsWith("--skill-menu-")) {
                 verifySkillTrial(profile.absolutePath());
@@ -220,7 +257,7 @@ int main(int argc, char** argv)
                 audited = [=](auto& host) { exerciseSearchSkill(host, packages, profile, args[4], port, stage); };
 #endif
 #ifdef LOOM_AI_TEST_GOAL_SEARCH
-            if (stage.startsWith("--goal-search-"))
+            if (stage.startsWith("--goal-search-") || stage.startsWith("--goal-control-"))
                 audited = [=](auto& host) { exerciseGoalSearch(host, packages, profile, args[4], port, stage); };
 #endif
 #ifdef LOOM_AI_TEST_PERIODIC
@@ -252,6 +289,18 @@ int main(int argc, char** argv)
                "expected runtime packages [local-model]");
         const auto workspace = reopening || audited || upgradeReopen ? args.last() : trial.path();
         QCoreApplication::setApplicationName("LoomStart-" + QDir(workspace).dirName());
+#ifdef LOOM_AI_TEST_RETIREMENT
+        if (stage.startsWith("--retire-")) verifyRetirementTrial(workspace);
+#endif
+#if defined(LOOM_AI_TEST_AUTO_PREFIX) || defined(LOOM_AI_TEST_AGENT_CONTEXT)
+        if (stage.startsWith("--auto-prefix-") || stage == "--agent-context") {
+            const QFileInfo profile(workspace);
+            verify(profile.isDir() && !profile.isSymLink() && profile.fileName().startsWith("loom-ctx-") &&
+                   profile.canonicalPath() == QDir(QDir::tempPath()).canonicalPath() &&
+                   QFileInfo::exists(QDir(workspace).filePath(".context-fixture")),
+                   "expected a temporary context test profile");
+        }
+#endif
 #ifdef LOOM_AI_TEST_WORKFLOW_RECOVERY
         if (stage.startsWith("--workflow-recovery-"))
             verifyWorkflowTrial(workspace);

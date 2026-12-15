@@ -55,13 +55,34 @@ public:
         verify(bool(observer), "missing session observer");
     }
 
-    void send(bool unavailable)
+    void configure()
     {
         click("LoomAiModel");
         control<QLineEdit>("LoomAiEndpoint")->setText(endpoint);
         control<QLineEdit>("LoomAiModelId")->setText(model);
         click("LoomAiSaveModel");
         until([&] { return !visible<QDialog>("LoomAiModelSettings"); }, "model settings did not close");
+    }
+
+    void location(const QString& name, bool cold)
+    {
+        if (cold) {
+            verify(state.sessions.size() == 1, "another workspace history was visible");
+            command({SessionAction::Select, state.sessions.first().id, {}});
+        } else {
+            verify(state.sessions.isEmpty(), "fresh history directory inherited conversations");
+            configure();
+            control<QPlainTextEdit>("LoomAiComposer")->setPlainText("PRIVATE-STORE-" + name);
+            click("LoomAiSend");
+        }
+        until([&] { return !state.busy && state.turns.size() == 1; }, "no turn in selected history");
+        verify(state.sessions.size() == 1 && state.turns.first().answer == "ANSWER-" + name,
+               "history crossed workspace or explicit directory boundary");
+    }
+
+    void send(bool unavailable)
+    {
+        configure();
         for (int i = 0; i < (unavailable ? 1 : terminal.size()); ++i) {
             control<QPlainTextEdit>("LoomAiComposer")->setPlainText("PRIVATE-PROMPT-" + terminal[i]);
             click("LoomAiSend");
@@ -255,6 +276,18 @@ InstalledHost::OutputSupport diagnosticOutput(const QString& workspace, const QS
 void exerciseDiagnostics(InstalledHost& host, const QDir& packages, const QDir& root, const QString& model,
                          unsigned short port, const QString& stage)
 {
+    if (stage.startsWith("--diagnostics-store-")) {
+        const auto name = stage.section('-', 4, 4);
+        const bool cold = stage.endsWith("-cold");
+        verify(port && model == "PRIVATE-MODEL" && (name == "alpha" || name == "beta" || name == "explicit"),
+               "unexpected history location");
+        if (name == "alpha" && !cold)
+            host.install(packages.filePath("loom_ai_llm.pluginpkg"), "org.loom.ai.llm");
+        if (name == "explicit" && !cold) host.configureHistory(root.filePath("explicit"));
+        host.showChat();
+        Diagnostics(host, root, model, port).location(name, cold);
+        return;
+    }
     verify(port && model == "PRIVATE-MODEL" && (stage == "--diagnostics-live" || stage == "--diagnostics-cold" ||
            stage == "--diagnostics-unavailable"), "unexpected diagnostic fixture");
     if (stage != "--diagnostics-cold") {

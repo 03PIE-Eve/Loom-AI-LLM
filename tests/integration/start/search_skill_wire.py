@@ -1,6 +1,7 @@
-"""Installed workspace skill audit. Only live tokenization and the approved final report use local vLLM."""
+"""Installed workspace skill audit. The authorized path uses local vLLM for tool selection and the final report."""
 import contextlib
 import hashlib
+import http.client
 import json
 from pathlib import Path
 import re
@@ -9,7 +10,7 @@ import subprocess
 import sys
 import tempfile
 
-from loopback_audit import Audit, audit
+from loopback_audit import Audit, audit, assistant
 
 TOOL = "search_workspace_text"
 WIRE_ID = "skill-search-001"
@@ -63,6 +64,7 @@ class Probe:
         self.stage = case
         self.events, self.errors, self.measured = [], [], {}
         self.projection = None
+        self.original = ASSISTANT
         self.expected = ["seed"]
         if case != "expire":
             self.expected.extend(["measure-search", "search"])
@@ -124,9 +126,9 @@ class Probe:
             return
         require(self.case == "approve" and read(self.root, "action.json")["allow"] is True,
                 "Receipt forwarded before approval")
-        require(packet == base and len(messages) == 4 and messages[2] == ASSISTANT, "Tool or call ID changed")
+        require(packet == base and len(messages) == 4 and messages[2] == self.original, "Tool or call ID changed")
         result = messages[3]
-        require(result == {"role": "tool", "tool_call_id": WIRE_ID, "content": result["content"]}
+        require(result == {"role": "tool", "tool_call_id": self.original["tool_calls"][0]["id"], "content": result["content"]}
                 and json.loads(result["content"]) == PROJECTED, "Wrong bounded search result")
         self.projection = result["content"].encode()
 
@@ -143,8 +145,24 @@ class SkillAudit(Audit):
         server.events[index] = True
         probe = server.permitted.__self__
         event = probe.events[index]
-        if probe.live and probe.case == "approve" and (self.path == TOKENIZE or event == "report"):
-            return super().forward(index, payload)
+        if probe.live and probe.case == "approve" and event != "seed":
+            if event != "search":
+                return super().forward(index, payload)
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", server.upstream, timeout=75)) as conn:
+                conn.request("POST", self.path, payload, {"Content-Type": "application/json", "Accept": "text/event-stream"})
+                response = conn.getresponse()
+                require(response.status == 200, "Local skill tool selection failed")
+                lines = list(response)
+            original = assistant(lines)
+            call, = original["tool_calls"]
+            require(call["id"] and call["function"]["name"] == TOOL and
+                    json.loads(call["function"]["arguments"]) == {"query": QUERY}, "Unexpected model selection")
+            probe.original = original
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.end_headers()
+            self.wfile.writelines(lines)
+            return
         self.send_response(200)
         if self.path == TOKENIZE:
             self.send_header("Content-Type", "application/json")
@@ -191,7 +209,7 @@ def validate(probe, endpoint):
                 and owner[2], "Workspace or root changed")
         scope = digest(compact([*owner, "north"]))
         require(action == {"run":run[0], "action":journal["action"], "allow":approved} and journal["run"] == run[0]
-                and journal["name"] == TOOL and journal["wireCallId"] == WIRE_ID and journal["scopeSha256"] == scope
+                and journal["name"] == TOOL and journal["wireCallId"] == probe.original["tool_calls"][0]["id"] and journal["scopeSha256"] == scope
                 and journal["generation"] == consent["generation"], "UI, Harness and model identities differ")
         events = db.execute("SELECT kind,update_id,text FROM events WHERE run=? ORDER BY seq", (run[0],)).fetchall()
         activated = [(key, text) for kind, key, text in events if kind == "skill_activated"]
