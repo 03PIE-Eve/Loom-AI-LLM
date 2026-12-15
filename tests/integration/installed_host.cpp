@@ -1,14 +1,16 @@
 #include "installed_host.hpp"
+#include <desktop_text.hpp>
 
 #include <loom_ai/ports.hpp>
 #include <plugin_runtime/loader/qt_store.hpp>
 #include <QApplication>
 #include <QDir>
 #include <QElapsedTimer>
+#include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
 #include <QThread>
-#include <QTreeView>
+#include <QToolButton>
 #include <algorithm>
 #include <iostream>
 
@@ -41,6 +43,11 @@ InstalledHost::InstalledHost(const QString& runtime, const QString& workspace, O
     const QDir product(runtime);
     verify(work.mkpath(QStringLiteral(".")), "failed to create isolated workbench directory");
     bootstrap_->workspaceLabel = QStringLiteral("Loom AI Integration");
+    const auto english = pr::detail::readMessageFile(product.absoluteFilePath("system/desktop/messages.en.json"));
+    const QJsonObject defaults{{wb::desktopModuleId, english}};
+    QCoreApplication::instance()->setProperty(pr::detail::bundleMessagesProperty, defaults);
+    const auto translated = pr::detail::readMessageFile(product.absoluteFilePath("l10n.desktop.json"));
+    bootstrap_->translations.insert(wb::desktopModuleId, translated);
     bootstrap_->preferencesFile = work.absoluteFilePath(QStringLiteral("desktop.json")).toStdString();
     auto inputs = std::make_shared<wb::WorkspaceInputs>();
     inputs->kernel = kernel_;
@@ -49,10 +56,25 @@ InstalledHost::InstalledHost(const QString& runtime, const QString& workspace, O
     inputs->selected = [] { return QString{}; };
     inputs->requested = [] { return pr::Result<QString>::success({}); };
     inputs->loadQt = [this](const auto& package, auto) { return loadWorkspacePackage(package); };
-    inputs->platformVersion = QStringLiteral("1.0.0");
-    inputs->workbenchContract = QStringLiteral("6");
+    inputs->platformVersion = QStringLiteral("1.1.0");
+    inputs->workbenchContract = QStringLiteral("7");
+#ifdef LOOM_AI_TEST_PURGE
+    verify(inputs->githubOAuthClientId.isEmpty() && !inputs->platformReleaseSource,
+           "purge host cannot accept an account or platform update source");
+    mountPurgeFixtures(workspace);
+#endif
     auto hostInputs = checked(kernel_->registerPlugin("test.installed.workbench.inputs",
         [this, inputs](pr::Context context) {
+            const auto translator = std::make_shared<pr::detail::DesktopMessageTranslator>(bootstrap_->translations);
+            QCoreApplication::installTranslator(translator.get());
+            auto effect = context.effect([translator](pr::EffectSetupContext setup) {
+                auto cleanup = setup.addCleanup([translator] {
+                    QCoreApplication::removeTranslator(translator.get());
+                    return pr::completedTask();
+                });
+                return cleanup.hasValue() ? pr::completedTask() : pr::failedTask(cleanup.error());
+            }, "integration.translations");
+            if (!effect.hasValue()) return pr::failedTask(effect.error());
             checked(context.provide({wb::workspaceInputsKey}, inputs));
             checked(context.provide({wb::desktopBootstrapKey}, bootstrap_));
             checked(context.provide({wb::schedulerService},
@@ -153,12 +175,22 @@ pr::Result<wb::LoadedWorkspaceRuntime> InstalledHost::loadWorkspacePackage(const
     }
 }
 
+pr::Task<pr::ui::ExtensionPreview> InstalledHost::previewPackage(const QString& package) const
+{
+    return controls_->preview(package);
+}
+
+pr::Task<void> InstalledHost::installReviewed(const pr::ui::ExtensionPreview& review)
+{
+    return controls_->installReviewed(review);
+}
+
 QString InstalledHost::install(const QString& package, const QString& expectedModuleId)
 {
-    const auto review = settled(controls_->preview(package));
+    const auto review = settled(previewPackage(package));
     verify(review.item.id == expectedModuleId && !review.sha256.isEmpty(),
         "the package review did not identify the expected module");
-    settled(controls_->installReviewed(review));
+    settled(installReviewed(review));
     verify(installed(expectedModuleId).packageHash == review.sha256, "reviewed archive digest was not installed");
     return review.sha256;
 }
@@ -179,6 +211,24 @@ bool InstalledHost::hasExtension(const QString& moduleId) const
         [&](const auto& entry) { return entry.id == moduleId || entry.moduleId == moduleId; });
 }
 
+QString InstalledHost::activeModuleVersion(const QString& moduleId) const
+{
+    // The catalog can already select a newer package while the previous DLL remains active.
+    const auto sources = checked(controls_->outputSources());
+    const auto running = checked(kernel_->snapshot());
+    for (const auto& source : sources) {
+        if (source.moduleId != moduleId.toStdString()) continue;
+        for (const auto& instance : running.instances) {
+            if (instance.runtime != source.runtime || instance.state != pr::InstanceState::Active) continue;
+            const auto origin = checked(pr::module::ModuleManager().runtimeOrigin(instance.runtime));
+            verify(origin && origin->generation == source.generation && origin->moduleId == source.moduleId &&
+                   origin->pluginId == source.pluginId, "active module does not match the loaded generation");
+            return QString::fromStdString(source.moduleVersion);
+        }
+    }
+    return {};
+}
+
 void InstalledHost::setEnabled(const QString& moduleId, bool enabled)
 {
     const auto current = installed(moduleId);
@@ -195,7 +245,7 @@ void InstalledHost::remove(const QString& moduleId, bool removeWorkspaceConfigur
 
 void InstalledHost::configureHistory(const QString& directory)
 {
-    configureEntry("loom.ai.llm", QJsonObject{{"historyDir", directory}});
+    configureEntry("loom.ai.session", QJsonObject{{"historyDir", directory}});
 }
 
 void InstalledHost::configureEntry(const std::string& pluginId, const QJsonObject& settings)
@@ -236,7 +286,7 @@ void InstalledHost::publishIncompatibleAgent()
 QWidget* InstalledHost::chat() const
 {
     for (auto* top : QApplication::topLevelWidgets()) {
-        if (auto* page = top->findChild<QWidget*>(QStringLiteral("loomAiWorkbench")); page && page->isVisible())
+        if (auto* page = top->findChild<QWidget*>(QStringLiteral("LoomAiStartConversation")); page && page->isVisible())
             return page;
     }
     return nullptr;
@@ -245,21 +295,19 @@ QWidget* InstalledHost::chat() const
 void InstalledHost::showChat()
 {
     if (chat()) return;
-    QTreeView* navigation = nullptr;
+    QToolButton* drawer = nullptr;
     until([&] {
         for (auto* top : QApplication::topLevelWidgets()) {
-            auto* tree = top->findChild<QTreeView*>(QStringLiteral("ElaNavigationView"));
-            if (tree && tree->model()->rowCount() >= 2) {
-                navigation = tree;
+            auto* button = top->findChild<QToolButton*>(QStringLiteral("PluginRuntimeStartPageDrawer"));
+            if (button && button->isVisible() && button->isEnabled()) {
+                drawer = button;
                 return true;
             }
         }
         return false;
-    }, "installed LLM did not contribute navigation");
-    // Ela's navigation model deliberately returns no DisplayRole. Only the LLM
-    // contributes a business page in this test, appended after the built-in home.
-    navigation->setCurrentIndex(navigation->model()->index(navigation->model()->rowCount() - 1, 0));
-    until([&] { return chat() != nullptr; }, "installed LLM navigation did not open the contributed UI");
+    }, "start page did not receive the conversation");
+    drawer->click();
+    until([&] { return chat() != nullptr; }, "drawer did not open the embedded conversation");
 }
 
 void InstalledHost::capture(const QString& path) const

@@ -82,6 +82,8 @@ bool isLocalModelEndpoint(const QUrl& endpoint);
 QString saveModelCredential(const QUrl& endpoint, const QString& apiKey);
 QString clearModelCredential(const QUrl& endpoint);
 bool hasModelCredential(const QUrl& endpoint);
+QString commitModelSettings(const QUrl& endpoint, const QByteArray& replacement, bool clear,
+                            const std::function<QString()>& commit);
 ModelResult runModel(const ModelRequest& request, const Cancelled& cancelled, const TextDelta& onDelta);
 inline constexpr int maximumConversationTitleCharacters = 64;
 bool supportsConversationTitle(const ModelConfig& config);

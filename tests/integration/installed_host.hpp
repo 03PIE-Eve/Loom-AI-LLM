@@ -12,6 +12,10 @@ T checked(plugin_runtime::Result<T> result)
 }
 
 void verify(bool condition, const char* message);
+inline QString loopbackEndpoint()
+{
+    return QStringLiteral("http://127.0.0.1:%1/v1/chat/completions").arg(LOOM_AI_TEST_PORT);
+}
 void until(std::function<bool()> condition, const char* message, int timeoutMs = 10000);
 
 template<class T>
@@ -38,11 +42,19 @@ public:
     InstalledHost(const QString& runtime, const QString& workspace, OutputSupport output = OutputSupport::Live);
     ~InstalledHost();
 
+    plugin_runtime::Task<plugin_runtime::ui::ExtensionPreview> previewPackage(const QString& package) const;
+    plugin_runtime::Task<void> installReviewed(const plugin_runtime::ui::ExtensionPreview& review);
     QString install(const QString& package, const QString& expectedModuleId);
     plugin_runtime::ui::ExtensionItem installed(const QString& moduleId) const;
+    QString activeModuleVersion(const QString& moduleId) const;
     bool hasExtension(const QString& moduleId) const;
     void setEnabled(const QString& moduleId, bool enabled);
     void remove(const QString& moduleId, bool removeWorkspaceConfiguration = false);
+#ifdef LOOM_AI_TEST_PURGE
+    void purgeData(const QString& moduleId);
+    bool rejectsPurge(const QString& moduleId, const QString& hash);
+    QStringList createHarnessCopy(const QString& path, const QByteArray& bytes, const QString& journal);
+#endif
     void configureHistory(const QString& directory);
     void configureEntry(const std::string& pluginId, const QJsonObject& settings);
     void publishIncompatibleAgent();
@@ -64,7 +76,16 @@ public:
         return kernel_->services().find<T>({key}).hasValue();
     }
 
+    template<class T>
+    plugin_runtime::ServiceRef<T> service(const plugin_runtime::ServiceKey& key) const
+    {
+        return checked(kernel_->services().find<T>({key}));
+    }
+
 private:
+#ifdef LOOM_AI_TEST_PURGE
+    void mountPurgeFixtures(const QString& workspace);
+#endif
     plugin_runtime::RuntimeId mount(const QString& manifest, plugin_runtime::module::QtPlugin contract,
                                     const plugin_runtime::RealmMap& realms = {});
     plugin_runtime::Result<plugin_runtime::workbench::LoadedWorkspaceRuntime> loadWorkspacePackage(

@@ -5,6 +5,7 @@
 #include <QCryptographicHash>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QScopeGuard>
 #include <QSet>
 #include <windows.h>
 #include <wincred.h>
@@ -100,6 +101,7 @@ public:
         if (kind_ == RequestKind::Tokenize) headers.append(L"\r\nContent-Type: application/json");
         if (!key.isEmpty()) {
             headers.append(L"\r\nAuthorization: Bearer ");
+            headers.reserve(headers.size() + key.size());
             headers.append(key.begin(), key.end());
         }
         const BOOL ok = WinHttpAddRequestHeaders(request_.get(), headers.data(), static_cast<DWORD>(headers.size()), WINHTTP_ADDREQ_FLAG_ADD);
@@ -177,9 +179,9 @@ ModelResult beginRequest(Transfer& transfer, const QUrl& target, const QUrl& cre
     if (!keyOverride && !CredReadW(credentialTarget(credentialEndpoint).c_str(), CRED_TYPE_GENERIC, 0, &raw)
         && GetLastError() != ERROR_NOT_FOUND) return errorMessage(QStringLiteral("Could not check the local model credential."));
     Credential credential(raw);
-    const QByteArray key = raw ? QByteArray::fromRawData(reinterpret_cast<const char*>(raw->CredentialBlob),
-                                                        static_cast<int>(raw->CredentialBlobSize))
-                               : keyOverride.value_or(QByteArray{});
+    const auto stored = raw ? QByteArray::fromRawData(reinterpret_cast<const char*>(raw->CredentialBlob),
+                                                      static_cast<int>(raw->CredentialBlobSize)) : QByteArray{};
+    const auto& key = keyOverride ? *keyOverride : stored;
     if ((raw || !key.isEmpty()) && !validKey(key)) return errorMessage(QStringLiteral("Invalid model credential."));
     if (const auto error = transfer.open(target)) return transferError(error);
     DWORD status = 0;
@@ -187,26 +189,29 @@ ModelResult beginRequest(Transfer& transfer, const QUrl& target, const QUrl& cre
     if (status != 200) return errorMessage(QStringLiteral("Model endpoint returned HTTP %1.").arg(status));
     return {ModelStatus::Completed, {}, {}, {}};
 }
-}
 
-QString saveModelCredential(const QUrl& endpoint, const QString& apiKey)
+QString writeCredential(const QUrl& endpoint, const QByteArray& key)
 {
     if (!isLocalModelEndpoint(endpoint)) return QStringLiteral("A loopback vLLM endpoint is required.");
-    auto key = apiKey.toUtf8();
-    if (!validKey(key)) {
-        SecureZeroMemory(key.data(), key.size());
-        return QStringLiteral("The model credential is invalid.");
-    }
+    if (!validKey(key)) return QStringLiteral("The model credential is invalid.");
     auto target = credentialTarget(endpoint);
     CREDENTIALW record{};
     record.Type = CRED_TYPE_GENERIC;
     record.TargetName = target.data();
     record.CredentialBlobSize = static_cast<DWORD>(key.size());
-    record.CredentialBlob = reinterpret_cast<BYTE*>(key.data());
+    // CredWriteW consumes this blob as input but CREDENTIALW has no const view.
+    record.CredentialBlob = reinterpret_cast<BYTE*>(const_cast<char*>(key.constData()));
     record.Persist = CRED_PERSIST_LOCAL_MACHINE;
     const BOOL ok = CredWriteW(&record, 0);
-    SecureZeroMemory(key.data(), key.size());
     return ok ? QString{} : QStringLiteral("Windows Credential Manager could not store the model credential.");
+}
+}
+
+QString saveModelCredential(const QUrl& endpoint, const QString& apiKey)
+{
+    auto key = apiKey.toUtf8();
+    const auto cleanup = qScopeGuard([&key] { if (!key.isEmpty()) SecureZeroMemory(key.data(), key.size()); });
+    return writeCredential(endpoint, key);
 }
 
 QString clearModelCredential(const QUrl& endpoint)
@@ -215,6 +220,27 @@ QString clearModelCredential(const QUrl& endpoint)
     if (CredDeleteW(credentialTarget(endpoint).c_str(), CRED_TYPE_GENERIC, 0) || GetLastError() == ERROR_NOT_FOUND)
         return {};
     return QStringLiteral("Windows Credential Manager could not remove the model credential.");
+}
+
+QString commitModelSettings(const QUrl& endpoint, const QByteArray& replacement, bool clear,
+                            const std::function<QString()>& commit)
+{
+    if (!clear && replacement.isEmpty()) return commit();
+    if (!isLocalModelEndpoint(endpoint) || (clear && !replacement.isEmpty()))
+        return QStringLiteral("Invalid model credential change.");
+    CREDENTIALW* raw = nullptr;
+    if (!CredReadW(credentialTarget(endpoint).c_str(), CRED_TYPE_GENERIC, 0, &raw)
+        && GetLastError() != ERROR_NOT_FOUND)
+        return QStringLiteral("Could not check the local model credential.");
+    Credential previous(raw);
+    if (clear && !previous) return commit();
+    const auto changed = clear ? clearModelCredential(endpoint) : writeCredential(endpoint, replacement);
+    if (!changed.isEmpty()) return changed;
+    const auto error = commit();
+    if (error.isEmpty()) return {};
+    const bool restored = previous ? CredWriteW(previous.get(), 0) != FALSE
+                                   : clearModelCredential(endpoint).isEmpty();
+    return restored ? error : QStringLiteral("配置保存失败，原有凭据未能恢复，请检查该端点的系统凭据。");
 }
 
 bool hasModelCredential(const QUrl& endpoint)
@@ -345,7 +371,7 @@ ModelCatalogResult discoverLocalModels(const QUrl& chatEndpoint, const std::opti
     QSet<QString> seen;
     for (const auto& model : data.toArray()) {
         const auto id = model.toObject().value("id").toString();
-        if (id.trimmed().isEmpty()) return {ModelStatus::Failed, QStringLiteral("模型目录缺少有效的模型 ID。"), {}};
+        if (!validModelId(id)) return {ModelStatus::Failed, QStringLiteral("模型目录缺少有效的模型 ID。"), {}};
         if (!seen.contains(id)) { seen.insert(id); models.append(id); }
     }
     return {ModelStatus::Completed, {}, models};

@@ -53,7 +53,6 @@ static bool permissions()
     request.approvedEndpoint = request.config.endpoint;
     VERIFY(runModel(request, {}, {}).error.contains("approved"));
     VERIFY(!saveModelCredential(request.config.endpoint, "invalid").isEmpty());
-    VERIFY(!saveModelCredential(defaultVllmEndpoint(), "line\nbreak").isEmpty());
     VERIFY(isLocalModelEndpoint(defaultVllmEndpoint()) && isLocalModelEndpoint(QUrl("https://localhost/v1/chat/completions")));
     VERIFY(isLocalModelEndpoint(QUrl("http://[::1]/v1/chat/completions")) && isLocalModelEndpoint(QUrl("http://127.1.2.3/test")));
     VERIFY(!isLocalModelEndpoint(QUrl("http://127.0.0.1.evil.invalid/v1/chat/completions")));
@@ -210,10 +209,19 @@ static bool credentialScope()
     const auto path = QUuid::createUuid().toString(QUuid::WithoutBraces);
     const QUrl a(QStringLiteral("http://127.0.0.1/%1/a").arg(path));
     const QUrl b(QStringLiteral("http://127.0.0.1/%1/b").arg(path));
-    struct Clean { QUrl endpoint; ~Clean() { clearModelCredential(endpoint); } } clean{a};
     VERIFY(!hasModelCredential(a) && !hasModelCredential(b));
+    struct Clean { QUrl endpoint; ~Clean() { clearModelCredential(endpoint); } } clean{a};
+    VERIFY(!saveModelCredential(a, "line\nbreak").isEmpty());
+    const auto fail = [] { return QStringLiteral("simulated write failure"); };
+    VERIFY(commitModelSettings(a, "temporary-test-token", false, fail) == fail());
+    VERIFY(!hasModelCredential(a));
     VERIFY(saveModelCredential(a, "offline-test-token").isEmpty());
     VERIFY(hasModelCredential(a) && !hasModelCredential(b));
+    VERIFY(commitModelSettings(a, {}, true, fail) == fail());
+    VERIFY(hasModelCredential(a));
+    bool committed = false;
+    VERIFY(!commitModelSettings(a, "invalid\nkey", false, [&] { committed = true; return QString{}; }).isEmpty());
+    VERIFY(!committed && hasModelCredential(a));
     VERIFY(clearModelCredential(b).isEmpty() && hasModelCredential(a));
     VERIFY(clearModelCredential(a).isEmpty() && !hasModelCredential(a));
     return true;
