@@ -179,8 +179,17 @@ public:
         verify(marker.open(QIODevice::WriteOnly | QIODevice::NewOnly) && marker.write(action) == action.size()
                && marker.flush(), "could not record the approval boundary");
         marker.close();
-        if (stage == "--goal-search-revoke") host.setEnabled("org.loom.ai.tool.files", false);
-        else if (stage == "--goal-search-move") command({SessionAction::Move, state.selectedId, destination});
+        if (stage == "--goal-search-revoke") {
+            // 工作区直接退役会使在途授权失效。管理器的停用则先等当前调用结束。
+            host.disableEntry("loom.ai.tool.files");
+        } else if (stage == "--goal-search-wait") {
+            const auto pending = host.changeEnabled("org.loom.ai.tool.files", false);
+            verify(!pending.isReady() && !state.turns.last().pendingActionId.isEmpty(),
+                   "manager retired Files before the search stopped");
+            click("LoomAiStop");
+            settled(pending);
+            verify(host.activeModuleVersion("org.loom.ai.tool.files").isEmpty(), "Files still active after stop");
+        } else if (stage == "--goal-search-move") command({SessionAction::Move, state.selectedId, destination});
         else click(approve ? "LoomAiAllowTool" : "LoomAiDenyTool");
         until([&] {
             if (approve) checkUi();
@@ -247,7 +256,8 @@ void exerciseGoalSearch(InstalledHost& host, const QDir& packages, const QDir& w
 {
     const bool modelControl = stage == "--goal-control-start" || stage == "--goal-control-resume" ||
                               stage == "--goal-control-inspect" || stage == "--goal-control-reopen";
-    const bool fresh = stage == "--goal-control-start" || stage == "--goal-search-deny" || stage == "--goal-search-revoke" || stage == "--goal-search-move";
+    const bool fresh = stage == "--goal-control-start" || stage == "--goal-search-deny" || stage == "--goal-search-revoke" ||
+                       stage == "--goal-search-wait" || stage == "--goal-search-move";
     const bool approve = stage == "--goal-search-approve";
     verify(port && !model.isEmpty() && (modelControl || fresh || approve || stage == "--goal-search-inspect" ||
            stage == "--goal-search-reopen"), "invalid goal search stage");

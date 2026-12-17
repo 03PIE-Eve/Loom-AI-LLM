@@ -97,7 +97,7 @@ public:
                "tool approval did not preserve the reviewed skill and literal search scope");
         if (approve) host.capture("start-search-skill-tool.png");
         mark("action.json", {{"run", turn.runId}, {"action", turn.pendingActionId}, {"allow", approve}});
-        if (stage == "--search-skill-revoke") host.setEnabled(filesId, false);
+        if (stage == "--search-skill-revoke") host.disableEntry("loom.ai.tool.files");
         else click(approve ? "LoomAiAllowTool" : "LoomAiDenyTool");
         until([&] {
             if (approve) checkUi();

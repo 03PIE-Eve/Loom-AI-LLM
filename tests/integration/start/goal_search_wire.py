@@ -23,7 +23,7 @@ OBJECTIVE = (f'Call {TOOL} exactly once with the query "{QUERY}" in the authoriz
              "Never guess the number or ask for another file reading tool. "
              "Once verified, put the digits alone in report, with disposition complete.")
 PRIVATE = ("PRIVATE_UNMATCHED_NORTH", "PRIVATE_OTHER_FOLDER", "south/entry.md", "90909090")
-SYNTHETIC = ("deny", "move", "revoke")
+SYNTHETIC = ("deny", "move", "revoke", "wait")
 STAGES = ("deny", "inspect", "approve", "reopen")
 
 
@@ -71,7 +71,7 @@ class Probe:
 
     def permitted(self, index, packet):
         try:
-            expected = {"deny": ["search"], "move": ["search"], "revoke": ["search"],
+            expected = {"deny": ["search"], "move": ["search"], "revoke": ["search"], "wait": ["search"],
                         "approve": ["search", "report"]}.get(self.stage, [])
             position = len([item for item in self.events if item[0] == self.stage])
             require(position < len(expected) and index == len(self.events), "Unexpected goal request or cold replay")
@@ -224,7 +224,7 @@ def verify_history(probe, endpoint, stages):
 
 def run(exe, runtime, packages, model, port, mode="live"):
     require(mode in ("live", "synthetic"), "Expected live or synthetic mode")
-    for stages in (STAGES, ("revoke",), ("move",)):
+    for stages in (STAGES, ("revoke",), ("wait",), ("move",)):
         with tempfile.TemporaryDirectory(prefix="loom-goal-search-") as trial:
             probe = Probe(Path(trial), model, mode == "synthetic")
             with audit(port, probe.permitted, 3 if stages == STAGES else 1, Handler) as local:

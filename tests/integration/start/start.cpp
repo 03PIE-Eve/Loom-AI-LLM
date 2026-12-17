@@ -216,8 +216,10 @@ int main(int argc, char** argv)
         std::function<void(InstalledHost&)> audited;
         bool upgrade = false, upgradeReopen = false;
 #ifdef LOOM_AI_TEST_PACKAGE_UPGRADE
-        upgradeReopen = args.size() == 6 && (stage == "--upgrade-reopen" || stage == "--companions-reopen");
-        upgrade = (args.size() == 5 && stage == "--upgrade") || upgradeReopen;
+        const bool bundle = stage == "--bundle" || stage == "--bundle-reopen";
+        upgradeReopen = args.size() == 6 && (stage == "--upgrade-reopen" || stage == "--companions-reopen" ||
+                                              stage == "--bundle-reopen");
+        upgrade = (args.size() == 5 && (stage == "--upgrade" || stage == "--bundle")) || upgradeReopen;
 #endif
         if (args.size() == 7) {
             const QDir packages(args[2]), profile(args[6]);
@@ -338,6 +340,13 @@ int main(int argc, char** argv)
             host.close();
             return 0;
         }
+#ifdef LOOM_AI_TEST_ONLINE
+        if (stage == "--online") {
+            host.exerciseOnline(QDir(args[2]));
+            host.close();
+            return 0;
+        }
+#endif
         if (stage == "--materials") {
             exerciseMaterialGeneration(host, QDir(args[2]));
             host.close();
@@ -346,12 +355,15 @@ int main(int argc, char** argv)
 #ifdef LOOM_AI_TEST_PACKAGE_UPGRADE
         if (upgrade) {
             const QDir previous(args[4]), current(args[2]), profile(workspace);
+            if (bundle) exerciseBundleUpgrade(host, previous, current, profile, upgradeReopen);
             if (stage == "--upgrade") exercisePackageUpgrade(host, previous, current, profile);
             if (stage == "--upgrade-reopen") verifyPackageReopened(host, previous, current, profile);
             if (stage == "--companions-reopen") verifyCompanionsReopened(host, previous, current, profile);
             host.close();
             if (!upgradeReopen) {
-                for (auto next : {"--upgrade-reopen", "--companions-reopen"}) {
+                const auto stages = bundle ? QStringList{"--bundle-reopen"}
+                                           : QStringList{"--upgrade-reopen", "--companions-reopen"};
+                for (const auto& next : stages) {
                     QProcess process;
                     process.setProcessChannelMode(QProcess::ForwardedChannels);
                     process.start(app.applicationFilePath(), {args[1], args[2], next, args[4], workspace});

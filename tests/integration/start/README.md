@@ -1,10 +1,11 @@
 # 开始页安装测试
 
-使用 Workbench SDK 2.1.0、PluginRuntime 0.5.0、工作台契约 8、Qt 5.15.2、LoomAiContracts 3.0.0 和 Python 3.9 以上。宿主通过 `HostWorkspace` 取得真实安装来源，私有模块库只供测试宿主使用。打开 MSVC x64 终端，设置与仓库 README 相同的环境变量。
+使用 Workbench SDK 2.1.0、PluginRuntime 0.5.0、工作台契约 8、Qt 5.15.2、LoomAiContracts 3.1.0 和 Python 3.9 以上。宿主通过 `HostWorkspace` 取得真实安装来源，私有模块库只供测试宿主使用。打开 MSVC x64 终端，设置与仓库 README 相同的环境变量。
 
 - `LOOM_AI_TEST_MODULE_BUILD` 指向构建同一提交 Loom 的 CMake 目录，供测试宿主链接私有模块加载器。
 - `LOOM_AI_TEST_RUNTIME` 是含 `plugin_runtime_ui.dll`、桌面及工作区扩展模块目录的测试树。可将语言包的 `l10n.desktop.json` 放在根目录。
 - `LOOM_AI_TEST_PACKAGES` 是同一批次的四个基础包所在目录。六包场景加入 Agent 和 Harness，实测无附件分析及停用后直接问答。八包再加入 Files 和 Materials。
+- `-DLOOM_AI_TEST_ONLINE=ON` 注册 `start.github`，单独在正式发行可用后执行。使用工作台的 GitHub 搜索、配套审阅和安装接口，对照本地已验证的八个归档。目录中有 `loom_ai_capability_bridge.pluginpkg` 时同时核对独立桥。测试只确认在线安装，桥业务激活由桥仓的联装入口验证。
 - `LOOM_AI_TEST_LIVE_VLLM` 仅在已经启动本机模型时指定。测试默认使用回环端口 8000，可用 `-DLOOM_AI_TEST_PORT=8013` 指定其他本机端口。只发送合成测试提问。省略模型名称时只测试安装与启停。
 
 ```powershell
@@ -64,6 +65,7 @@ ctest --preset msvc-release -R '^start[.]installed_purge$' -V
 
 - `-DLOOM_AI_TEST_REFERENCES=ON` 需要 全部八个包及 Python 3.9 以上。八次启动验证无 Agent 目录文字引用、过期目录和工作区变化时拒绝、同名资料的两次快照、删除原件后只读回看与显式检索模式。回环服务校验四个请求并提供固定回复，模型名仅用于验证路由，不转发到推理服务。
 
+- `-DLOOM_AI_TEST_BUNDLE_BASE=<前一批正式包目录>` 启用 `start.bundle_upgrade`。用于两个入口和全部配套的版本区间同时变化的场景。前后各提供 LLM、UI、Session、Compaction、Agent、Harness。核对两组配套审阅、确认防重、驻留版本、六包重开和自定义历史目录。
 - `-DLOOM_AI_TEST_PREVIOUS_PACKAGES=<前一批包目录>` 启用离线 `start.package_upgrade`。两套包均须从契约 8 源码独立编译，目标 LLM、UI、Session 版本应更高。`next_patch.cmake` 仅用于隔离测试构建，可通过 `-DCMAKE_PROJECT_INCLUDE=<绝对路径>` 生成新补丁版本，禁止发布。验证缺包、审阅后篡改、配套复用、卸载范围、重启前后的实际版本。与文件面板开关合用时，两批各提供八包，目标 Files 版本同样应更高。`start.files_upgrade` 验证损坏副本拒绝、升级、撤下和恢复原包后的历史与权限。
 - `-DLOOM_AI_TEST_RETRY=ON` 启用 `start.retry`。需要 Python 3.9 以上。临时回环服务为第二轮模拟一次失败，移除合成原件后重开工作台，先拒绝再确认重试。核验仅发送原提问和原快照，未发草稿保持原样。第三次启动后核对同一任务产生两次不同的运行和尝试，原失败记录未改写。
 
@@ -77,7 +79,7 @@ ctest --preset msvc-release -R '^start[.]installed_purge$' -V
 - `-DLOOM_AI_TEST_READ_ARTIFACT=ON` 需要全部八个包和支持工具调用的模型。两次读取同一合成文件，核对默认不保留和另外勾选保留的差异。删除测试文件并重开会话，核对本地原文及摘要值。验证 UTF-8 选区超过 4096 字节时禁用引用，正好 4096 字节时可单独确认，仅随本轮问题发送。
 - `-DLOOM_AI_TEST_FILE_PANEL=ON` 需要八个包及 Python 3.9 以上版本，仅使用标准库。`start.file_reattach` 在 200 次挂卸后复验面板唯一性、请求数和审批。独立用例 `start.file_panel` 验证字面查找、目录范围、路径通配、正则、失效命中、PNG 像素、PDF 翻页与替换、Markdown 格式切换、冷启动和 Files 停用再启用。临时回环代理只转发两条普通问答和一次确认后的文件发送，核对相对路径留在本地，模型与历史只收到文件名及已批准的版本。用例还只读检查临时会话库，确保预览内容没有写入历史。PDF 与图片均在本地预览，模型无需支持图片输入。
 - `-DLOOM_AI_TEST_GOALS=ON` 需要全部八个包。测试自动标题授权、目标暂停与恢复，在新进程核对标题、目标状态和执行记录，并验证清除目标后仍能回看报告。
-- `-DLOOM_AI_TEST_GOAL_SEARCH=ON` 启用 `start.goal_search`。需八个包、Python 3.9 以上。目标检索被拒后，重开并重新选定目录和批准查询。批准场景由本机 vLLM 选择工具并汇报，其余场景使用合成响应。核对工具调用编号、回执、Files 停用及移动会话后的取消，冷启动不重发。
+- `-DLOOM_AI_TEST_GOAL_SEARCH=ON` 启用 `start.goal_search`。需八个包、Python 3.9 以上。目标检索被拒后，重开并重新选定目录和批准查询。批准场景由本机 vLLM 选择工具并汇报，其余场景使用合成响应。核对工具调用编号、回执、工作区直接退役 Files、管理器等待用户停止后停用、移动会话后的取消，冷启动不重发。
 - 同一目标检索开关注册 `start.goal_control_synthetic` 和 `start.goal_control_live`，分别用合成流和本机 vLLM 执行目标查询、提出暂停与再启动。核对原始调用编号、用量、报告与暂停共同落盘、用户明确恢复后新建运行和两次静默重开。
 - `-DLOOM_AI_TEST_SEARCH_SKILL=ON` 启用 `start.search_skill`。需八个包、Python 3.9 以上。批准场景的两次计量、首次选工具和最终总结均转交本机 vLLM，逐条核对返回的工具编号。种子问答、拒绝与停用场景使用合成响应。检查审批过期、拒绝、Files 停用、21 条命中只发送前 20 条、重开不重放。回答可引用已批准的片段，其他会话事件只留位置和摘要值。技能与目标检索均核对没有额外的本地检索工件。
 - `-DLOOM_AI_TEST_WORKSPACE_REVIEW=ON` 启用 `start.workspace_review`。安装 LLM、UI、Session、Compaction 和 Files 五包，使用 Python 3.9 以上。三次启动只连接本机合成服务。核对默认关闭、单轮授权、三种文件变更、模型请求不含文件差异以及重启后只留清单。
