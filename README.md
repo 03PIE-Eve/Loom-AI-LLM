@@ -1,6 +1,6 @@
 # Loom AI LLM
 
-Loom 工作台契约 7 的本机模型网关。提供 `loom.ai.gateway`、`loom.ai.model-settings` 和 `loom.ai.model-catalog`。负责本机模型列表、模型设置、系统凭据、上下文用量测量、流式调用和取消。插件不创建页签，也不直接读写会话数据库。
+Loom 工作台契约 8 的本机模型网关。提供 `loom.ai.gateway`、`loom.ai.model-settings` 和 `loom.ai.model-catalog`。负责本机模型列表、模型设置、系统凭据、上下文用量测量、流式调用和取消。插件不创建页签，也不直接读写会话数据库。
 
 ## 使用
 
@@ -20,7 +20,7 @@ Loom 工作台契约 7 的本机模型网关。提供 `loom.ai.gateway`、`loom.
 
 ## 开发与验收
 
-使用 Windows x64、MSVC、Qt 5.15.2、PluginRuntime SDK 0.4.0 和单独安装的 [LoomAiContracts 2.4.0](https://github.com/03PIE-Eve/Loom-AI-Contracts)。设置 `PLUGIN_RUNTIME_WORKBENCH_SDK`、`PLUGIN_RUNTIME_QT5152_ROOT`、`LOOM_AI_CONTRACTS`。
+使用 Windows x64、MSVC、Qt 5.15.2、Workbench SDK 2.1.0（PluginRuntime 0.5.0） 和单独安装的 [LoomAiContracts 3.0.0](https://github.com/03PIE-Eve/Loom-AI-Contracts)。设置 `PLUGIN_RUNTIME_WORKBENCH_SDK`、`PLUGIN_RUNTIME_QT5152_ROOT`、`LOOM_AI_CONTRACTS`。
 
 ```powershell
 cmake --preset msvc-release

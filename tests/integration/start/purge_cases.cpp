@@ -324,8 +324,8 @@ void exercise(const QDir& profile)
     const auto source = QDir(custom).filePath("user.txt");
     const auto originalJournal = profile.filePath("loom-ai-harness");
     const auto originalReminders = QDir(originalJournal).filePath("reminders");
-    const auto journalRoot = LOOM_AI_TEST_HARNESS_PURGE ? QDir(trial).filePath("receipts") : originalJournal;
-    const auto reminders = LOOM_AI_TEST_HARNESS_PURGE ? QDir(trial).filePath("reminders") : originalReminders;
+    const auto journalRoot = QDir(trial).filePath("receipts");
+    const auto reminders = QDir(trial).filePath("reminders");
     const auto journal = QDir(reminders).filePath("schedules.json");
     const auto adjacent = QDir(reminders).filePath("keep.txt");
     const auto untouched = profile.filePath("unrelated.json");
@@ -344,9 +344,9 @@ void exercise(const QDir& profile)
                   << ", supports data removal=" << canPurge(host, package.module) << '\n' << std::flush;
     }
     verify(canPurge(host, session) && canPurge(host, ui) && !canPurge(host, files) &&
-           canPurge(host, harness) == bool(LOOM_AI_TEST_HARNESS_PURGE),
+           canPurge(host, harness),
            "unexpected installed data-removal capabilities");
-    if (LOOM_AI_TEST_HARNESS_PURGE) {
+    {
         reminder(host, 1, true);
         host.configureEntry("loom.ai.harness", {{"journalDir", journalRoot}, {"reminderDir", reminders}});
         reminder(host, 0);
@@ -449,13 +449,12 @@ void exercise(const QDir& profile)
     verify(retained.size() == 2 && read(retained[0]).contains("completed") && !read(retained[1]).isEmpty(),
            "local copy and action receipt were not created");
     std::cout << "Harness approved and retained a real synthetic file and action receipt.\n" << std::flush;
-    if (LOOM_AI_TEST_HARNESS_PURGE) host.purgeData(harness);
-    else host.remove(harness, true);
+    host.purgeData(harness);
     verify(!host.hasExtension(harness) && !hasEntry(active, harness) &&
-           hasEntry(offline, harness) != bool(LOOM_AI_TEST_HARNESS_PURGE) &&
-           QFileInfo::exists(journal) != bool(LOOM_AI_TEST_HARNESS_PURGE) && read(adjacent) == document,
+           !hasEntry(offline, harness) &&
+           !QFileInfo::exists(journal) && read(adjacent) == document,
            "Harness uninstall did not respect the selected scope");
-    if (LOOM_AI_TEST_HARNESS_PURGE) {
+    {
         for (const auto& dir : {originalJournal, journalRoot, originalReminders, reminders}) {
             QDirIterator stale(dir, {"*.json", "store.version", "writer.lock"},
                                QDir::Files | QDir::Hidden, QDirIterator::Subdirectories);
@@ -465,12 +464,11 @@ void exercise(const QDir& profile)
     install(host, harness);
     verify(!read(active).contains("journalDir") && !read(active).contains("reminderDir"),
            "Harness reinstall recovered its old directory settings");
-    reminder(host, LOOM_AI_TEST_HARNESS_PURGE ? 0 : 1);
+    reminder(host, 0);
     for (const auto& copy : retained)
-        verify(QFileInfo::exists(copy) != bool(LOOM_AI_TEST_HARNESS_PURGE), "unexpected local artifact or receipt after removal");
+        verify(!QFileInfo::exists(copy), "unexpected local artifact or receipt after removal");
     verify(read(originalFile) == payload, "Harness touched the source document");
-    std::cout << (LOOM_AI_TEST_HARNESS_PURGE ? "Harness purged data.\n" :
-        "Harness does not offer data deletion. Removing the instance retained reminders as expected.\n") << std::flush;
+    std::cout << "Harness purged data.\n" << std::flush;
     verify(calls == 1 && read(untouched) == document && read(source) == document &&
            read(adjacent) == document, "unexpected data access");
     host.close();

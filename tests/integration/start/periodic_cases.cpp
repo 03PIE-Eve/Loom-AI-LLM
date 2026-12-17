@@ -377,6 +377,12 @@ void exercisePeriodic(InstalledHost& host, const QDir& packages, const QDir& wor
     }
     for (const auto* id : {"llm", "ui", "session", "compaction", "agent", "harness", "tool.files", "tool.materials"})
         host.installed(QString("org.loom.ai.") + id);
+    // 冷启动时配置已恢复，定时器和回执仍可能在不同的子实例中排队发布。
+    until([&] {
+        return host.published<SessionPort>(sessionKey) && host.published<ScheduleSessionPort>(scheduleSessionKey) &&
+            host.published<ActionReceiptPort>(actionReceiptsKey) &&
+            host.published<ScheduledWorkflowCalendarPort>(scheduledWorkflowCalendarKey);
+    }, "periodic services did not publish after recovery");
     PeriodicCases test(host, workspace, model, port);
     if (index) test.recover(index);
     else test.create();

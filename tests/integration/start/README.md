@@ -1,18 +1,20 @@
 # 开始页安装测试
 
-使用独立的测试配置和真实工作台模块。运行前安装当前 SDK、Qt 和 LoomAiContracts。打开 MSVC x64 终端，设置与仓库 README 相同的环境变量。
+使用 Workbench SDK 2.1.0、PluginRuntime 0.5.0、工作台契约 8、Qt 5.15.2、LoomAiContracts 3.0.0 和 Python 3.9 以上。宿主通过 `HostWorkspace` 取得真实安装来源，私有模块库只供测试宿主使用。打开 MSVC x64 终端，设置与仓库 README 相同的环境变量。
 
-- `LOOM_AI_TEST_MODULE_BUILD` 指向构建同版本 Loom 的 CMake 目录，供测试宿主链接私有模块加载器。
+- `LOOM_AI_TEST_MODULE_BUILD` 指向构建同一提交 Loom 的 CMake 目录，供测试宿主链接私有模块加载器。
 - `LOOM_AI_TEST_RUNTIME` 是含 `plugin_runtime_ui.dll`、桌面及工作区扩展模块目录的测试树。可将语言包的 `l10n.desktop.json` 放在根目录。
-- `LOOM_AI_TEST_PACKAGES` 是同一批次的四个基础包所在目录。加入 Agent 包时还需同时提供 Harness、Files 和 Materials。
+- `LOOM_AI_TEST_PACKAGES` 是同一批次的四个基础包所在目录。六包场景加入 Agent 和 Harness，实测无附件分析及停用后直接问答。八包再加入 Files 和 Materials。
 - `LOOM_AI_TEST_LIVE_VLLM` 仅在已经启动本机模型时指定。测试默认使用回环端口 8000，可用 `-DLOOM_AI_TEST_PORT=8013` 指定其他本机端口。只发送合成测试提问。省略模型名称时只测试安装与启停。
 
 ```powershell
 Set-Location tests/integration
 cmake --preset msvc-release "-DLOOM_AI_TEST_MODULE_BUILD=$env:LOOM_AI_TEST_MODULE_BUILD" "-DLOOM_AI_TEST_RUNTIME=$env:LOOM_AI_TEST_RUNTIME" "-DLOOM_AI_TEST_PACKAGES=$env:LOOM_AI_TEST_PACKAGES" "-DLOOM_AI_TEST_LIVE_VLLM=$env:LOOM_AI_TEST_LIVE_VLLM"
 cmake --build --preset msvc-release
-ctest --preset msvc-release
+ctest --preset msvc-release --no-tests=error --output-on-failure
 ```
+
+基础场景包括四包停用压缩、三包在审阅时取消可选压缩、旧契约及错误来源拒绝。安装 Materials 时验证引用随代次失效。另有 Harness 时使用独立合成材料所有者核对待审动作撤回和单次核销。开启生命周期测试后，三包问答中卸载并重挂真实桌面，四包单独停用并重挂 UI。
 
 实时测试会在工作目录生成会话截图，并启动新进程验证冷启动后可以从侧栏回看记录。
 
@@ -27,61 +29,61 @@ ctest --preset msvc-release
 
 ### 自动压缩与 Agent 上下文
 
-两项测试需要 Python 3.9 及以上版本和 LoomAiContracts 2.6 及以上版本。仅使用临时配置、随机本机回环端口和合成资料，无需模型服务。可单独开启。
+两项测试需要 Python 3.9 及以上版本。仅使用临时配置、随机本机回环端口和合成资料，无需模型服务。可单独开启。
 
-- `-DLOOM_AI_TEST_AUTO_PREFIX=ON` 注册 `start.auto_prefix`。要求四个基础包，UI 版本至少 0.11.1。五次启动覆盖首次压缩、复用、生成摘要途中点击停止、增量合并和冷启动回看。逐次核对计量和推理请求、原始问答、覆盖边界、摘要校验值与取消后保留的草稿。
+- `-DLOOM_AI_TEST_AUTO_PREFIX=ON` 注册 `start.auto_prefix`。要求四个基础包。五次启动覆盖首次压缩、复用、生成摘要途中点击停止、增量合并和冷启动回看。逐次核对计量和推理请求、原始问答、覆盖边界、摘要校验值与取消后保留的草稿。
 - `-DLOOM_AI_TEST_AGENT_CONTEXT=ON` 注册 `start.agent_context`。另需 Harness 和 Materials，宿主提供测试 Agent。校验授权前不可读取、删去最早一对问答后的计量内容与实际生成内容相同，拒绝伪造资料、跨任务和重复使用凭据。最后核对历史、快照和批准记录。
 
 ### 恢复与离线目录
 
-- `-DLOOM_AI_TEST_RETIREMENT=ON` 注册四项隔离回归。使用 UI、Session 0.11.1 或后续兼容版本，另需 LLM、Compaction、Agent 和 Harness。LLM 使用不访问系统凭据的测试后端。运行 `ctest --preset msvc-release -R "question_recovery|team_retirement|template_recovery|template_schedule_receipts" --output-on-failure`。脚本在临时用户目录启动测试宿主和回环模拟服务，检查多批询问跨进程继续及取消、部分失败与 Agent 退役、预约撤销与改模失效、精确到期确认。模板恢复仅让本次创建的宿主在第二阶段请求挂起时以 87 退出，随后验证继续或取消时不会重跑已完成阶段。
+- `-DLOOM_AI_TEST_RETIREMENT=ON` 注册四项隔离回归。使用同批 UI、Session，另需 LLM、Compaction、Agent 和 Harness。LLM 使用不访问系统凭据的测试后端。运行 `ctest --preset msvc-release -R "question_recovery|team_retirement|template_recovery|template_schedule_receipts" --output-on-failure`。脚本在临时用户目录启动测试宿主和回环模拟服务，检查多批询问跨进程继续及取消、部分失败与 Agent 退役、预约撤销与改模失效、精确到期确认。模板恢复仅让本次创建的宿主在第二阶段请求挂起时以 87 退出，随后验证继续或取消时不会重跑已完成阶段。
 - `-DLOOM_AI_TEST_SESSION_CATALOG=ON` 注册 `start.session_catalog`。需要基础四包和 Poppler 的 `pdftotext`、`pdftoppm`。临时库内使用合成记录，检查目录、移动与手动排序、跨会话重开、导出撤销、中文多页报告的可见页边距和内容。Qt 可能在裁剪区外保留一行文字，未裁剪的文本提取结果可能出现重复行。
 
 ### 手动卸载的离线验收
 
 `start.installed_purge` 单独构建测试宿主，使用已安装的桌面、工作区扩展和真实插件清理接口。宿主只提供内存模型替身，不安装 LLM，也不调用系统凭据库。每次执行在构建目录的 `trials` 下创建独立测试配置，子进程退出后清除临时目录。测试通过扩展管理服务发起已确认的动作，不操作正式工作台或平台卸载程序。
 
-准备与所用 SDK 匹配的 `LOOM_AI_TEST_PLATFORM_SOURCE` 和 `LOOM_AI_TEST_MODULE_BUILD`，分别指向 Loom 源码和构建目录。`LOOM_AI_TEST_PURGE_INPUT` 指向已核验的本地测试副本。其 `runtime/` 与上文的工作台测试树相同，`packages/` 仅放 UI、Session、Files、Harness 四个原生包。开启 Agent 场景时再加入 Agent 和 Materials。使用 Contracts 2.9 或更高版本。选择较短的构建路径，避免 Windows 的文件路径长度限制。
+准备与所用 SDK 匹配的 `LOOM_AI_TEST_MODULE_BUILD`。`LOOM_AI_TEST_PURGE_INPUT` 指向已核验的本地测试副本。其 `runtime/` 与上文的工作台测试树相同，`packages/` 仅放 UI、Session、Files、Harness 四个原生包。开启 Agent 场景时再加入 Agent 和 Materials。选择较短的构建路径，避免 Windows 的文件路径长度限制。
 
-以下示例在 `tests/integration` 下运行，使用支持完全删除的 Agent 0.23 和 Harness 0.15。
+以下示例在 `tests/integration` 下运行，使用支持完全删除的 Agent 和 Harness。
 
 ```powershell
-cmake --preset msvc-release "-DLOOM_AI_TEST_PLATFORM_SOURCE=$env:LOOM_AI_TEST_PLATFORM_SOURCE" "-DLOOM_AI_TEST_MODULE_BUILD=$env:LOOM_AI_TEST_MODULE_BUILD" "-DLOOM_AI_TEST_PURGE_INPUT=$env:LOOM_AI_TEST_PURGE_INPUT" -DLOOM_AI_TEST_PURGE=ON -DLOOM_AI_TEST_AGENT_PURGE=ON -DLOOM_AI_TEST_HARNESS_PURGE=ON
+cmake --preset msvc-release "-DLOOM_AI_TEST_MODULE_BUILD=$env:LOOM_AI_TEST_MODULE_BUILD" "-DLOOM_AI_TEST_PURGE_INPUT=$env:LOOM_AI_TEST_PURGE_INPUT" -DLOOM_AI_TEST_PURGE=ON -DLOOM_AI_TEST_AGENT_PURGE=ON
 cmake --build --preset msvc-release --target loom_ai_installed_purge
 ctest --preset msvc-release -R '^start[.]installed_purge$' -V
 ```
 
 - UI 检查普通卸载后偏好仍在，文件被占用时恢复两份工作区配置。完全删除后重新安装，应恢复默认设置和启用状态。
 - Session 检查默认历史、先前指定和当前使用的两份自定义历史、SQLite 附属文件与目录登记。Files 只移除当前实例，重新安装仍可读取合成文档。
-- `LOOM_AI_TEST_HARNESS_PURGE=ON` 检查原文副本、动作回执和提醒已消失，原文和同目录文档仍在。旧 Harness 0.14 使用 `OFF`，必须验证移除实例后这些本机数据仍在。
+- Harness 检查原文副本、动作回执和提醒已消失，原文和同目录文档仍在。
 - `LOOM_AI_TEST_AGENT_PURGE=ON` 运行资料摘要、需求覆盖、委派、团队与用户问询，核对检查点、锁文件、回执和提问库已删除，其他插件的历史与文档保留。
 
 ### 可选实时场景
 
 在上面的 CMake 配置命令末尾加入下列开关，可单独使用，也可以同时启用。除离线升级外，以下场景都需要设置 `LOOM_AI_TEST_LIVE_VLLM` 并准备对应包，缺少配置或包会导致配置失败。
 
-- `-DLOOM_AI_TEST_REFERENCES=ON` 需要 Contracts 2.8、UI 和 Session 0.9、全部八个包及 Python 3.9 以上。八次启动验证无 Agent 目录文字引用、过期目录和工作区变化时拒绝、同名资料的两次快照、删除原件后只读回看与显式检索模式。回环服务校验四个请求并提供固定回复，模型名仅用于验证路由，不转发到推理服务。
+- `-DLOOM_AI_TEST_REFERENCES=ON` 需要 全部八个包及 Python 3.9 以上。八次启动验证无 Agent 目录文字引用、过期目录和工作区变化时拒绝、同名资料的两次快照、删除原件后只读回看与显式检索模式。回环服务校验四个请求并提供固定回复，模型名仅用于验证路由，不转发到推理服务。
 
-- `-DLOOM_AI_TEST_PREVIOUS_PACKAGES=<第二批包目录>` 启用离线 `start.package_upgrade`，无需模型。用第二批的四个基础包作为旧版，目标目录包含第三批或更新的 LLM、UI 和 Session，以及原有压缩插件。需 Contracts 2.4 以上。三个临时工作台进程依次验证缺包和预览后篡改、配套包复用、保留或移除工作区配置后的重装、待重启标志和新进程实际加载的版本。测试只操作临时工作区的引用，不清理系统凭据。
-- `-DLOOM_AI_TEST_RETRY=ON` 启用 `start.retry`。需要 Contracts 2.5、UI 和 Session 0.6.0 以上及 Python 3.9 以上。临时回环服务为第二轮模拟一次失败，移除合成原件后重开工作台，先拒绝再确认重试。核验仅发送原提问和原快照，未发草稿保持原样。第三次启动后核对同一任务产生两次不同的运行和尝试，原失败记录未改写。
+- `-DLOOM_AI_TEST_PREVIOUS_PACKAGES=<前一批包目录>` 启用离线 `start.package_upgrade`。两套包均须从契约 8 源码独立编译，目标 LLM、UI、Session 版本应更高。`next_patch.cmake` 仅用于隔离测试构建，可通过 `-DCMAKE_PROJECT_INCLUDE=<绝对路径>` 生成新补丁版本，禁止发布。验证缺包、审阅后篡改、配套复用、卸载范围、重启前后的实际版本。与文件面板开关合用时，两批各提供八包，目标 Files 版本同样应更高。`start.files_upgrade` 验证损坏副本拒绝、升级、撤下和恢复原包后的历史与权限。
+- `-DLOOM_AI_TEST_RETRY=ON` 启用 `start.retry`。需要 Python 3.9 以上。临时回环服务为第二轮模拟一次失败，移除合成原件后重开工作台，先拒绝再确认重试。核验仅发送原提问和原快照，未发草稿保持原样。第三次启动后核对同一任务产生两次不同的运行和尝试，原失败记录未改写。
 
-- `-DLOOM_AI_TEST_LOCAL_CATALOG=ON` 需要四个基础包、LoomAiContracts 2.4 和 Python 3.9 以上。随机回环端口模拟模型列表，核对临时密钥和匿名刷新，仅向本机 vLLM 转发三轮合成问答。通过两次独立启动核对历史全文检索、工作区范围、归档只读和索引偏好。刷新和检索均不应产生额外推理。
+- `-DLOOM_AI_TEST_LOCAL_CATALOG=ON` 需要四个基础包、Python 3.9 以上。随机回环端口模拟模型列表，核对临时密钥和匿名刷新，仅向本机 vLLM 转发三轮合成问答。通过两次独立启动核对历史全文检索、工作区范围、归档只读和索引偏好。刷新和检索均不应产生额外推理。
 
-- `-DLOOM_AI_TEST_LIFECYCLE=ON` 使用四个基础包，需要 Contracts 2.6、UI 和 Session 0.7、Compaction 0.3 和 Python 3.9 以上。测试中途停止生成、停用 UI 后后台完成回答、手动预览与还原摘要。在会话设置中先拒绝再同意自动压缩，通过本机模型的 `/tokenize` 实测预算，触发摘要、还原记录并撤销授权。独立用例 `start.measured_attachments` 在三次启动中核对默认关闭、重启保留、切换模型后撤销。逐次对比计量和推理收到的消息，验证包含获准的当轮附件、按次使用历史问答、仅本轮发送及旧附件原文隔离。
+- `-DLOOM_AI_TEST_LIFECYCLE=ON` 使用四个基础包，需要 Python 3.9 以上。测试中途停止生成、停用 UI 后后台完成回答、手动预览与还原摘要。在会话设置中先拒绝再同意自动压缩，通过本机模型的 `/tokenize` 实测预算，触发摘要、还原记录并撤销授权。独立用例 `start.measured_attachments` 在三次启动中核对默认关闭、重启保留、切换模型后撤销。逐次对比计量和推理收到的消息，验证包含获准的当轮附件、按次使用历史问答、仅本轮发送及旧附件原文隔离。
 - `-DLOOM_AI_TEST_HISTORY=ON` 使用四个基础包和仅文本模型即可。发送合成文档，重开后拒绝再授权使用历史文字，单独引用回答中的部分文字，并验证只发送本轮。
 - `-DLOOM_AI_TEST_IMAGES=ON` 使用四个基础包，需要本机 vLLM 已开启图片输入。测试在临时目录绘制几何图，确认发送后移除原件，重开会话核对历史图片字节和授权。复用时测试先取消再只发本轮，随后单独授权历史文字。测试只切换临时工作区内的图片开关，不修改 vLLM 服务。
 - `-DLOOM_AI_TEST_FEATURES=ON` 需要全部八个包和支持工具调用及结构化输出的模型。测试计划勾选、资料审批和拒绝、工作区搜索及单独读取授权、用户询问、摘要技能、委派审核、团队双角色和需求覆盖工作流。用例重新打开各项报告，核对导出的 Markdown 与保存的内容。
-- `-DLOOM_AI_TEST_PLAN_REVIEW=ON` 需要全部八个包、LoomAiContracts 2.3 及以上、支持结构化输出的本机模型和 Python 3.9 及以上。独立用例 `start.plan_review` 分三次启动工作台，依次生成两份草案，重开后分别拒绝和批准，再次重开核对决定与清单进度。回环代理只放行生成草案的两次请求。测试核对三次启动前后的运行编号及草案摘要值，确认批准只发布可勾选清单。
+- `-DLOOM_AI_TEST_PLAN_REVIEW=ON` 需要全部八个包、支持结构化输出的本机模型和 Python 3.9 及以上。独立用例 `start.plan_review` 分三次启动工作台，依次生成两份草案，重开后分别拒绝和批准，再次重开核对决定与清单进度。回环代理只放行生成草案的两次请求。测试核对三次启动前后的运行编号及草案摘要值，确认批准只发布可勾选清单。
 - `-DLOOM_AI_TEST_READ_ARTIFACT=ON` 需要全部八个包和支持工具调用的模型。两次读取同一合成文件，核对默认不保留和另外勾选保留的差异。删除测试文件并重开会话，核对本地原文及摘要值。验证 UTF-8 选区超过 4096 字节时禁用引用，正好 4096 字节时可单独确认，仅随本轮问题发送。
-- `-DLOOM_AI_TEST_FILE_PANEL=ON` 需要八个包及 Python 3.9 以上版本，仅使用标准库。独立用例 `start.file_panel` 验证字面查找、目录范围、路径通配、正则、失效命中、PNG 像素、PDF 翻页与替换、Markdown 格式切换、冷启动和 Files 停用再启用。临时回环代理只转发两条普通问答和一次确认后的文件发送，核对相对路径留在本地，模型与历史只收到文件名及已批准的版本。用例还只读检查临时会话库，确保预览内容没有写入历史。PDF 与图片均在本地预览，模型无需支持图片输入。
+- `-DLOOM_AI_TEST_FILE_PANEL=ON` 需要八个包及 Python 3.9 以上版本，仅使用标准库。`start.file_reattach` 在 200 次挂卸后复验面板唯一性、请求数和审批。独立用例 `start.file_panel` 验证字面查找、目录范围、路径通配、正则、失效命中、PNG 像素、PDF 翻页与替换、Markdown 格式切换、冷启动和 Files 停用再启用。临时回环代理只转发两条普通问答和一次确认后的文件发送，核对相对路径留在本地，模型与历史只收到文件名及已批准的版本。用例还只读检查临时会话库，确保预览内容没有写入历史。PDF 与图片均在本地预览，模型无需支持图片输入。
 - `-DLOOM_AI_TEST_GOALS=ON` 需要全部八个包。测试自动标题授权、目标暂停与恢复，在新进程核对标题、目标状态和执行记录，并验证清除目标后仍能回看报告。
-- `-DLOOM_AI_TEST_GOAL_SEARCH=ON` 启用 `start.goal_search`。需八个包、UI 0.8 和 Python 3.9 以上。目标检索被拒后，重开并重新选定目录和批准查询。批准场景由本机 vLLM 选择工具并汇报，其余场景使用合成响应。核对工具调用编号、回执、Files 停用及移动会话后的取消，冷启动不重发。
+- `-DLOOM_AI_TEST_GOAL_SEARCH=ON` 启用 `start.goal_search`。需八个包、Python 3.9 以上。目标检索被拒后，重开并重新选定目录和批准查询。批准场景由本机 vLLM 选择工具并汇报，其余场景使用合成响应。核对工具调用编号、回执、Files 停用及移动会话后的取消，冷启动不重发。
 - 同一目标检索开关注册 `start.goal_control_synthetic` 和 `start.goal_control_live`，分别用合成流和本机 vLLM 执行目标查询、提出暂停与再启动。核对原始调用编号、用量、报告与暂停共同落盘、用户明确恢复后新建运行和两次静默重开。
-- `-DLOOM_AI_TEST_SEARCH_SKILL=ON` 启用 `start.search_skill`。需八个包、Contracts 2.9、UI 和 Session 0.10、Harness 0.14、Python 3.9 以上。批准场景的两次计量、首次选工具和最终总结均转交本机 vLLM，逐条核对返回的工具编号。种子问答、拒绝与停用场景使用合成响应。检查审批过期、拒绝、Files 停用、21 条命中只发送前 20 条、重开不重放。回答可引用已批准的片段，其他会话事件只留位置和摘要值。技能与目标检索均核对没有额外的本地检索工件。
-- `-DLOOM_AI_TEST_WORKSPACE_REVIEW=ON` 启用 `start.workspace_review`。安装 LLM、UI、Session、Compaction 和 Files 五包，使用 Contracts 2.9、UI 和 Session 0.10 及 Python 3.9 以上。三次启动只连接本机合成服务。核对默认关闭、单轮授权、三种文件变更、模型请求不含文件差异以及重启后只留清单。
+- `-DLOOM_AI_TEST_SEARCH_SKILL=ON` 启用 `start.search_skill`。需八个包、Python 3.9 以上。批准场景的两次计量、首次选工具和最终总结均转交本机 vLLM，逐条核对返回的工具编号。种子问答、拒绝与停用场景使用合成响应。检查审批过期、拒绝、Files 停用、21 条命中只发送前 20 条、重开不重放。回答可引用已批准的片段，其他会话事件只留位置和摘要值。技能与目标检索均核对没有额外的本地检索工件。
+- `-DLOOM_AI_TEST_WORKSPACE_REVIEW=ON` 启用 `start.workspace_review`。安装 LLM、UI、Session、Compaction 和 Files 五包，使用 Python 3.9 以上。三次启动只连接本机合成服务。核对默认关闭、单轮授权、三种文件变更、模型请求不含文件差异以及重启后只留清单。
 - `-DLOOM_AI_TEST_PERIODIC=ON` 启用 `start.periodic`。需八个包和 Python 3.9 以上。跨三个真实 UTC 分钟边界，四次启动工作台，确认拒绝不创建计划、源文档移除后两次到期按快照执行，再次重启不重播。工作台和模型服务应保持可用，单独预留约三分钟。
 - `-DLOOM_AI_TEST_REMINDERS=ON` 需要全部八个包。创建并修改合成提醒，先拒绝再确认模型的取消建议。另一个提醒到期后，验证原有草稿未被改写，点击加入草稿才追加内容，始终不自动发送。
 - `-DLOOM_AI_TEST_SCHEDULES=ON` 需要全部八个包。通过开始页授权即时资料摘要，分别预约资料摘要和需求覆盖工作流。验证拒绝预约不创建任务、删除合成文件后仍按已确认快照执行，并核对重新打开会话后的报告和执行次数。
 - `-DLOOM_AI_TEST_SEARCH_RETENTION=ON` 启用 `start.search_retention`。使用同组八个包和回环合成服务，验证普通字面检索只有前 20 条进入模型，24 条可在本机回看。冷启动后打开第 24 条，篡改测试副本后再启动，只显示原先的 20 条且不会重新查询。
-- `-DLOOM_AI_TEST_WORKSPACE_QUERY=ON` 启用 `start.workspace_query`。需要八个包、Contracts 2.9 和 Python 3.9 以上。每个用例启动独立工作台并再次冷开。默认只使用随机端口的回环合成服务，无需配置模型。分别核验字面检索、路径通配、正则和命中后读取的批准与拒绝，检查每次计量、调用编号、审批与 Harness 回执。路径和正则各验证 24 条命中仅送出前 20 条，并用 Files 打开第 24 条，核对路径和 UTF-16 列位置。
+- `-DLOOM_AI_TEST_WORKSPACE_QUERY=ON` 启用 `start.workspace_query`。需要八个包、Python 3.9 以上。每个用例启动独立工作台并再次冷开。默认只使用随机端口的回环合成服务，无需配置模型。分别核验字面检索、路径通配、正则和命中后读取的批准与拒绝，检查每次计量、调用编号、审批与 Harness 回执。路径和正则各验证 24 条命中仅送出前 20 条，并用 Files 打开第 24 条，核对路径和 UTF-16 列位置。
 - `-DLOOM_AI_TEST_WORKSPACE_QUERY_LIVE=ON` 可单独启用 `start.workspace_query_live`。另行指定 `LOOM_AI_TEST_LIVE_VLLM` 和 `LOOM_AI_TEST_PORT`。仅将通过同一范围检查的合成请求转交给本机 vLLM，每轮按模型返回的真实调用编号复核后续请求和回执。两种模式的验收结果分开记录。

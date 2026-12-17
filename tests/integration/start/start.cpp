@@ -1,4 +1,6 @@
 #include "../installed_host.hpp"
+#include "p2_cases.hpp"
+#include <loom_ai/ports.hpp>
 #ifdef LOOM_AI_TEST_WORKSPACE_QUERY
 #include "workspace_query_cases.hpp"
 #endif
@@ -106,7 +108,8 @@ void click(const char* name)
     control->click();
 }
 
-void liveQuestion(InstalledHost& host, QString model, const QDir& packages, [[maybe_unused]] const QDir& workspace)
+/** @brief 测试真实回环模型。最小安装仅执行直接问答，不挂载增强模块。 */
+void liveQuestion(InstalledHost& host, QString model, const QDir& packages, const QDir& workspace, bool minimal)
 {
     click("LoomAiModel");
     until([] { return visible<QLineEdit>("LoomAiModelId"); }, "model settings did not open");
@@ -137,22 +140,34 @@ void liveQuestion(InstalledHost& host, QString model, const QDir& packages, [[ma
     host.showChat();
     ask("请再重复一次刚才的数字。", 2);
     host.capture(QDir::current().filePath("start-live.png"));
+#ifdef LOOM_AI_TEST_LIFECYCLE
+    exerciseLifecycle(host, minimal);
+#endif
+    if (minimal) return;
 #if defined(LOOM_AI_TEST_HISTORY) || defined(LOOM_AI_TEST_IMAGES)
     exerciseAttachments(host);
-#endif
-#ifdef LOOM_AI_TEST_LIFECYCLE
-    exerciseLifecycle(host);
 #endif
 #ifdef LOOM_AI_TEST_REQUIRE_AGENT
     verify(packages.exists("loom_ai_agent.pluginpkg"), "enhanced testing requires the Agent package");
 #endif
     if (!packages.exists("loom_ai_agent.pluginpkg")) return;
     verify(!visible<QAbstractButton>("LoomAiMode"), "Agent available without a provider");
-    host.install(packages.filePath("loom_ai_tool_files.pluginpkg"), "org.loom.ai.tool.files");
-    host.install(packages.filePath("loom_ai_tool_materials.pluginpkg"), "org.loom.ai.tool.materials");
+    const bool tools = packages.exists("loom_ai_tool_files.pluginpkg");
+    if (tools) {
+        host.install(packages.filePath("loom_ai_tool_files.pluginpkg"), "org.loom.ai.tool.files");
+        host.install(packages.filePath("loom_ai_tool_materials.pluginpkg"), "org.loom.ai.tool.materials");
+    }
     host.install(packages.filePath("loom_ai_agent.pluginpkg"), "org.loom.ai.agent");
     host.installed("org.loom.ai.harness");
     host.showChat();
+    if (!tools) {
+        using namespace loom_ai::ports;
+        verify(!host.hasExtension("org.loom.ai.tool.materials") && !visible<QAbstractButton>("LoomAiFiles"),
+               "unexpected tool providers in six-package installation");
+        checked(host.service<HarnessPort>({harnessKey}).withService([](HarnessPort& service) {
+            verify(service.tools().isEmpty(), "unavailable materials exposed to analysis");
+        }));
+    }
     click("LoomAiMode");
     ask("请直接回复数字 43，不使用任何工具。", 3);
     host.capture(QDir::current().filePath("start-agent.png"));
@@ -175,6 +190,7 @@ void liveQuestion(InstalledHost& host, QString model, const QDir& packages, [[ma
     host.setEnabled("org.loom.ai.harness", false);
     until([] { return !visible<QAbstractButton>("LoomAiMode"); }, "invalid agent mode after losing Harness");
     verify(host.chat() != nullptr, "lost basic chat after disabling Harness");
+    if (!tools) ask("只回复数字 44。", 4);
 }
 }
 
@@ -187,6 +203,8 @@ int main(int argc, char** argv)
     QTemporaryDir trial;
     try {
         auto args = app.arguments();
+        const bool minimal = args.last() == "--minimal";
+        if (minimal) args.removeLast();
 #ifdef LOOM_AI_TEST_DIAGNOSTICS
         // Keep the real desktop workspace argument visible to the installed
         // Session plugin. Only remove it from the test driver's argument list.
@@ -277,8 +295,8 @@ int main(int argc, char** argv)
                 audited = [=](auto& host) { exerciseLocalCatalog(host, packages, profile, args[4], port, stage == "--reopen-catalog"); };
 #endif
 #ifdef LOOM_AI_TEST_FILE_PANEL
-            if (stage == "--file-panel" || stage == "--reopen-file-panel")
-                audited = [=](auto& host) { exerciseFilePanel(host, packages, profile, args[4], port, stage == "--reopen-file-panel"); };
+            if (stage.startsWith("--file-panel"))
+                audited = [=](auto& host) { exerciseFilePanel(host, packages, profile, args[4], port, stage); };
 #endif
 #ifdef LOOM_AI_TEST_PLAN_REVIEW
             if (stage == "--plan-drafts" || stage == "--review-plans" || stage == "--reopen-plans")
@@ -315,6 +333,16 @@ int main(int argc, char** argv)
         if (stage.startsWith("--diagnostics-")) output = diagnosticOutput(workspace, stage);
 #endif
         InstalledHost host(args[1], workspace, output);
+        if (stage == "--invalid-packages") {
+            exerciseInvalidPackages(host, QDir(args[2]));
+            host.close();
+            return 0;
+        }
+        if (stage == "--materials") {
+            exerciseMaterialGeneration(host, QDir(args[2]));
+            host.close();
+            return 0;
+        }
 #ifdef LOOM_AI_TEST_PACKAGE_UPGRADE
         if (upgrade) {
             const QDir previous(args[4]), current(args[2]), profile(workspace);
@@ -342,12 +370,8 @@ int main(int argc, char** argv)
         if (!reopening) {
             auto absent = [&] { return !host.chat() && !visible<QToolButton>("PluginRuntimeStartPageDrawer"); };
             verify(absent(), "drawer present without plugins");
-            host.install(QDir(args[2]).filePath("loom_ai_llm.pluginpkg"), "org.loom.ai.llm");
-            for (auto id : {"org.loom.ai.ui", "org.loom.ai.session", "org.loom.ai.compaction"}) host.installed(id);
-            host.showChat();
-            host.setEnabled("org.loom.ai.compaction", false);
-            host.showChat();
-            if (args.size() == 4) liveQuestion(host, args[3], QDir(args[2]), QDir(workspace));
+            installChat(host, QDir(args[2]), minimal);
+            if (args.size() == 4) liveQuestion(host, args[3], QDir(args[2]), QDir(workspace), minimal);
             for (auto id : {"org.loom.ai.ui", "org.loom.ai.session", "org.loom.ai.llm"}) {
                 host.setEnabled(id, false);
                 until(absent, "unavailable provider left a clickable drawer");
@@ -370,7 +394,11 @@ int main(int argc, char** argv)
                 }
             until([&] {
                 auto replies = host.chat()->findChildren<QTextBrowser*>("LoomAiReply");
-                return replies.size() == (QDir(args[2]).exists("loom_ai_agent.pluginpkg") ? 3 : 2)
+                const QDir installed(args[2]);
+                int expected = 2;
+                if (!minimal && installed.exists("loom_ai_agent.pluginpkg"))
+                    expected = installed.exists("loom_ai_tool_files.pluginpkg") ? 3 : 4;
+                return replies.size() == expected
                        && !replies.front()->toPlainText().isEmpty()
                        && !replies.back()->toPlainText().isEmpty();
             }, "saved conversation did not replay all replies");
@@ -384,7 +412,9 @@ int main(int argc, char** argv)
         if (args.size() == 4) {
             QProcess reopened;
             reopened.setProcessChannelMode(QProcess::ForwardedChannels);
-            reopened.start(app.applicationFilePath(), {args[1], args[2], "--reopen", workspace});
+            QStringList reopenArgs{args[1], args[2], "--reopen", workspace};
+            if (minimal) reopenArgs.append("--minimal");
+            reopened.start(app.applicationFilePath(), reopenArgs);
             verify(reopened.waitForFinished(30000) && reopened.exitStatus() == QProcess::NormalExit &&
                    reopened.exitCode() == 0, "new process could not reload saved conversation");
         }

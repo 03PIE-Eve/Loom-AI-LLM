@@ -1,5 +1,6 @@
 """Forward only the three expected test prompts to the local vLLM server."""
 import contextlib
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -48,7 +49,7 @@ def check_history(root):
             raise AssertionError("Local previews or unapproved file revisions entered the conversation history")
 
 
-def run(exe, runtime, packages, model, port):
+def run(exe, runtime, packages, model, port, scenario="normal", candidate=None):
     with tempfile.TemporaryDirectory(prefix="loom-file-panel-") as trial:
         root = Path(trial)
         records = root / "records"
@@ -64,9 +65,18 @@ def run(exe, runtime, packages, model, port):
                     and (root / f"permit-{index}").is_file())
 
         with audit(port, permitted, len(expected)) as local:
-            for stage in ("--file-panel", "--reopen-file-panel"):
+            stages = {
+                "normal": ["--file-panel", "--file-panel-reopen"],
+                "stress": ["--file-panel-stress", "--file-panel-reopen"],
+                "update": ["--file-panel-update", "--file-panel-withdraw", "--file-panel-restore"],
+            }[scenario]
+            if candidate:
+                name = "loom_ai_tool_files.pluginpkg"
+                shutil.copyfile(Path(candidate) / name, root / name)
+            for index, stage in enumerate(stages):
                 subprocess.run([exe, runtime, packages, stage, model, str(local), trial],
-                               check=True, timeout=225 if stage == "--file-panel" else 45)
+                               check=True, timeout=480 if not index else 55)
+                check_history(root)
         check_history(root)
         print("Only two direct prompts and the approved revision reached vLLM. No local preview entered history.")
 

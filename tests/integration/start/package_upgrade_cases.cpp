@@ -158,8 +158,8 @@ void exercisePackageUpgrade(InstalledHost& host, const QDir& previous, const QDi
     verify(current.packageHash == update.sha256 && current.version == update.item.version && current.pending,
            "new LLM archive must be selected for restart while its old DLL is resident");
     verify(host.activeModuleVersion(llm) == initial.item.version &&
-           !host.published<ports::ModelCatalogPort>(ports::modelCatalogKey),
-           "new gateway appeared before resident code was replaced");
+           host.published<ports::ModelCatalogPort>(ports::modelCatalogKey),
+           "resident gateway disappeared or changed before restart");
     rejected(host.installReviewed(update), "outdated update review was accepted twice");
     verify(host.installed(llm).packageHash == update.sha256 && read().normalizedYaml() == before.normalizedYaml(),
            "update changed the saved workspace or stale confirmation replaced the new package");
@@ -203,8 +203,9 @@ void verifyPackageReopened(InstalledHost& host, const QDir& previous, const QDir
     verifyColdProfile(host, previous, packages, workspace);
     verifyActive(host, previous, uiFile, ui);
     verifyActive(host, previous, sessionFile, session);
-    verify(!host.published<ports::HistorySearchSessionPort>(ports::historySearchSessionKey),
-           "the root update unexpectedly replaced the compatible Session");
+    const auto activeSession = host.activeModuleVersion(session);
+    verify(host.published<ports::HistorySearchSessionPort>(ports::historySearchSessionKey),
+           "the compatible Session lost its history service");
     std::cout << "Reopened the upgraded LLM with model discovery and the original compatible UI and Session.\n";
 
     const auto before = readWorkspace(workspace);
@@ -222,8 +223,9 @@ void verifyPackageReopened(InstalledHost& host, const QDir& previous, const QDir
     upgrade(uiFile, ui);
     upgrade(sessionFile, session);
     verify(readWorkspace(workspace).normalizedYaml() == before.normalizedYaml() &&
-           !host.published<ports::HistorySearchSessionPort>(ports::historySearchSessionKey),
-           "pending companion update changed the workspace or published a new Session service");
+           host.activeModuleVersion(session) == activeSession &&
+           host.published<ports::HistorySearchSessionPort>(ports::historySearchSessionKey),
+           "pending companion update changed the workspace or its active Session");
     std::cout << "Staged independent UI and Session upgrades while the original modules were still active.\n";
 }
 

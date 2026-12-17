@@ -1,7 +1,15 @@
+/** @file file_panel_cases.cpp
+ * @brief 用真实 Files 面板核对本地预览、审批、工作区历史与跨进程换包。
+ */
 #include "file_panel_cases.hpp"
 #include "../installed_host.hpp"
+#include "p2_cases.hpp"
 
 #include <loom_ai/session.hpp>
+#include <loom_ai/workspace_browser.hpp>
+#include <QFileInfo>
+#include <QVersionNumber>
+#include <windows.h>
 #include <QAbstractButton>
 #include <QCheckBox>
 #include <QComboBox>
@@ -23,6 +31,78 @@
 
 namespace {
 using namespace loom_ai::ports;
+
+const QString files = "org.loom.ai.tool.files";
+const QString packageName = "loom_ai_tool_files.pluginpkg";
+
+/** @brief 使用 Qt 元对象所在模块核实面板只有一个，且由 Files 提供。 */
+void verifyProvider(InstalledHost& host)
+{
+    until([&] { return host.published<WorkspaceBrowserPort>(workspaceBrowserKey) &&
+        host.chat() && host.chat()->findChild<QWidget*>("loomAiFilePanel"); }, "missing browser provider");
+    const auto panels = host.chat()->findChildren<QWidget*>("loomAiFilePanel");
+    verify(panels.size() == 1, "workspace has duplicate Files panels");
+    HMODULE module = nullptr;
+    verify(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(panels.first()->metaObject()), &module) != 0, "cannot identify the browser DLL");
+    wchar_t path[32768];
+    const auto count = GetModuleFileNameW(module, path, DWORD(std::size(path)));
+    verify(count && count < std::size(path) &&
+        QFileInfo(QString::fromWCharArray(path, int(count))).fileName() == "loom_ai_tool_files.dll", "wrong browser DLL");
+}
+
+/** @brief 等待旧界面及入口撤下，未挂载期间普通问答仍可用。 */
+void verifyWithdrawal(InstalledHost& host, const QPointer<QWidget>& previous)
+{
+    until([&] {
+        if (!host.chat() || previous || host.published<WorkspaceBrowserPort>(workspaceBrowserKey)) return false;
+        auto* toggle = host.chat()->findChild<QAbstractButton*>("LoomAiFiles");
+        auto* composer = host.chat()->findChild<QPlainTextEdit*>("LoomAiComposer");
+        return (!toggle || !toggle->isVisible()) && composer && composer->isEnabled();
+    }, "Files withdrawal left a stale panel or disabled direct chat");
+}
+
+/** @brief 连续撤回并重新发布开始页，随后由真实请求与审批计数检查重复连接。 */
+void remount(InstalledHost& host)
+{
+    for (int i = 0; i < 200; ++i) {
+        const QPointer<QWidget> oldPage = host.chat();
+        host.setEnabled("org.loom.ai.ui", false);
+        until([&] { return !oldPage && !host.chat(); }, "retired conversation retained");
+        host.setEnabled("org.loom.ai.ui", true);
+        host.showChat();
+        verifyProvider(host);
+        verify(host.chat()->findChildren<QPlainTextEdit*>("LoomAiComposer").size() == 1,
+               "remount duplicated the composer");
+    }
+    std::cout << "200 complete UI retirements and remounts." << std::endl;
+}
+
+/** @brief 先改变已审阅副本，证明失败时保留原包，再从独立构建的候选包安排重开。 */
+void stageUpdate(InstalledHost& host, const QDir& workspace)
+{
+    const auto current = host.installed(files);
+    const auto candidate = workspace.filePath(packageName);
+    const auto changed = workspace.filePath("changed.pluginpkg");
+    verify(QFile::copy(candidate, changed), "cannot create negative package copy");
+    const auto stale = settled(host.previewPackage(changed));
+    QFile file(changed);
+    verify(file.open(QIODevice::Append) && file.write("!") == 1, "cannot simulate a changed archive");
+    file.close();
+    const auto failed = host.installReviewed(stale);
+    until([&] { return failed.isReady(); }, "changed package did not settle");
+    verify(!failed.tryResult()->hasValue() && !host.installed(files).pending &&
+        host.installed(files).packageHash == current.packageHash && host.activeModuleVersion(files) == current.version,
+        "failed Files review changed installed or running version");
+    verifyProvider(host);
+    const auto digest = host.install(candidate, files);
+    const auto staged = host.installed(files);
+    verify(staged.pending && staged.packageHash == digest && digest != current.packageHash &&
+        QVersionNumber::fromString(staged.version) > QVersionNumber::fromString(current.version) &&
+        host.activeModuleVersion(files) == current.version, "Files upgrade did not require a fresh process");
+    std::cout << "Files " << current.version.toStdString() << " -> " << staged.version.toStdString()
+              << " verified failed review and pending upgrade." << std::endl;
+}
 
 const QString first = "What is nine squared? Answer with digits only.";
 const QString followup = "What is thirteen plus thirteen? Answer with digits only.";
@@ -119,6 +199,7 @@ public:
                "declined file send changed the draft or started a run");
         click("LoomAiSend");
         verify(widget<QDialog>("LoomAiApproveAttachment")->isVisible(), "missing fresh upload consent");
+        verify(host.chat()->findChildren<QDialog*>("LoomAiApproveAttachment").size() == 1, "duplicate approval");
         permit(2);
         click("LoomAiApprove");
         answer(1, "84627019");
@@ -345,13 +426,21 @@ private:
 }
 
 void exerciseFilePanel(InstalledHost& host, const QDir& packages, const QDir& workspace,
-                       const QString& model, unsigned short port, bool reopen)
+                       const QString& model, unsigned short port, const QString& stage)
 {
     verify(port && !model.isEmpty(), "missing loopback audit endpoint or model");
+    const bool restore = stage == "--file-panel-restore";
+    const bool withdraw = stage == "--file-panel-withdraw";
+    const bool reopen = withdraw || restore || stage == "--file-panel-reopen";
+    if (restore) {
+        host.showChat();
+        verifyWithdrawal(host, {});
+        host.install(packages.filePath(packageName), files);
+    }
     if (!reopen) {
-        host.install(packages.filePath("loom_ai_llm.pluginpkg"), "org.loom.ai.llm");
+        installChat(host, packages, false);
         host.configureHistory(workspace.filePath("history"));
-        host.setEnabled("org.loom.ai.compaction", false);
+        host.showChat();
         host.install(packages.filePath("loom_ai_tool_materials.pluginpkg"), "org.loom.ai.tool.materials");
         host.install(packages.filePath("loom_ai_agent.pluginpkg"), "org.loom.ai.agent");
         host.showChat();
@@ -362,23 +451,30 @@ void exerciseFilePanel(InstalledHost& host, const QDir& packages, const QDir& wo
     for (const auto* id : {"llm", "ui", "session", "compaction", "agent", "harness", "tool.files", "tool.materials"})
         host.installed(QString("org.loom.ai.") + id);
     host.showChat();
+    verifyProvider(host);
+    if (stage == "--file-panel-stress") remount(host);
     if (!reopen) {
         PanelCase(host, workspace).run(model, QString("http://127.0.0.1:%1/v1/chat/completions").arg(port));
+        if (stage == "--file-panel-update") stageUpdate(host, workspace);
         return;
     }
+    const auto expected = settled(host.previewPackage((withdraw ? workspace : packages).filePath(packageName)));
+    const auto active = host.installed(files);
+    verify(!active.pending && active.packageHash == expected.sha256 && host.activeModuleVersion(files) == active.version,
+           "reopen did not activate the reviewed Files version");
     PanelCase(host, workspace).reopen();
     const QPointer<QWidget> oldPanel = host.chat()->findChild<QWidget*>("loomAiFilePanel");
     verify(oldPanel, "no file panel after restart");
-    host.setEnabled("org.loom.ai.tool.files", false);
-    until([&] {
-        if (!host.chat() || oldPanel) return false;
-        auto* toggle = host.chat()->findChild<QAbstractButton*>("LoomAiFiles");
-        return !toggle || !toggle->isVisible();
-    }, "disabling Files did not release the installed panel");
-    host.setEnabled("org.loom.ai.tool.files", true);
-    until([&] {
-        auto* toggle = host.chat() ? host.chat()->findChild<QAbstractButton*>("LoomAiFiles") : nullptr;
-        return toggle && toggle->isVisible() && toggle->isEnabled() && host.chat()->findChild<QWidget*>("loomAiFilePanel");
-    }, "Files did not reattach to the live conversation");
+    host.setEnabled(files, false);
+    verifyWithdrawal(host, oldPanel);
+    host.setEnabled(files, true);
+    verifyProvider(host);
+    const QPointer<QWidget> restored = host.chat()->findChild<QWidget*>("loomAiFilePanel");
+    auto* preview = restored->findChild<QPlainTextEdit*>("loomAiFilePreview");
+    verify(preview && preview->toPlainText().isEmpty(), "new panel inherited the old preview");
+    if (withdraw) {
+        host.remove(files);
+        verifyWithdrawal(host, restored);
+    }
     std::cout << "Cold reopen and Files disable/enable restored a fresh panel.\n" << std::flush;
 }
