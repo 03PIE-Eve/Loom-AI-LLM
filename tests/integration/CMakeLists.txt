@@ -1,4 +1,7 @@
 cmake_minimum_required(VERSION 3.21)
 project(LoomAiInstalledIntegration LANGUAGES CXX)
+if(MSVC AND PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX)
+    set(CMAKE_CL_SHOWINCLUDES_PREFIX "${PLUGIN_RUNTIME_MSVC_SHOWINCLUDES_PREFIX}")
+endif()
 include(CTest)
 add_subdirectory(start)

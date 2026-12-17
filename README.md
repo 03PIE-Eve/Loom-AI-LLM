@@ -2,6 +2,8 @@
 
 Loom 工作台契约 8 的本机模型网关。提供 `loom.ai.gateway`、`loom.ai.model-settings` 和 `loom.ai.model-catalog`。负责本机模型列表、模型设置、系统凭据、上下文用量测量、流式调用和取消。插件不创建页签，也不直接读写会话数据库。
 
+使用可选[能力桥](https://github.com/03PIE-Eve/Loom-AI-Capability-Bridge)时，网关只负责计量、传输通用工具定义和解析模型回包。工具授权、原生审批与动作回执留在各自的插件中。缺少桥和平台服务时仍能直接问答。
+
 ## 使用
 
 在 Loom 的扩展管理中安装 LLM。安装预览同时列出必需的 [UI](https://github.com/03PIE-Eve/Loom-AI-UI)、[Session](https://github.com/03PIE-Eve/Loom-AI-Session) 和默认选中的可选 [Compaction](https://github.com/03PIE-Eve/Loom-AI-Compaction)。本地安装时将对应安装包放进同一目录。缺少 UI、Session 或 LLM 时，「开始」页不显示会话箭头。
@@ -20,7 +22,7 @@ Loom 工作台契约 8 的本机模型网关。提供 `loom.ai.gateway`、`loom.
 
 ## 开发与验收
 
-使用 Windows x64、MSVC、Qt 5.15.2、Workbench SDK 2.1.0（PluginRuntime 0.5.0） 和单独安装的 [LoomAiContracts 3.0.0](https://github.com/03PIE-Eve/Loom-AI-Contracts)。设置 `PLUGIN_RUNTIME_WORKBENCH_SDK`、`PLUGIN_RUNTIME_QT5152_ROOT`、`LOOM_AI_CONTRACTS`。
+使用 Windows x64、MSVC、Qt 5.15.2、Workbench SDK 2.1.0（PluginRuntime 0.5.0） 和单独安装的 [LoomAiContracts 3.1.0](https://github.com/03PIE-Eve/Loom-AI-Contracts)。设置 `PLUGIN_RUNTIME_WORKBENCH_SDK`、`PLUGIN_RUNTIME_QT5152_ROOT`、`LOOM_AI_CONTRACTS`。
 
 ```powershell
 cmake --preset msvc-release

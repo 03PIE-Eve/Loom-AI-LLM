@@ -238,3 +238,61 @@ void verifyCompanionsReopened(InstalledHost& host, const QDir& previous, const Q
            "new Session did not publish history search");
     std::cout << "Reopened the upgraded UI and Session with history search, default history and Compaction disabled.\n";
 }
+
+/** @brief 两组必需配套均已越出旧区间时，替换根包与全部配套并核对真实重开。 */
+void exerciseBundleUpgrade(InstalledHost& host, const QDir& previous, const QDir& packages, const QDir& workspace,
+                           bool reopened)
+{
+    constexpr auto agent = "org.loom.ai.agent";
+    constexpr auto harness = "org.loom.ai.harness";
+    constexpr auto agentFile = "loom_ai_agent.pluginpkg";
+    const auto history = workspace.absoluteFilePath("bundle-history");
+    if (reopened) {
+        host.waitForBindings();
+        verifyActive(host, packages, rootFile, llm);
+        verifyActive(host, packages, uiFile, ui);
+        verifyActive(host, packages, sessionFile, session);
+        verifyActive(host, packages, compactionFile, compaction);
+        verifyActive(host, packages, agentFile, agent);
+        verifyActive(host, packages, "loom_ai_harness.pluginpkg", harness);
+        const auto config = readWorkspace(workspace).structure().entries().at("loom.ai.session").config;
+        verify(QJsonDocument::fromJson(QByteArray::fromStdString(config)).object().value("historyDir") == history,
+               "bundle restart lost history directory");
+        host.showChat();
+        std::cout << "Reopened both bundles with six current modules and the original history directory.\n";
+        return;
+    }
+
+    host.install(previous.filePath(rootFile), llm);
+    host.install(previous.filePath(agentFile), agent);
+    host.waitForBindings();
+    host.showChat();
+    host.configureHistory(history);
+    const auto before = readWorkspace(workspace).normalizedYaml();
+    const auto upgrade = [&](const QString& file, const QStringList& ids) {
+        const auto review = settled(host.previewPackage(packages.filePath(file)));
+        verify(review.companions.size() == ids.size() - 1, "missing coordinated upgrades");
+        for (const auto& id : ids) {
+            const auto& item = id == ids.first() ? review : companion(review, id);
+            const auto resident = host.installed(id);
+            verify(item.item.id == id && item.selected && !item.reuse && !item.download &&
+                   item.installedHash == resident.packageHash && item.sha256 != resident.packageHash &&
+                   QVersionNumber::fromString(item.item.version) > QVersionNumber::fromString(resident.version) &&
+                   host.activeModuleVersion(id) == resident.version, "wrong bundle replacement preview");
+        }
+        settled(host.installReviewed(review));
+        rejected(host.installReviewed(review), "bundle confirmation replayed");
+        for (const auto& id : ids) {
+            const auto& item = id == ids.first() ? review : companion(review, id);
+            const auto staged = host.installed(id);
+            std::cout << id.toStdString() << " active=" << host.activeModuleVersion(id).toStdString()
+                      << " installed=" << staged.version.toStdString() << " pending=" << staged.pending << '\n';
+            verify(staged.pending && staged.packageHash == item.sha256 && staged.version == item.item.version &&
+                   staged.instances == 1 && host.activeModuleVersion(id) == item.installedVersion,
+                   "bundle changed a running module or did not stage a companion");
+        }
+        verify(readWorkspace(workspace).normalizedYaml() == before, "bundle update changed workspace entries");
+    };
+    upgrade(rootFile, {llm, ui, session, compaction});
+    upgrade(agentFile, {agent, harness});
+}

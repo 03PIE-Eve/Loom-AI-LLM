@@ -73,6 +73,10 @@ public:
     void configureEntry(const std::string& pluginId, const QJsonObject& settings);
     /** @brief 用真实 Harness 检查 Materials 退役后旧批准无效和新授权恰好一次。 */
     void exerciseMaterialApproval(const QDir& packages, const loom_ai::ports::Material& material);
+#ifdef LOOM_AI_TEST_ONLINE
+    /** @brief 从正式发行页安装，每个下载包及配套均须匹配本地批准过的归档。 */
+    void exerciseOnline(const QDir& packages);
+#endif
     void publishIncompatibleAgent();
 #ifdef LOOM_AI_TEST_AGENT_CONTEXT
     void publishContextProbeAgent();
