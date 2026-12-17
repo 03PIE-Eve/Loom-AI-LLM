@@ -6,6 +6,7 @@
 - `LOOM_AI_TEST_RUNTIME` 是含 `plugin_runtime_ui.dll`、桌面及工作区扩展模块目录的测试树。可将语言包的 `l10n.desktop.json` 放在根目录。
 - `LOOM_AI_TEST_PACKAGES` 是同一批次的四个基础包所在目录。六包场景加入 Agent 和 Harness，实测无附件分析及停用后直接问答。八包再加入 Files 和 Materials。
 - `-DLOOM_AI_TEST_ONLINE=ON` 注册 `start.github`，单独在正式发行可用后执行。使用工作台的 GitHub 搜索、配套审阅和安装接口，对照本地已验证的八个归档。目录中有 `loom_ai_capability_bridge.pluginpkg` 时同时核对独立桥。测试只确认在线安装，桥业务激活由桥仓的联装入口验证。
+  测试中查询或下载已返回 WinHTTP 超时 12002 时，原操作最多重试两次并逐次记录。尚未完成的请求、限流、版本或摘要不符均直接判失败。安装提交不重试。
 - `LOOM_AI_TEST_LIVE_VLLM` 仅在已经启动本机模型时指定。测试默认使用回环端口 8000，可用 `-DLOOM_AI_TEST_PORT=8013` 指定其他本机端口。只发送合成测试提问。省略模型名称时只测试安装与启停。
 
 ```powershell

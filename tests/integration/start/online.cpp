@@ -11,12 +11,25 @@
 namespace {
 using plugin_runtime::ui::ExtensionPreview;
 
-/** @brief 下载耗时可能超过普通宿主调用，仍在所属线程处理进度与完成通知。 */
-template<class T>
-T downloaded(plugin_runtime::Task<T> task)
+/** @brief 只重试已结束的 GitHub 读请求，安装提交和内容校验始终只执行一次。 */
+template<class Start>
+auto readFromGitHub(Start start)
 {
-    until([&] { return task.isReady(); }, "download timed out", 180000);
-    return settled(task);
+    constexpr int maxAttempts = 3;
+    for (int attempt = 1; ; ++attempt) {
+        const auto task = start();
+        until([&] { return task.isReady(); }, "download timed out", 180000);
+        const auto result = task.tryResult();
+        if (result->hasValue()) return result->value();
+
+        // 工作台契约 8 只在本地化消息末尾附加 WinHTTP 原生错误号。
+        const auto& error = result->error();
+        if (attempt == maxAttempts || error.code != plugin_runtime::ErrorCode::ConfigIo ||
+            error.phase != "github-releases" ||
+            !QString::fromStdString(error.message).endsWith(QLatin1String(" (12002)")))
+            throw std::runtime_error(error.message);
+        std::cout << "GitHub timeout (12002), retry " << attempt << '/' << maxAttempts - 1 << std::endl;
+    }
 }
 
 /** @brief 审阅全部下载文件后才提交，防止用不同版本的配套伪造通过记录。 */
@@ -43,13 +56,15 @@ void InstalledHost::exerciseOnline(const QDir& packages)
         const auto file = "loom_ai_" + root.toLower().replace('-', '_') + ".pluginpkg";
         const auto local = settled(previewPackage(packages.filePath(file)));
         std::cout << "Find " << file.toStdString() << " " << local.item.version.toStdString() << std::endl;
-        const auto releases = downloaded(controls_->findGitHub("https://github.com/03PIE-Eve/Loom-AI-" + root));
+        const auto repository = "https://github.com/03PIE-Eve/Loom-AI-" + root;
+        const auto releases = readFromGitHub([&] { return controls_->findGitHub(repository); });
         const auto match = std::find_if(releases.begin(), releases.end(), [&](const auto& release) {
             return release.moduleId == local.item.id && release.version == local.item.version &&
                    release.sha256 == local.sha256 && release.name == file && release.repositoryId > 0;
         });
         verify(match != releases.end(), "no published release matching tested SHA-256");
-        const auto online = downloaded(controls_->previewGitHub(*match, {}, {}));
+        std::cout << "Preview " << file.toStdString() << std::endl;
+        const auto online = readFromGitHub([&] { return controls_->previewGitHub(*match, {}, {}); });
         compareArchive(local, online);
         settled(installReviewed(online));
         waitForBindings();
