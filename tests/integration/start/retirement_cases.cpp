@@ -144,7 +144,13 @@ public:
                     return done && pending && root.exists("review-entered");
                 }, "missing partial team progress before provider retirement");
                 if (stage == "team-stop") click("LoomAiStop");
-                else host.setEnabled("org.loom.ai.agent", false);
+                else if (stage == "team-wait") {
+                    // 管理器必须等租约归还。明确停止当前回合后，停用操作才可以提交。
+                    const auto pending = host.changeEnabled("org.loom.ai.agent", false);
+                    verify(!pending.isReady() && state.agentAvailable, "retired provider during an active call");
+                    click("LoomAiStop");
+                    settled(pending);
+                } else host.disableEntry("loom.ai.agent");
                 QFile release(root.filePath("release"));
                 verify(release.open(QIODevice::WriteOnly | QIODevice::NewOnly), "cannot release synthetic late reply");
                 release.close();
@@ -152,7 +158,7 @@ public:
             }
         }
         until([&] { return finished(1); }, "team did not finish");
-        if (stage.startsWith("team-agent"))
+        if (stage.startsWith("team-agent") || stage.startsWith("team-wait"))
             verify(!state.agentAvailable, "retired Agent unexpectedly available");
         const auto& turn = state.turns.first();
         verify(turn.answer.contains(summary) && !turn.answer.contains("POISON"), "team lost a completed sibling or accepted a late reply");
@@ -321,7 +327,7 @@ void exerciseRetirement(InstalledHost& host, const QDir& packages, const QDir& r
 {
     verifyRetirementTrial(root.absolutePath());
     verify(port && model == "synthetic-retirement", "unexpected retirement fixture");
-    const bool fresh = QStringList{"ask", "team-fail", "team-stop", "team-agent", "template-crash", "schedule",
+    const bool fresh = QStringList{"ask", "team-fail", "team-stop", "team-agent", "team-wait", "template-crash", "schedule",
                                    "schedule-revoke", "schedule-reroute"}.contains(stage);
     if (fresh) {
         host.install(packages.filePath("loom_ai_llm.pluginpkg"), "org.loom.ai.llm");

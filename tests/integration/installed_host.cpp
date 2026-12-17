@@ -1,4 +1,10 @@
+/** @file installed_host.cpp
+ * @brief 在隔离应用目录中按 2.1 宿主契约启动配置会话、来源查询和桌面。
+ */
 #include "installed_host.hpp"
+#include <plugin_runtime/extensions/qt_module.hpp>
+#include <package_compatibility.hpp>
+#include <QStandardPaths>
 #include <desktop_text.hpp>
 
 #include <loom_ai/ports.hpp>
@@ -35,6 +41,7 @@ void until(std::function<bool()> condition, const char* message, int timeoutMs)
     }
 }
 
+/** @brief 先恢复安装目录并打开唯一的工作区，再让管理器与桌面绑定会话。 */
 InstalledHost::InstalledHost(const QString& runtime, const QString& workspace, OutputSupport output)
     : scheduler_(std::make_shared<pr::qt::QtScheduler>()), kernel_(std::make_shared<pr::Kernel>(scheduler_)),
       bootstrap_(std::make_shared<wb::DesktopBootstrap>())
@@ -49,20 +56,37 @@ InstalledHost::InstalledHost(const QString& runtime, const QString& workspace, O
     const auto translated = pr::detail::readMessageFile(product.absoluteFilePath("l10n.desktop.json"));
     bootstrap_->translations.insert(wb::desktopModuleId, translated);
     bootstrap_->preferencesFile = work.absoluteFilePath(QStringLiteral("desktop.json")).toStdString();
+    verify(QStandardPaths::isTestModeEnabled(), "installed tests require isolated data paths");
+    const auto path = work.absoluteFilePath(QStringLiteral("session.yaml"));
+    auto catalog = std::make_shared<pr::extensions::Catalog>();
+    auto protection = std::make_unique<wb::WorkspacePurgeRegistry>(
+        QDir(pr::extensions::Catalog::defaultRoot()).filePath("uninstall"));
+    checked(protection->enter());
+    checked(catalog->recover(path));
+    checked(catalog->collectRetired());
+    wb::WorkspacePolicy policy;
+    policy.contract = QStringLiteral(LOOM_TEST_CONTRACT);
     auto inputs = std::make_shared<wb::WorkspaceInputs>();
-    inputs->kernel = kernel_;
+    inputs->catalog = catalog;
     inputs->scheduler = scheduler_;
     inputs->closing = [this] { return closing_; };
     inputs->selected = [] { return QString{}; };
     inputs->requested = [] { return pr::Result<QString>::success({}); };
-    inputs->loadQt = [this](const auto& package, auto) { return loadWorkspacePackage(package); };
-    inputs->platformVersion = QStringLiteral("1.1.0");
-    inputs->workbenchContract = QStringLiteral("7");
+    inputs->platformVersion = QStringLiteral(LOOM_TEST_VERSION);
+    inputs->workbenchContract = policy.contract;
 #ifdef LOOM_AI_TEST_PURGE
     verify(inputs->githubOAuthClientId.isEmpty() && !inputs->platformReleaseSource,
            "purge host cannot accept an account or platform update source");
-    mountPurgeFixtures(workspace);
+    mountPurgeFixtures(workspace, policy);
 #endif
+    workspace_ = std::make_shared<wb::HostWorkspace>(scheduler_, kernel_, catalog, std::move(protection),
+        [this](const auto& package, auto source) { return loadWorkspacePackage(package, source); },
+        wb::HostWorkspace::Log{}, QVector<pr::extensions::Package>{}, pr::extensions::Language{}, std::move(policy));
+    auto disk = checked(pr::loader::readConfigurationFile(path));
+    const std::string initial = disk.version.exists ? disk.text : pr::loader::emptyWorkspaceYaml;
+    checked(workspace_->open(checked(pr::loader::parseConfiguration(initial)), std::nullopt,
+        std::make_shared<pr::loader::QtConfigurationWriter>(path), std::move(disk)));
+    session_ = workspace_->session();
     auto hostInputs = checked(kernel_->registerPlugin("test.installed.workbench.inputs",
         [this, inputs](pr::Context context) {
             const auto translator = std::make_shared<pr::detail::DesktopMessageTranslator>(bootstrap_->translations);
@@ -75,13 +99,16 @@ InstalledHost::InstalledHost(const QString& runtime, const QString& workspace, O
                 return cleanup.hasValue() ? pr::completedTask() : pr::failedTask(cleanup.error());
             }, "integration.translations");
             if (!effect.hasValue()) return pr::failedTask(effect.error());
+            checked(context.provide({pr::module::workspaceOriginService},
+                std::make_shared<pr::module::OriginLookup>(workspace_->originLookup())));
             checked(context.provide({wb::workspaceInputsKey}, inputs));
             checked(context.provide({wb::desktopBootstrapKey}, bootstrap_));
             checked(context.provide({wb::schedulerService},
                 std::make_shared<std::shared_ptr<pr::qt::QtScheduler>>(scheduler_)));
             return pr::completedTask();
         }, {},
-        {pr::ServiceOutput::of<wb::WorkspaceInputs>({wb::workspaceInputsKey}),
+        {pr::ServiceOutput::of<pr::module::OriginLookup>({pr::module::workspaceOriginService}),
+         pr::ServiceOutput::of<wb::WorkspaceInputs>({wb::workspaceInputsKey}),
          pr::ServiceOutput::of<wb::DesktopBootstrap>({wb::desktopBootstrapKey}),
          pr::ServiceOutput::of<std::shared_ptr<pr::qt::QtScheduler>>({wb::schedulerService})}));
     settled(checked(kernel_->mount(hostInputs)).ready());
@@ -89,7 +116,7 @@ InstalledHost::InstalledHost(const QString& runtime, const QString& workspace, O
     if (output == OutputSupport::Archived) {
         auto logInputs = checked(kernel_->registerPlugin("test.installed.run-log.inputs", [workspace](pr::Context context) {
             checked(context.provide({wb::desktopLogBootstrapKey},
-                std::make_shared<wb::DesktopLogBootstrap>(wb::DesktopLogBootstrap{workspace, QStringLiteral("1.0.0")})));
+                std::make_shared<wb::DesktopLogBootstrap>(wb::DesktopLogBootstrap{workspace, QStringLiteral(LOOM_TEST_VERSION)})));
             return pr::completedTask();
         }, {}, {pr::ServiceOutput::of<wb::DesktopLogBootstrap>({wb::desktopLogBootstrapKey})}));
         settled(checked(kernel_->mount(logInputs)).ready());
@@ -100,6 +127,16 @@ InstalledHost::InstalledHost(const QString& runtime, const QString& workspace, O
     }
     const auto extensionsRuntime = mount(product.absoluteFilePath(QStringLiteral("system/workspace-extensions/module.json")),
         wb::workspaceExtensionsContract());
+    bootstrap_->extensionSession = [this] {
+        return kernel_->services().find<wb::WorkspaceExtensionSession>({wb::workspaceSessionKey});
+    };
+    checked(checked(bootstrap_->extensionSession()).withService([&](wb::WorkspaceExtensionSession& service) {
+        service.bindWorkspace(workspace_);
+        controls_ = service.controls();
+        verify(bool(controls_), "installed extension manager did not publish controls");
+        bootstrap_->extensions = controls_;
+    }));
+    if (output == OutputSupport::Archived) bootstrap_->archive = outputArchive();
     pr::RealmMap desktopRealms;
     if (output == OutputSupport::Unavailable) {
         // Keep the real desktop and its other public services while hiding the optional output port from workspace plugins.
@@ -108,27 +145,14 @@ InstalledHost::InstalledHost(const QString& runtime, const QString& workspace, O
     const auto desktopRuntime = mount(product.absoluteFilePath(QStringLiteral("system/desktop/module.json")),
                                       wb::desktopContract(), desktopRealms);
 
-    const auto path = work.absoluteFilePath(QStringLiteral("session.yaml"));
-    auto disk = checked(pr::loader::readConfigurationFile(path));
-    const std::string initial = disk.version.exists ? disk.text : pr::loader::emptyWorkspaceYaml;
-    const auto target = checked(pr::loader::parseConfiguration(initial));
-    const auto extension = checked(kernel_->services().find<wb::WorkspaceExtensionSession>({wb::workspaceSessionKey}));
-    std::vector<pr::RuntimeId> protectedRuntimes;
-    checked(extension.withService([&](wb::WorkspaceExtensionSession& service) {
-        controls_ = service.controls();
-        if (!controls_) throw std::runtime_error("installed extension manager did not publish controls");
-        protectedRuntimes = service.prepare(target, std::nullopt);
-        // The driver constructor expects the same immutable schema used for apply and post-install reconciliation.
-        session_ = std::make_shared<pr::loader::ConfigurationSession>(scheduler_, service.driver(),
-            std::make_shared<pr::loader::QtConfigurationWriter>(path), disk);
-        service.bindSession(session_);
-    }));
+    auto& protectedRuntimes = desktopProtected_;
+    for (const auto& entry : workspace_->residents()) protectedRuntimes.push_back(entry.second.outputSource.runtime);
     protectedRuntimes.push_back(extensionsRuntime);
     protectedRuntimes.push_back(desktopRuntime);
     if (logRuntime.valid()) protectedRuntimes.push_back(logRuntime);
     const auto desktop = bootstrap_->window.lock();
     verify(bool(desktop), "installed desktop did not construct its window");
-    checked(desktop->bindWorkspace(kernel_, session_, initial, std::move(protectedRuntimes)));
+    checked(desktop->bindWorkspace(kernel_, session_, initial, protectedRuntimes));
     const auto accepted = checked(session_->apply(checked(session_->preview(initial))));
     const auto result = settled(accepted.settled);
     verify(result.outcome == pr::loader::PlanOutcome::Applied
@@ -150,25 +174,37 @@ pr::RuntimeId InstalledHost::mount(const QString& manifest, pr::module::QtPlugin
     if (!loaded.hasValue()) throw std::runtime_error(name + ": " + loaded.error().message);
     const auto runtime = checked(pr::module::qtRuntime(loaded.value().generation, std::move(contract), scheduler_));
     const auto registered = checked(kernel_->registerRuntime(name, runtime));
-    settled(checked(kernel_->mount(registered, {}, realms)).ready());
+    const auto instance = checked(kernel_->mount(registered, {}, realms));
+    settled(instance.ready());
+    if (name == wb::desktopId) {
+        desktopRuntime_ = registered;
+        desktopInstance_ = instance;
+        desktopRealms_ = realms;
+    }
     return registered.id();
 }
 
-pr::Result<wb::LoadedWorkspaceRuntime> InstalledHost::loadWorkspacePackage(const pr::extensions::Package& package)
+/** @brief 注册经安装目录复核的模块并交付其真实服务声明与来源代次。 */
+pr::Result<wb::LoadedWorkspaceRuntime> InstalledHost::loadWorkspacePackage(
+    const pr::extensions::Package& package, pr::extensions::ExtensionSource source)
 {
     using Reply = pr::Result<wb::LoadedWorkspaceRuntime>;
     try {
-        const auto manifest = QFileInfo(package.manifestPath);
-        const auto loaded = checked(pr::module::loadQtModule(
-            manifest.absolutePath().toStdString(), package.manifestPath.toStdString()));
+        verify(wb::supportsWorkbenchContract(package, QStringLiteral(LOOM_TEST_CONTRACT)), "wrong contract");
+        const auto loaded = checked(pr::extensions::loadQtExtension(package.manifestPath, package.moduleId,
+            package.pluginId, package.sha256, source));
         const auto name = package.pluginId.toStdString();
-        const auto runtime = checked(pr::module::qtRuntime(loaded.generation, {name, {}, {}}, scheduler_));
+        auto runtime = checked(pr::module::qtRuntime(loaded.generation, pr::module::QtPlugin::declared(name), scheduler_));
         const auto registered = checked(kernel_->registerRuntime(name, runtime));
         const auto origin = checked(pr::module::ModuleManager().runtimeOrigin(registered.id()));
         verify(origin.has_value() && origin->moduleId == package.moduleId.toStdString()
             && origin->pluginId == name && origin->generation == loaded.generation,
             "installed module did not match the reviewed package identity");
-        return Reply::success({registered, {registered.id(), loaded.generation, origin->moduleId,
+        std::cout << "pid=" << QCoreApplication::applicationPid() << " " << name << " "
+                  << package.version.toStdString() << " runtime=" << registered.id().value()
+                  << " generation=" << loaded.generation.value() << " dll=" << package.sha256.toStdString()
+                  << " archive=" << package.packageHash.toStdString() << '\n';
+        return Reply::success({std::move(runtime), {registered.id(), loaded.generation, origin->moduleId,
                                             package.version.toStdString(), origin->pluginId}});
     } catch (const std::exception& error) {
         return Reply::failure(pr::makeError(pr::ErrorCode::ModuleLoad, error.what()));
@@ -177,16 +213,19 @@ pr::Result<wb::LoadedWorkspaceRuntime> InstalledHost::loadWorkspacePackage(const
 
 pr::Task<pr::ui::ExtensionPreview> InstalledHost::previewPackage(const QString& package) const
 {
+    waitForBindings();
     return controls_->preview(package);
 }
 
 pr::Task<void> InstalledHost::installReviewed(const pr::ui::ExtensionPreview& review)
 {
+    waitForBindings();
     return controls_->installReviewed(review);
 }
 
 QString InstalledHost::install(const QString& package, const QString& expectedModuleId)
 {
+    std::cout << "Review " << expectedModuleId.toStdString() << std::endl;
     const auto review = settled(previewPackage(package));
     verify(review.item.id == expectedModuleId && !review.sha256.isEmpty(),
         "the package review did not identify the expected module");
@@ -229,15 +268,44 @@ QString InstalledHost::activeModuleVersion(const QString& moduleId) const
     return {};
 }
 
+void InstalledHost::waitForBindings() const
+{
+    // 处理刚提交的工作区变更，子实例的装载可能还留在 Qt 队列中。
+    QApplication::processEvents(QEventLoop::AllEvents);
+    until([this] {
+        const auto snapshot = checked(kernel_->snapshot(pr::KernelView::Tree));
+        return std::none_of(snapshot.instances.begin(), snapshot.instances.end(), [](const auto& instance) {
+            return instance.state == pr::InstanceState::Loading || instance.state == pr::InstanceState::Unloading;
+        });
+    }, "child services did not finish transitioning");
+}
+
+pr::Task<void> InstalledHost::changeEnabled(const QString& moduleId, bool enabled)
+{
+    waitForBindings();
+    const auto current = installed(moduleId);
+    return controls_->apply(enabled ? ExtensionAction::Enable : ExtensionAction::Disable,
+        moduleId, {}, current.packageHash);
+}
+
 void InstalledHost::setEnabled(const QString& moduleId, bool enabled)
 {
-    const auto current = installed(moduleId);
-    settled(controls_->apply(enabled ? ExtensionAction::Enable : ExtensionAction::Disable,
-        moduleId, {}, current.packageHash));
+    settled(changeEnabled(moduleId, enabled));
+}
+
+void InstalledHost::disableEntry(const std::string& pluginId)
+{
+    const auto revision = checked(session_->snapshot()).coordinator.desiredRevision;
+    const auto accepted = checked(session_->setEnabled(pluginId, false, revision));
+    const auto result = settled(accepted.settled);
+    verify(result.outcome == pr::loader::PlanOutcome::Applied, "workspace retirement was not applied");
+    const auto saved = settled(checked(session_->save(accepted.revision)));
+    verify(saved.outcome == pr::loader::SaveOutcome::Written, "workspace retirement was not persisted");
 }
 
 void InstalledHost::remove(const QString& moduleId, bool removeWorkspaceConfiguration)
 {
+    waitForBindings();
     const auto current = installed(moduleId);
     const auto action = removeWorkspaceConfiguration ? ExtensionAction::UninstallAndRemoveWorkspaceConfig : ExtensionAction::Uninstall;
     settled(controls_->apply(action, moduleId, {}, current.packageHash));
@@ -250,6 +318,7 @@ void InstalledHost::configureHistory(const QString& directory)
 
 void InstalledHost::configureEntry(const std::string& pluginId, const QJsonObject& settings)
 {
+    waitForBindings();
     const auto current = checked(session_->snapshot()).coordinator.desired;
     verify(bool(current), "installation did not leave a workspace configuration");
     const auto draft = checked(pr::loader::setEntryConfiguration(current->source(), pluginId,
@@ -290,6 +359,29 @@ QWidget* InstalledHost::chat() const
             return page;
     }
     return nullptr;
+}
+
+void InstalledHost::detachDesktop()
+{
+    verify(desktopInstance_ && !bootstrap_->window.expired(), "no live desktop instance");
+    checked(bootstrap_->window.lock()->checkDetach());
+    const auto result = settled(desktopInstance_->stop());
+    verify(result.quiescent && result.errors.empty(), "desktop release failed");
+    desktopInstance_.reset();
+    until([&] { return bootstrap_->window.expired() && !chat(); }, "old desktop was retained");
+    waitForBindings();
+}
+
+void InstalledHost::reattachDesktop()
+{
+    verify(!desktopInstance_ && desktopRuntime_, "desktop still attached");
+    desktopInstance_ = checked(kernel_->mount(*desktopRuntime_, {}, desktopRealms_));
+    settled(desktopInstance_->ready());
+    const auto desktop = bootstrap_->window.lock();
+    const auto state = checked(session_->snapshot()).coordinator.desired;
+    verify(desktop && state, "desktop or workspace unavailable on reattach");
+    checked(desktop->bindWorkspace(kernel_, session_, state->source().normalizedYaml(), desktopProtected_));
+    checked(desktop->show());
 }
 
 void InstalledHost::showChat()
@@ -359,7 +451,14 @@ pr::ui::detail::DesktopArchiveHandle InstalledHost::outputArchive() const
 void InstalledHost::close()
 {
     if (closed_) return;
+    const auto running = checked(kernel_->snapshot());
+    for (const auto& instance : running.instances) {
+        if (instance.state != pr::InstanceState::Active) continue;
+        std::cout << "pid=" << QCoreApplication::applicationPid() << " runtime=" << instance.runtime.value()
+                  << " instance=" << instance.instance.value() << " epoch=" << instance.epoch << '\n';
+    }
     closing_ = true;
+    bootstrap_->extensions.reset();
     controls_.reset();
     if (session_) settled(session_->close());
     const auto closed = settled(kernel_->close());

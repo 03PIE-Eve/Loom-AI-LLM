@@ -32,15 +32,20 @@ public:
         verify(bool(listener), "cannot observe the installed Session");
     }
 
-    void exercise()
+    void exercise(bool minimal)
     {
         verify(state.turns.size() == 2 && !state.selectedId.isEmpty(), "expected the two direct replies");
         const auto original = state.selectedId;
         command(SessionAction::Select);
         stop();
         archive();
-        detach();
+        detach(minimal);
         archive();
+        if (minimal) {
+            command(SessionAction::Select, original);
+            verify(state.selectedId == original && state.turns.size() == 2, "desktop switch lost direct history");
+            return;
+        }
 
         host.setEnabled("org.loom.ai.compaction", true);
         host.showChat();
@@ -243,7 +248,8 @@ private:
         std::cout << "Stopped a long response and reopened its cancelled turn.\n" << std::flush;
     }
 
-    void detach()
+    /** @brief 跨越界面退出观察同一运行，三包用真实桌面，四包用会话 UI。 */
+    void detach(bool desktop)
     {
         send("请从 1 数到 60，每行一个数字，按顺序列完所有数字，不要省略。");
         wait([&] { return !state.turns.isEmpty() && !state.turns.first().answer.isEmpty(); },
@@ -251,7 +257,8 @@ private:
         const auto run = state.turns.first();
         verify(run.running, "response finished before UI detach");
         const QPointer<QWidget> oldPage(host.chat());
-        host.setEnabled("org.loom.ai.ui", false);
+        if (desktop) host.detachDesktop();
+        else host.setEnabled("org.loom.ai.ui", false);
         wait([&] { return !oldPage && !host.chat(); }, "UI plugin did not release the conversation");
         verify(state.busy, "run was no longer active when the conversation UI detached");
         wait([&] { return !state.busy; }, "session did not finish while UI was disabled", 75000);
@@ -259,13 +266,15 @@ private:
         const auto finished = state.turns.first();
         verify(finished.runId == run.runId && !finished.cancelled && finished.answer.startsWith(run.answer) &&
                finished.answer.size() > run.answer.size(), "detaching UI interrupted the live response");
-        host.setEnabled("org.loom.ai.ui", true);
+        if (desktop) host.reattachDesktop();
+        else host.setEnabled("org.loom.ai.ui", true);
         host.showChat();
         auto* restored = control<QTextBrowser>("LoomAiReply");
         verify(!restored->toPlainText().isEmpty() && !visible<QAbstractButton>("LoomAiStop") &&
                state.turns.size() == 1 && state.turns.first().runId == run.runId && state.turns.first().answer == finished.answer,
                "reattached UI did not display the same completed response");
-        std::cout << "Session continued streaming with UI disabled and restored the same result.\n" << std::flush;
+        std::cout << "Restored streaming run " << run.runId.toStdString()
+                  << (desktop ? " after desktop remount." : " after UI remount.") << std::endl;
     }
 
     void restore(const QString& expected, const QString& capture = {})
@@ -398,9 +407,9 @@ private:
 };
 }
 
-void exerciseLifecycle(InstalledHost& host)
+void exerciseLifecycle(InstalledHost& host, bool minimal)
 {
-    Lifecycle(host).exercise();
+    Lifecycle(host).exercise(minimal);
 }
 
 void exerciseMeasuredAttachments(InstalledHost& host, const QDir& packages, const QDir& workspace, const QString& model,

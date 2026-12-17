@@ -30,7 +30,7 @@ PROPOSAL = "The report exports Markdown."
 SUMMARY = "TEAM-SUMMARY-SAVED"
 SCENARIOS = {
     "question_recovery": [("ask", "answer", "answer-last", "answer-cold"), ("ask", "cancel", "cancel-cold")],
-    "team_retirement": [(phase, phase + "-cold") for phase in ("team-fail", "team-stop", "team-agent")],
+    "team_retirement": [(phase, phase + "-cold") for phase in ("team-fail", "team-stop", "team-agent", "team-wait")],
     "template_recovery": [("template-crash", phase, phase + "-cold") for phase in ("template-resume", "template-cancel")],
     "template_schedule_receipts": [("schedule", "schedule-due", "schedule-cold"),
                                    ("schedule-revoke", "schedule-revoked-cold"),
@@ -165,7 +165,7 @@ def check(db, stage, prior, endpoint, root):
         roles = rows("run,role,status,error,text FROM team_text_roles_v1 ORDER BY role")
         stops = rows("reason FROM team_text_stops_v1")
         usage = rows("calls,reported,input_tokens,output_tokens,total_tokens FROM run_usage")
-        reason = "failed" if "fail" in stage else "cancelled" if "stop" in stage else "interrupted"
+        reason = "failed" if "fail" in stage else "cancelled" if "stop" in stage or "wait" in stage else "interrupted"
         section = {"failed": "模型调用失败。", "cancelled": "已取消。", "interrupted": "已中断。"}[reason]
         require(len(runs) == 1 and runs[0][1:] == ("completed", f"## 审阅\n\n{section}\n\n## 摘要\n\n{SUMMARY}") and
                 len(roles) == 2 and roles[0][:3] == (runs[0][0], "reviewer", reason) and roles[0][4] == "" and
@@ -262,7 +262,7 @@ def launch(exe, runtime, packages, scenario):
                                 "schedule-revoke": ["seed"], "schedule-reroute": ["seed"],
                                 "template-crash": ["extract", "review"], "template-resume": ["review"],
                                 "schedule-due": ["extract", "review"]}.get(phase, [])
-                    if phase in ("team-fail", "team-stop", "team-agent"):
+                    if phase in ("team-fail", "team-stop", "team-agent", "team-wait"):
                         expected = ["reviewer", "summarizer"]
                     print(f"{phase}: exit={child.returncode}, requests={server.events}, errors={server.errors}", flush=True)
                     require(not server.errors and sorted(server.events) == expected and

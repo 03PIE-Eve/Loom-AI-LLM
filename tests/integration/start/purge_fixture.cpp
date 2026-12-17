@@ -104,8 +104,7 @@ pr::Result<void> eraseData(const Package& package, const QStringList& configurat
 {
     auto refuse = [] { return pr::Result<void>::failure(pr::makeError(pr::ErrorCode::InvalidArgument,
                                                               "only isolated fixture data may be removed")); };
-    if (!permitted(package) || package.moduleId == purge::files ||
-        (package.moduleId == purge::harness && !LOOM_AI_TEST_HARNESS_PURGE)) return refuse();
+    if (!permitted(package) || package.moduleId == purge::files) return refuse();
     for (const auto& config : configurations) {
         if (config.trimmed().isEmpty()) continue;
         const auto doc = QJsonDocument::fromJson(config.toUtf8());
@@ -124,27 +123,26 @@ pr::Result<void> eraseData(const Package& package, const QStringList& configurat
 }
 }
 
-void InstalledHost::mountPurgeFixtures(const QString& workspace)
+/** @brief 仅向隔离工作区的宿主策略登记带目录校验的清理函数。 */
+void InstalledHost::mountPurgeFixtures(const QString& workspace, wb::WorkspacePolicy& policy)
 {
     verify(purge::owned(workspace) && purge::owned(pr::extensions::Catalog::defaultRoot()),
            "the host would use a non-test workspace");
+    policy.canDeleteLocalData = supported;
+    policy.deleteLocalData = eraseData;
     const auto provider = checked(kernel_->registerPlugin("test.installed.purge.inputs", [](pr::Context context) {
         auto model = std::make_shared<MemoryModel>();
         checked(context.provide<ai::GatewayPort>(ai::gatewayKey, model));
         checked(context.provide<ai::ModelSettingsPort>({ai::modelSettingsKey}, model));
-        auto data = std::make_shared<wb::WorkspacePluginDataUninstall>();
-        data->canDeleteLocalData = supported;
-        data->deleteLocalData = eraseData;
-        checked(context.provide({wb::workspaceDataUninstallKey}, data));
         return pr::completedTask();
     }, {}, {pr::ServiceOutput::of<ai::GatewayPort>(ai::gatewayKey),
-            pr::ServiceOutput::of<ai::ModelSettingsPort>({ai::modelSettingsKey}),
-            pr::ServiceOutput::of<wb::WorkspacePluginDataUninstall>({wb::workspaceDataUninstallKey})}));
+            pr::ServiceOutput::of<ai::ModelSettingsPort>({ai::modelSettingsKey})}));
     settled(checked(kernel_->mount(provider)).ready());
 }
 
 void InstalledHost::purgeData(const QString& moduleId)
 {
+    waitForBindings();
     const auto item = installed(moduleId);
     verify(std::find(item.actions.begin(), item.actions.end(), Action::UninstallAndDeleteData) != item.actions.end(),
            "installed module did not advertise manual data removal");
