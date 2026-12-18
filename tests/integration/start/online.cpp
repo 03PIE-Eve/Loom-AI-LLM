@@ -22,7 +22,7 @@ auto readFromGitHub(Start start)
         const auto result = task.tryResult();
         if (result->hasValue()) return result->value();
 
-        // 工作台契约 8 只在本地化消息末尾附加 WinHTTP 原生错误号。
+        // 宿主只在本地化消息末尾附加 WinHTTP 原生错误号。
         const auto& error = result->error();
         if (attempt == maxAttempts || error.code != plugin_runtime::ErrorCode::ConfigIo ||
             error.phase != "github-releases" ||

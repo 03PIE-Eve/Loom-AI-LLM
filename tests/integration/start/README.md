@@ -1,6 +1,8 @@
 # 开始页安装测试
 
-使用 Workbench SDK 2.1.0、PluginRuntime 0.5.0、工作台契约 8、Qt 5.15.2、LoomAiContracts 3.1.0 和 Python 3.9 以上。宿主通过 `HostWorkspace` 取得真实安装来源，私有模块库只供测试宿主使用。打开 MSVC x64 终端，设置与仓库 README 相同的环境变量。
+使用 Workbench SDK 2.2.0、PluginRuntime 1.0.0、工作台契约 9、Qt 5.15.2、LoomAiContracts 3.2.0 和 Python 3.9 以上。宿主通过 `HostWorkspace` 取得真实安装来源，私有模块库只供测试宿主使用。打开 MSVC x64 终端，设置与仓库 README 相同的环境变量。
+
+本文描述可执行的验证路径。契约 9 迁移期间 LLM 相关测试暂缓，以下模型用例需待环境就绪后单独执行。
 
 - `LOOM_AI_TEST_MODULE_BUILD` 指向构建同一提交 Loom 的 CMake 目录，供测试宿主链接私有模块加载器。
 - `LOOM_AI_TEST_RUNTIME` 是含 `plugin_runtime_ui.dll`、桌面及工作区扩展模块目录的测试树。可将语言包的 `l10n.desktop.json` 放在根目录。
@@ -16,7 +18,9 @@ cmake --build --preset msvc-release
 ctest --preset msvc-release --no-tests=error --output-on-failure
 ```
 
-基础场景包括四包停用压缩、三包在审阅时取消可选压缩、旧契约及错误来源拒绝。安装 Materials 时验证引用随代次失效。另有 Harness 时使用独立合成材料所有者核对待审动作撤回和单次核销。开启生命周期测试后，三包问答中卸载并重挂真实桌面，四包单独停用并重挂 UI。
+基础场景包括四包停用压缩、三包在审阅时取消可选压缩。
+
+`start.invalid_packages` 在预览阶段分别拒绝契约 8、缺少工作台声明、仅接受上一批 UI 的配套范围和错误仓库标识。对照包必须能预览，所有预览均不得写入安装目录。安装 Materials 时验证引用随代次失效。另有 Harness 时使用独立合成材料所有者核对待审动作撤回和单次核销。开启生命周期测试后，三包问答中卸载并重挂真实桌面，四包单独停用并重挂 UI。
 
 实时测试会在工作目录生成会话截图，并启动新进程验证冷启动后可以从侧栏回看记录。
 
@@ -66,8 +70,8 @@ ctest --preset msvc-release -R '^start[.]installed_purge$' -V
 
 - `-DLOOM_AI_TEST_REFERENCES=ON` 需要 全部八个包及 Python 3.9 以上。八次启动验证无 Agent 目录文字引用、过期目录和工作区变化时拒绝、同名资料的两次快照、删除原件后只读回看与显式检索模式。回环服务校验四个请求并提供固定回复，模型名仅用于验证路由，不转发到推理服务。
 
-- `-DLOOM_AI_TEST_BUNDLE_BASE=<前一批正式包目录>` 启用 `start.bundle_upgrade`。用于两个入口和全部配套的版本区间同时变化的场景。前后各提供 LLM、UI、Session、Compaction、Agent、Harness。核对两组配套审阅、确认防重、驻留版本、六包重开和自定义历史目录。
-- `-DLOOM_AI_TEST_PREVIOUS_PACKAGES=<前一批包目录>` 启用离线 `start.package_upgrade`。两套包均须从契约 8 源码独立编译，目标 LLM、UI、Session 版本应更高。`next_patch.cmake` 仅用于隔离测试构建，可通过 `-DCMAKE_PROJECT_INCLUDE=<绝对路径>` 生成新补丁版本，禁止发布。验证缺包、审阅后篡改、配套复用、卸载范围、重启前后的实际版本。与文件面板开关合用时，两批各提供八包，目标 Files 版本同样应更高。`start.files_upgrade` 验证损坏副本拒绝、升级、撤下和恢复原包后的历史与权限。
+- `-DLOOM_AI_TEST_BUNDLE_BASE=<前一批契约 9 正式包目录>` 启用 `start.bundle_upgrade`。仅用于同一工作台契约内两个入口和全部配套的版本区间同时变化的场景。第一批契约 9 发行包不能用契约 8 包作为起点。前后各提供 LLM、UI、Session、Compaction、Agent、Harness。核对两组配套审阅、确认防重、驻留版本、六包重开和自定义历史目录。
+- `-DLOOM_AI_TEST_PREVIOUS_PACKAGES=<前一批包目录>` 启用离线 `start.package_upgrade`。两套包均须从契约 9 源码独立编译，目标 LLM、UI、Session 版本应更高。`next_patch.cmake` 仅用于隔离测试构建，可通过 `-DCMAKE_PROJECT_INCLUDE=<绝对路径>` 生成新补丁版本，禁止发布。验证缺包、审阅后篡改、配套复用、卸载范围、重启前后的实际版本。与文件面板开关合用时，两批各提供八包，目标 Files 版本同样应更高。`start.files_upgrade` 验证损坏副本拒绝、升级、撤下和恢复原包后的历史与权限。
 - `-DLOOM_AI_TEST_RETRY=ON` 启用 `start.retry`。需要 Python 3.9 以上。临时回环服务为第二轮模拟一次失败，移除合成原件后重开工作台，先拒绝再确认重试。核验仅发送原提问和原快照，未发草稿保持原样。第三次启动后核对同一任务产生两次不同的运行和尝试，原失败记录未改写。
 
 - `-DLOOM_AI_TEST_LOCAL_CATALOG=ON` 需要四个基础包、Python 3.9 以上。随机回环端口模拟模型列表，核对临时密钥和匿名刷新，仅向本机 vLLM 转发三轮合成问答。通过两次独立启动核对历史全文检索、工作区范围、归档只读和索引偏好。刷新和检索均不应产生额外推理。

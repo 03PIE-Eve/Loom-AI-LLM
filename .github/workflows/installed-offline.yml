@@ -1,0 +1,100 @@
+name: Installed AI packages without inference
+
+on:
+  workflow_dispatch:
+    inputs:
+      artifact_id:
+        description: Current main LLM plugin-release-assets artifact ID
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  installed:
+    if: github.ref == 'refs/heads/main'
+    runs-on: windows-2022
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: 03PIE-Eve/Loom
+          ref: ca10a013a577ad2cb1b82d0fac4b98b9b32bdd1015fa8841314372b6fb543588 # v2.2.0
+          path: loom
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: 03PIE-Eve/Loom-AI-Contracts
+          ref: 3f30adb71339e13ea187e347de3cace7087556d8 # v3.2.0
+          path: contracts
+          persist-credentials: false
+      - name: Verify candidate and exact published companions
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CANDIDATE_ID: ${{ inputs.artifact_id }}
+        run: python -I -B tests/integration/installed_inputs.py "$env:RUNNER_TEMP/offline"
+      - name: Install the release toolchain and stage the three Workbench roles
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $work = "$env:RUNNER_TEMP/offline"
+          $sdk = "$env:RUNNER_TEMP/sdk"
+          Invoke-WebRequest 'https://github.com/03PIE-Eve/Loom/releases/download/sdk-v2.2.0/Workbench-SDK-2.2.0-windows-x64.zip' -OutFile sdk.zip
+          if ((Get-FileHash sdk.zip).Hash -ine '59c174a202c4ec1e306b1c67969e3ac45f1f540639e7dd9b87a7a75d7e7bb57a') {
+            throw 'SDK digest mismatch'
+          }
+          Expand-Archive sdk.zip $sdk
+          $now = [DateTime]::UtcNow
+          Get-ChildItem $sdk -File -Recurse | Where-Object LastWriteTimeUtc -gt $now | ForEach-Object { $_.LastWriteTimeUtc = $now }
+          Copy-Item "$sdk/bin" "$work/purge/runtime" -Recurse
+          cmake "-DBUNDLE_INPUT:PATH=$work/defaults" "-DBUNDLE_DESTINATION:PATH=$work/purge/runtime" -DBUNDLE_WORKBENCH_CONTRACT=9 -P loom/cmake/StageDefaultPlugins.cmake
+          python -m pip install --disable-pip-version-check aqtinstall==3.3.0
+          python -m aqt install-qt windows desktop 5.15.2 win64_msvc2019_64 --outputdir "$env:RUNNER_TEMP/qt"
+          & "$sdk/share/PluginRuntime/workbench/tools/install-release-msvc.ps1" -Destination "$env:RUNNER_TEMP/vs"
+          "PLUGIN_RUNTIME_WORKBENCH_SDK=$sdk" >> $env:GITHUB_ENV
+          "PLUGIN_RUNTIME_QT5152_ROOT=$env:RUNNER_TEMP/qt/5.15.2/msvc2019_64" >> $env:GITHUB_ENV
+      - name: Build private host libraries and run five offline installation checks
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $work = "$env:RUNNER_TEMP/offline"
+          $vs = "$env:RUNNER_TEMP/vs"
+          $sdk = $env:PLUGIN_RUNTIME_WORKBENCH_SDK
+          $qt = $env:PLUGIN_RUNTIME_QT5152_ROOT
+          $toolset = (Get-Content "$sdk/sdk-build.json" -Raw | ConvertFrom-Json).vcToolsVersion
+          Import-Module "$vs/Common7/Tools/Microsoft.VisualStudio.DevShell.dll"
+          Enter-VsDevShell -VsInstallPath $vs -Arch amd64 -HostArch amd64 -SkipAutomaticLocation -DevCmdArguments "-vcvars_ver=$toolset"
+          if ($env:VCToolsVersion -ne $toolset) { throw 'MSVC version mismatch' }
+          $env:LOOM_AI_CONTRACTS = "$work/ai"
+          cmake -S contracts -B "$work/contracts" -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_PREFIX_PATH=$sdk;$qt"
+          cmake --install "$work/contracts" --prefix "$env:LOOM_AI_CONTRACTS"
+          Push-Location loom
+          cmake --preset ela-msvc-release -B "$work/host" -DBUILD_TESTING=OFF -DPLUGIN_RUNTIME_BUILD_EXAMPLES=OFF
+          cmake --build "$work/host" --target plugin_runtime_extension_module_access --parallel 3
+          Pop-Location
+
+          # 只运行下列安装用例，省略模型参数。卸载场景单独使用不含 LLM 和压缩插件的六包目录。
+          Set-Location tests/integration
+          cmake --preset msvc-release "-DLOOM_AI_TEST_MODULE_BUILD:PATH=$work/host" `
+            "-DLOOM_AI_TEST_RUNTIME:PATH=$work/purge/runtime" "-DLOOM_AI_TEST_PACKAGES:PATH=$work/packages" `
+            "-DLOOM_AI_TEST_PURGE_INPUT:PATH=$work/purge" -DLOOM_AI_TEST_PURGE=ON -DLOOM_AI_TEST_AGENT_PURGE=ON
+          cmake --build --preset msvc-release --parallel 3
+          $cases = 'start.installed', 'start.minimal', 'start.materials', 'start.invalid_packages', 'start.installed_purge'
+          $pattern = '^(' + (($cases | ForEach-Object { [regex]::Escape($_) }) -join '|') + ')$'
+          ctest --preset msvc-release --no-tests=error -R $pattern --output-junit "$work/installed.xml" --timeout 120
+          $results = [xml](Get-Content "$work/installed.xml" -Raw)
+          if (Compare-Object $cases $results.testsuite.testcase.name) { throw 'Incomplete host test set' }
+      - if: always()
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f
+        with:
+          name: installed-offline-results
+          path: |
+            ${{ runner.temp }}/offline/inputs.json
+            ${{ runner.temp }}/offline/installed.xml
+          if-no-files-found: error
