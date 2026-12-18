@@ -166,7 +166,7 @@ void exerciseInvalidPackages(InstalledHost& host, const QDir& packages)
     };
     const auto control = settled(host.previewPackage(path("control")));
     verify(control.item.id == "org.loom.ai.llm" && control.companions.size() == 3, "invalid positive control");
-    for (const QString& sample : {"contract7", "missing", "range", "source"}) {
+    for (const QString& sample : {"contract8", "missing", "range", "source"}) {
         const auto review = host.previewPackage(path(sample));
         until([&] { return review.isReady(); }, "negative package review did not settle");
         const auto result = review.tryResult();

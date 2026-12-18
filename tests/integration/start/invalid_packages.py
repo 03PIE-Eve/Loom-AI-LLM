@@ -21,12 +21,12 @@ def sample(root, packages, scenario):
             if info.filename == "package.json":
                 manifest = json.loads(data)
                 ui = next(item for item in manifest["companions"] if item["moduleId"] == "org.loom.ai.ui")
-                if scenario == "contract7":
-                    manifest["workbench"]["contract"] = "7"
+                if scenario == "contract8":
+                    manifest["workbench"]["contract"] = "8"
                 elif scenario == "missing":
                     del manifest["workbench"]
                 elif scenario == "range":
-                    ui.update(minVersion="8.0.0", maxVersion="9.0.0")
+                    ui.update(minVersion="0.13.0", maxVersion="0.14.0")
                 elif scenario == "source":
                     ui["repositoryId"] += 1
                 data = json.dumps(manifest).encode()
@@ -36,7 +36,7 @@ def sample(root, packages, scenario):
 def run(exe, runtime, packages):
     """对照组必须通过，四个被修改的包必须拒绝。"""
     with tempfile.TemporaryDirectory(prefix="loom-invalid-") as trial:
-        for scenario in ("control", "contract7", "missing", "range", "source"):
+        for scenario in ("control", "contract8", "missing", "range", "source"):
             sample(Path(trial), Path(packages), scenario)
         subprocess.run([exe, runtime, trial, "--invalid-packages"], check=True, timeout=60)
 

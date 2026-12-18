@@ -1,5 +1,5 @@
 /** @file installed_host.cpp
- * @brief 在隔离应用目录中按 2.1 宿主契约启动配置会话、来源查询和桌面。
+ * @brief 在隔离应用目录中按 2.2 宿主契约启动配置会话、来源查询和桌面。
  */
 #include "installed_host.hpp"
 #include <plugin_runtime/extensions/qt_module.hpp>

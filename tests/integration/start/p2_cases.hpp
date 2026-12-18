@@ -1,5 +1,5 @@
 /** @file p2_cases.hpp
- * @brief 契约 8 安装验收入口。
+ * @brief 契约 9 安装验收入口。
  */
 #pragma once
 #include <QDir>
