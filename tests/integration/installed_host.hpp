@@ -19,9 +19,19 @@ T checked(plugin_runtime::Result<T> result)
 }
 
 void verify(bool condition, const char* message);
-inline QString loopbackEndpoint()
+/** @brief 经真实的模型与强度菜单进入管理对话框。 */
+void openInstalledModelSettings();
+/** @brief 审批菜单折叠时仍能核对模式入口是否可用。 */
+struct InstalledAgentMode {
+    bool offered = false;
+    bool enabled = false;
+    bool checked = false;
+};
+InstalledAgentMode installedAgentMode();
+void switchInstalledAgentMode(bool agent);
+inline QString loopbackEndpoint(quint16 port = LOOM_AI_TEST_PORT)
 {
-    return QStringLiteral("http://127.0.0.1:%1/v1/chat/completions").arg(LOOM_AI_TEST_PORT);
+    return QStringLiteral("http://127.0.0.1:%1/v1/chat/completions").arg(port);
 }
 void until(std::function<bool()> condition, const char* message, int timeoutMs = 10000);
 
@@ -77,6 +87,8 @@ public:
     /** @brief 从正式发行页安装，每个下载包及配套均须匹配本地批准过的归档。 */
     void exerciseOnline(const QDir& packages);
 #endif
+    /** @brief 验证文件服务晚到、错型后的恢复、桌面重挂和强依赖撤回。 */
+    void exerciseFileBindings(const QDir& packages);
     void publishIncompatibleAgent();
 #ifdef LOOM_AI_TEST_AGENT_CONTEXT
     void publishContextProbeAgent();
@@ -87,6 +99,8 @@ public:
     void reattachDesktop();
     void showChat();
     QWidget* chat() const;
+    /** @brief 服务撤下时保留不可操作的图标，插件所有的面板必须释放。 */
+    bool filesDetached() const;
     void capture(const QString& path) const;
     QStringList notificationTexts() const;
     std::vector<plugin_runtime::ui::OutputEntry> outputEntries() const;

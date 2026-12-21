@@ -38,7 +38,7 @@ public:
     void submit(bool deny)
     {
         verify(!state.busy && state.sessions.isEmpty(), "unexpected prior conversation");
-        click("LoomAiModel");
+        openInstalledModelSettings();
         control<QLineEdit>("LoomAiEndpoint")->setText(endpoint);
         control<QLineEdit>("LoomAiModelId")->setText(model);
         click("LoomAiSaveModel");

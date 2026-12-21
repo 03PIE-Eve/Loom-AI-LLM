@@ -255,7 +255,7 @@ private:
 #ifdef LOOM_AI_TEST_IMAGES
     bool imageSetting(bool enabled) const
     {
-        click("LoomAiModel");
+        openInstalledModelSettings();
         verify(control<QLineEdit>("LoomAiEndpoint")->text() == endpoint && control<QLineEdit>("LoomAiModelId")->text() == model,
                "unexpected image destination");
         auto* toggle = control<QCheckBox>("LoomAiEnableImageInput");

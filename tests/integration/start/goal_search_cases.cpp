@@ -40,7 +40,7 @@ public:
 
     void setupModel()
     {
-        click("LoomAiModel");
+        openInstalledModelSettings();
         control<QLineEdit>("LoomAiEndpoint")->setText(endpoint);
         control<QLineEdit>("LoomAiModelId")->setText(model);
         click("LoomAiSaveModel");

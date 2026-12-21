@@ -7,4 +7,6 @@ permissions:
   contents: read
 jobs:
   package:
-    uses: 03PIE-Eve/Loom-AI-Contracts/.github/workflows/windows.yml@3f30adb71339e13ea187e347de3cace7087556d8 # v3.2.0
+    uses: 03PIE-Eve/Loom-AI-Contracts/.github/workflows/windows.yml@ce8a42339c207ce50dd71b094a4ee75a39239921 # 3.2.0, SDK 2.2.8
+    with:
+      contracts-revision: ce8a42339c207ce50dd71b094a4ee75a39239921

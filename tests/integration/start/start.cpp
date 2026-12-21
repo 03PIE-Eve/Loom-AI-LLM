@@ -109,11 +109,11 @@ void click(const char* name)
 }
 
 /** @brief 测试真实回环模型。最小安装仅执行直接问答，不挂载增强模块。 */
-void liveQuestion(InstalledHost& host, QString model, const QDir& packages, const QDir& workspace, bool minimal)
+void liveQuestion(InstalledHost& host, QString model, const QDir& packages, const QDir& workspace,
+                  bool minimal, quint16 auditPort = 0)
 {
-    click("LoomAiModel");
-    until([] { return visible<QLineEdit>("LoomAiModelId"); }, "model settings did not open");
-    visible<QLineEdit>("LoomAiEndpoint")->setText(loopbackEndpoint());
+    openInstalledModelSettings();
+    visible<QLineEdit>("LoomAiEndpoint")->setText(auditPort ? loopbackEndpoint(auditPort) : loopbackEndpoint());
     visible<QLineEdit>("LoomAiModelId")->setText(model);
     click("LoomAiSaveModel");
     until([] { return !visible<QLineEdit>("LoomAiModelId"); }, "model settings did not save");
@@ -139,6 +139,7 @@ void liveQuestion(InstalledHost& host, QString model, const QDir& packages, cons
     until([&] { return !host.chat(); }, "expanded list did not hide chat");
     host.showChat();
     ask("请再重复一次刚才的数字。", 2);
+    if (auditPort) return;
     host.capture(QDir::current().filePath("start-live.png"));
 #ifdef LOOM_AI_TEST_LIFECYCLE
     exerciseLifecycle(host, minimal);
@@ -151,7 +152,7 @@ void liveQuestion(InstalledHost& host, QString model, const QDir& packages, cons
     verify(packages.exists("loom_ai_agent.pluginpkg"), "enhanced testing requires the Agent package");
 #endif
     if (!packages.exists("loom_ai_agent.pluginpkg")) return;
-    verify(!visible<QAbstractButton>("LoomAiMode"), "Agent available without a provider");
+    verify(!installedAgentMode().offered, "Agent available without a provider");
     const bool tools = packages.exists("loom_ai_tool_files.pluginpkg");
     if (tools) {
         host.install(packages.filePath("loom_ai_tool_files.pluginpkg"), "org.loom.ai.tool.files");
@@ -162,13 +163,13 @@ void liveQuestion(InstalledHost& host, QString model, const QDir& packages, cons
     host.showChat();
     if (!tools) {
         using namespace loom_ai::ports;
-        verify(!host.hasExtension("org.loom.ai.tool.materials") && !visible<QAbstractButton>("LoomAiFiles"),
+        verify(!host.hasExtension("org.loom.ai.tool.materials") && host.filesDetached(),
                "unexpected tool providers in six-package installation");
         checked(host.service<HarnessPort>({harnessKey}).withService([](HarnessPort& service) {
             verify(service.tools().isEmpty(), "unavailable materials exposed to analysis");
         }));
     }
-    click("LoomAiMode");
+    switchInstalledAgentMode(true);
     ask("请直接回复数字 43，不使用任何工具。", 3);
     host.capture(QDir::current().filePath("start-agent.png"));
 #ifdef LOOM_AI_TEST_FEATURES
@@ -186,9 +187,9 @@ void liveQuestion(InstalledHost& host, QString model, const QDir& packages, cons
 #ifdef LOOM_AI_TEST_GOALS
     exerciseGoals(host, workspace);
 #endif
-    click("LoomAiMode");
+    switchInstalledAgentMode(false);
     host.setEnabled("org.loom.ai.harness", false);
-    until([] { return !visible<QAbstractButton>("LoomAiMode"); }, "invalid agent mode after losing Harness");
+    until([] { return !installedAgentMode().offered; }, "invalid agent mode after losing Harness");
     verify(host.chat() != nullptr, "lost basic chat after disabling Harness");
     if (!tools) ask("只回复数字 44。", 4);
 }
@@ -211,8 +212,8 @@ int main(int argc, char** argv)
         if (args.size() == 8 && args[1].startsWith("--workspace=") && args[4].startsWith("--diagnostics-store-"))
             args.removeAt(1);
 #endif
-        const bool reopening = args.size() == 5 && args[3] == "--reopen";
         const auto stage = args.value(3);
+        const bool reopening = args.size() == 5 && (stage == "--reopen" || (stage == "--direct-reopen" && minimal));
         std::function<void(InstalledHost&)> audited;
         bool upgrade = false, upgradeReopen = false;
 #ifdef LOOM_AI_TEST_PACKAGE_UPGRADE
@@ -224,6 +225,15 @@ int main(int argc, char** argv)
         if (args.size() == 7) {
             const QDir packages(args[2]), profile(args[6]);
             const auto port = args[5].toUShort();
+            if (stage == "--direct-audit") {
+                verify(port != 0, "expected a local audit port");
+                audited = [=](InstalledHost& host) {
+                    installChat(host, packages, true);
+                    host.configureHistory(profile.filePath("history"));
+                    host.showChat();
+                    liveQuestion(host, args[4], packages, profile, true, port);
+                };
+            }
 #ifdef LOOM_AI_TEST_WORKSPACE_QUERY
             if (stage == "--workspace-query" || stage == "--workspace-query-reopen")
                 audited = [=](auto& host) { exerciseWorkspaceQuery(host, packages, profile, args[4], port, stage.endsWith("-reopen")); };
@@ -347,6 +357,11 @@ int main(int argc, char** argv)
             return 0;
         }
 #endif
+        if (stage == "--file-bindings") {
+            host.exerciseFileBindings(QDir(args[2]));
+            host.close();
+            return 0;
+        }
         if (stage == "--materials") {
             exerciseMaterialGeneration(host, QDir(args[2]));
             host.close();
@@ -417,7 +432,7 @@ int main(int argc, char** argv)
             verify(!visible<QAbstractButton>("LoomAiStop"), "replay restarted generation");
             if (reopening) host.capture(QDir::current().filePath("start-reopen.png"));
 #ifdef LOOM_AI_TEST_GOALS
-            if (reopening) verifyGoalsReopened(host, QDir(workspace));
+            if (stage == "--reopen") verifyGoalsReopened(host, QDir(workspace));
 #endif
         }
         host.close();

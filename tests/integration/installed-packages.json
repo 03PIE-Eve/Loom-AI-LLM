@@ -1,0 +1,115 @@
+[
+  {
+    "archive": "plugin_runtime_desktop_logs.pluginpkg",
+    "moduleId": "org.pluginruntime.desktop.logs",
+    "version": "2.2.0",
+    "builtWith": "2.2.0",
+    "repository": "03PIE-Eve/Loom-Runtime-Logs",
+    "repositoryId": 1481657479,
+    "tag": "v2.2.0",
+    "role": "runtime-logs",
+    "sha256": "4783c63317841f644ed06dd151b8ee5920f58e65f539cadda0a5b456791d13bb"
+  },
+  {
+    "archive": "plugin_runtime_workspace_extensions.pluginpkg",
+    "moduleId": "org.pluginruntime.workspace.extensions",
+    "version": "2.2.2",
+    "builtWith": "2.2.7",
+    "repository": "03PIE-Eve/Loom-Workspace-Extensions",
+    "repositoryId": 1481657481,
+    "tag": "v2.2.2",
+    "role": "workspace-extensions",
+    "sha256": "36e21a340772347d8b2484a57c1eea7203f46edba2725cafc9e599492697172f"
+  },
+  {
+    "archive": "plugin_runtime_desktop.pluginpkg",
+    "moduleId": "org.pluginruntime.desktop",
+    "version": "2.2.9",
+    "builtWith": "2.2.7",
+    "repository": "03PIE-Eve/Loom-Desktop-Ela",
+    "repositoryId": 1481657472,
+    "tag": "v2.2.9",
+    "role": "desktop",
+    "sha256": "42545fadf9477bf9953a07b9a93f55dee784aa65ee888601a54d0166bd7bacd8"
+  },
+  {
+    "archive": "loom_ai_llm.pluginpkg",
+    "moduleId": "org.loom.ai.llm",
+    "version": "1.6.0",
+    "builtWith": "2.2.0",
+    "repository": "03PIE-Eve/Loom-AI-LLM",
+    "repositoryId": 1489708266,
+    "tag": "v1.6.0",
+    "sha256": "aa4f6d583aad523fab9383eb3b8708261f6c4f9218f82b7c2a99c670ff6caeb7"
+  },
+  {
+    "archive": "loom_ai_ui.pluginpkg",
+    "moduleId": "org.loom.ai.ui",
+    "version": "0.14.3",
+    "builtWith": "2.2.0",
+    "repository": "03PIE-Eve/Loom-AI-UI",
+    "repositoryId": 1495785156,
+    "tag": "v0.14.3",
+    "sha256": "752d68b3a23aa6b492ec0d3919cd89f8bb5459c414713b4e3a9ac009eac1bbb1"
+  },
+  {
+    "archive": "loom_ai_session.pluginpkg",
+    "moduleId": "org.loom.ai.session",
+    "version": "0.14.0",
+    "builtWith": "2.2.0",
+    "repository": "03PIE-Eve/Loom-AI-Session",
+    "repositoryId": 1495785245,
+    "tag": "v0.14.0",
+    "sha256": "0ff258b796d7d70771a59c3abaf6b5676139294ef9e9754e58ad9f39f4d7914b"
+  },
+  {
+    "archive": "loom_ai_compaction.pluginpkg",
+    "moduleId": "org.loom.ai.compaction",
+    "version": "0.6.1",
+    "builtWith": "2.2.0",
+    "repository": "03PIE-Eve/Loom-AI-Compaction",
+    "repositoryId": 1495785348,
+    "tag": "v0.6.1",
+    "sha256": "0e00043a91a988291c725dd205ffbda4fdfe1e92cbddc7c0f578a2abc8c4a8ca"
+  },
+  {
+    "archive": "loom_ai_harness.pluginpkg",
+    "moduleId": "org.loom.ai.harness",
+    "version": "0.18.0",
+    "builtWith": "2.2.0",
+    "repository": "03PIE-Eve/Loom-AI-Harness",
+    "repositoryId": 1489709342,
+    "tag": "v0.18.0",
+    "sha256": "670ca73e439e73945c7b806f17957efca3278520b4f1369b1b8292cf542e2210"
+  },
+  {
+    "archive": "loom_ai_agent.pluginpkg",
+    "moduleId": "org.loom.ai.agent",
+    "version": "0.26.0",
+    "builtWith": "2.2.0",
+    "repository": "03PIE-Eve/Loom-AI-Agent",
+    "repositoryId": 1489709372,
+    "tag": "v0.26.0",
+    "sha256": "7700dce63b66a867d462a328fc8fa2ce12672770da7b0c3c772ff7523ae0ac21"
+  },
+  {
+    "archive": "loom_ai_tool_files.pluginpkg",
+    "moduleId": "org.loom.ai.tool.files",
+    "version": "0.10.1",
+    "builtWith": "2.2.0",
+    "repository": "03PIE-Eve/Loom-AI-Tool-Files",
+    "repositoryId": 1489708272,
+    "tag": "v0.10.1",
+    "sha256": "0c92d8011bf61575c39b4857adc23ea10c02cf988aac1a621cac67ce546917e0"
+  },
+  {
+    "archive": "loom_ai_tool_materials.pluginpkg",
+    "moduleId": "org.loom.ai.tool.materials",
+    "version": "0.6.0",
+    "builtWith": "2.2.0",
+    "repository": "03PIE-Eve/Loom-AI-Tool-Materials",
+    "repositoryId": 1489706734,
+    "tag": "v0.6.0",
+    "sha256": "b41b9ac03fadd9cb77ff1de7a1c1e4c53d54641358144a738ce4093d4ac65053"
+  }
+]

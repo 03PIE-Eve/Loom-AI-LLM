@@ -42,6 +42,8 @@ void verifyProvider(InstalledHost& host)
         host.chat() && host.chat()->findChild<QWidget*>("loomAiFilePanel"); }, "missing browser provider");
     const auto panels = host.chat()->findChildren<QWidget*>("loomAiFilePanel");
     verify(panels.size() == 1, "workspace has duplicate Files panels");
+    auto* toggle = host.chat()->findChild<QAbstractButton*>("LoomAiFiles");
+    verify(toggle && toggle->isVisible() && toggle->isEnabled(), "Files action unavailable after binding");
     HMODULE module = nullptr;
     verify(GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
         reinterpret_cast<LPCWSTR>(panels.first()->metaObject()), &module) != 0, "cannot identify the browser DLL");
@@ -51,14 +53,13 @@ void verifyProvider(InstalledHost& host)
         QFileInfo(QString::fromWCharArray(path, int(count))).fileName() == "loom_ai_tool_files.dll", "wrong browser DLL");
 }
 
-/** @brief 等待旧界面及入口撤下，未挂载期间普通问答仍可用。 */
+/** @brief 等待旧界面释放和入口禁用，未挂载期间普通问答仍可用。 */
 void verifyWithdrawal(InstalledHost& host, const QPointer<QWidget>& previous)
 {
     until([&] {
-        if (!host.chat() || previous || host.published<WorkspaceBrowserPort>(workspaceBrowserKey)) return false;
-        auto* toggle = host.chat()->findChild<QAbstractButton*>("LoomAiFiles");
+        if (previous || !host.filesDetached()) return false;
         auto* composer = host.chat()->findChild<QPlainTextEdit*>("LoomAiComposer");
-        return (!toggle || !toggle->isVisible()) && composer && composer->isEnabled();
+        return composer && composer->isEnabled();
     }, "Files withdrawal left a stale panel or disabled direct chat");
 }
 
@@ -163,7 +164,7 @@ public:
 
     void run(const QString& model, const QString& endpoint)
     {
-        click("LoomAiModel");
+        openInstalledModelSettings();
         widget<QLineEdit>("LoomAiEndpoint")->setText(endpoint);
         widget<QLineEdit>("LoomAiModelId")->setText(model);
         click("LoomAiSaveModel");
@@ -444,8 +445,7 @@ void exerciseFilePanel(InstalledHost& host, const QDir& packages, const QDir& wo
         host.install(packages.filePath("loom_ai_tool_materials.pluginpkg"), "org.loom.ai.tool.materials");
         host.install(packages.filePath("loom_ai_agent.pluginpkg"), "org.loom.ai.agent");
         host.showChat();
-        auto* files = host.chat()->findChild<QAbstractButton*>("LoomAiFiles");
-        verify(!files || !files->isVisible(), "file button visible without Files");
+        verifyWithdrawal(host, {});
         host.install(packages.filePath("loom_ai_tool_files.pluginpkg"), "org.loom.ai.tool.files");
     }
     for (const auto* id : {"llm", "ui", "session", "compaction", "agent", "harness", "tool.files", "tool.materials"})

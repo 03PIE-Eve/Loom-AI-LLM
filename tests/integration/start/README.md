@@ -1,8 +1,31 @@
 # 开始页安装测试
 
-使用 Workbench SDK 2.2.0、PluginRuntime 1.0.0、工作台契约 9、Qt 5.15.2、LoomAiContracts 3.2.0 和 Python 3.9 以上。宿主通过 `HostWorkspace` 取得真实安装来源，私有模块库只供测试宿主使用。打开 MSVC x64 终端，设置与仓库 README 相同的环境变量。
+## 固定 2.2.8 联装输入
 
-本文描述可执行的验证路径。契约 9 迁移期间 LLM 相关测试暂缓，以下模型用例需待环境就绪后单独执行。
+工作台提交为 `3c7d30b4e19f0c2378ae169b1646095c59d06e2c20f414a0053aa7139afcc47f`，SDK 使用[正式包](https://github.com/03PIE-Eve/Loom/releases/tag/sdk-v2.2.8)。按[契约构建说明](https://github.com/03PIE-Eve/Loom-AI-Contracts/tree/ce8a42339c207ce50dd71b094a4ee75a39239921)从提交 `ce8a42339c207ce50dd71b094a4ee75a39239921` 安装 3.2.0。打开对应的 MSVC x64 环境，使用 Qt 5.15.2、Ninja、PluginRuntime 1.0.0 和 Python 3.9 以上版本。
+
+在 LLM 仓根目录运行。示例用 `$loom` 指向干净的发行提交，`$archive` 指向 SDK 压缩包，`$work` 是未创建的验证目录。先按仓库 README 设置三个安装前缀。已有[清单](../installed-packages.json)中的归档时可追加 `--archives <目录>`，否则脚本通过 GitHub CLI 和 curl 下载。
+
+~~~powershell
+$ErrorActionPreference = 'Stop'
+$PSNativeCommandUseErrorActionPreference = $true
+$sdk = $env:PLUGIN_RUNTIME_WORKBENCH_SDK
+python -I -B -m unittest discover -s tests/integration -p test_installed_inputs.py
+python -I -B tests/integration/installed_inputs.py $work --loom $loom
+python -I -B tests/integration/prepare_host.py --loom $loom --build "$work/host" --sdk $sdk --archive $archive
+Copy-Item "$sdk/bin" "$work/purge/runtime" -Recurse
+cmake "-DBUNDLE_INPUT=$work/defaults" "-DBUNDLE_DESTINATION=$work/purge/runtime" `
+  "-DBUNDLE_LOCK=$work/bundle-lock.json" -DBUNDLE_WORKBENCH_CONTRACT=9 -P "$loom/cmake/StageDefaultPlugins.cmake"
+$env:LOOM_AI_TEST_MODULE_BUILD = "$work/host"
+$env:LOOM_AI_TEST_RUNTIME = "$work/purge/runtime"
+$env:LOOM_AI_TEST_PACKAGES = "$work/packages"
+~~~
+
+归档按各自的正式标签、SHA-256、模块、DLL 和构建时工作台版本固定。三角色按工作台声明排序生成 `bundle-lock.json`。配置时复核源码、正式 SDK 安装树、五个私有库和实际运行的三个角色。发布版 LLM 1.6.0 使用原构建基线 2.2.0。工作流默认选择正式包，仅在手动传入制品编号后才使用通过同仓当前 main 校验的 2.2.8 重建候选，回执单列。
+
+## 选择测试范围
+
+使用 `$work/packages` 验收八包。要验证纯分析，另建仅含 LLM、UI、Session、Compaction、Agent、Harness 的目录。要验证四包，移除后两项。最小三包由测试在审阅时取消压缩。测试工作区只写合成资料，卸载输入由脚本另备在 `$work/purge`。
 
 - `LOOM_AI_TEST_MODULE_BUILD` 指向构建同一提交 Loom 的 CMake 目录，供测试宿主链接私有模块加载器。
 - `LOOM_AI_TEST_RUNTIME` 是含 `plugin_runtime_ui.dll`、桌面及工作区扩展模块目录的测试树。可将语言包的 `l10n.desktop.json` 放在根目录。
@@ -10,15 +33,17 @@
 - `-DLOOM_AI_TEST_ONLINE=ON` 注册 `start.github`，单独在正式发行可用后执行。使用工作台的 GitHub 搜索、配套审阅和安装接口，对照本地已验证的八个归档。目录中有 `loom_ai_capability_bridge.pluginpkg` 时同时核对独立桥。测试只确认在线安装，桥业务激活由桥仓的联装入口验证。
   测试中查询或下载已返回 WinHTTP 超时 12002 时，原操作最多重试两次并逐次记录。尚未完成的请求、限流、版本或摘要不符均直接判失败。安装提交不重试。
 - `LOOM_AI_TEST_LIVE_VLLM` 仅在已经启动本机模型时指定。测试默认使用回环端口 8000，可用 `-DLOOM_AI_TEST_PORT=8013` 指定其他本机端口。只发送合成测试提问。省略模型名称时只测试安装与启停。
+  `start.direct_vllm` 在最小三包工作区只放行两条指定问题。要求本机模型两轮都仅回答 `42`。检查第二次请求携带第一轮原文、每轮一次推理和一次有效计量。重开进程后检查两条运行记录、会话归属、答案及计量均不变，回放期间没有额外请求。
 
 ```powershell
 Set-Location tests/integration
 cmake --preset msvc-release "-DLOOM_AI_TEST_MODULE_BUILD=$env:LOOM_AI_TEST_MODULE_BUILD" "-DLOOM_AI_TEST_RUNTIME=$env:LOOM_AI_TEST_RUNTIME" "-DLOOM_AI_TEST_PACKAGES=$env:LOOM_AI_TEST_PACKAGES" "-DLOOM_AI_TEST_LIVE_VLLM=$env:LOOM_AI_TEST_LIVE_VLLM"
 cmake --build --preset msvc-release
-ctest --preset msvc-release --no-tests=error --output-on-failure
+ctest --preset msvc-release -N
+ctest --preset msvc-release --no-tests=error --output-on-failure --test-output-size-passed 4194304 --output-junit "$work/installed.xml"
 ```
 
-基础场景包括四包停用压缩、三包在审阅时取消可选压缩。
+`start.file_bindings` 通过真实 Files 声明边和租约检查 Session、UI。先注入同键错型服务，验证两项观察失败时父实例和未发草稿保留。纠正类型后，用扩展管理重建失败的消费者。正常迟到时两个子实例各前进一代，桌面重挂不增加绑定。撤下 LLM 时 Session 等待，恢复后旧引用失效。这里的显式恢复通过重新启用插件实现，未改变产品重试策略。
 
 `start.invalid_packages` 在预览阶段分别拒绝契约 8、缺少工作台声明、仅接受上一批 UI 的配套范围和错误仓库标识。对照包必须能预览，所有预览均不得写入安装目录。安装 Materials 时验证引用随代次失效。另有 Harness 时使用独立合成材料所有者核对待审动作撤回和单次核销。开启生命周期测试后，三包问答中卸载并重挂真实桌面，四包单独停用并重挂 UI。
 

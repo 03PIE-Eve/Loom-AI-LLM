@@ -28,7 +28,7 @@ public:
 
     void configure(const QString& model, unsigned short port)
     {
-        click("LoomAiModel");
+        openInstalledModelSettings();
         control<QLineEdit>("LoomAiEndpoint")->setText(QString("http://127.0.0.1:%1/v1/chat/completions").arg(port));
         control<QLineEdit>("LoomAiModelId")->setText(model);
         click("LoomAiSaveModel");
@@ -74,7 +74,7 @@ public:
         complete(2);
         host.publishContextProbeAgent();
         wait([&] { return state.agentAvailable; }, "probe agent was not activated");
-        click("LoomAiMode");
+        switchInstalledAgentMode(true);
         send("/attach");
         auto* picker = control<QFileDialog>("LoomAiDocumentPicker");
         picker->selectFile(profile.filePath("sample.txt"));

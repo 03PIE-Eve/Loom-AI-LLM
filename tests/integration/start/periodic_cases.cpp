@@ -71,7 +71,7 @@ public:
     {
         host.showChat();
         verify(state.sessions.isEmpty() && state.selectedId.isEmpty(), "periodic workspace was not clean");
-        click("LoomAiModel");
+        openInstalledModelSettings();
         control<QLineEdit>("LoomAiEndpoint")->setText(endpoint);
         control<QLineEdit>("LoomAiModelId")->setText(model);
         click("LoomAiSaveModel");

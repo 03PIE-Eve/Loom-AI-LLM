@@ -34,7 +34,7 @@ public:
 
     void fail()
     {
-        click("LoomAiModel");
+        openInstalledModelSettings();
         control<QLineEdit>("LoomAiEndpoint")->setText(endpoint);
         control<QLineEdit>("LoomAiModelId")->setText(name);
         click("LoomAiSaveModel");

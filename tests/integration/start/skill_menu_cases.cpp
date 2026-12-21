@@ -39,7 +39,7 @@ public:
     {
         until([&] { return !token(older).isEmpty() && !token(newer).isEmpty() && token("skill-routing") == "skill-routing"
                         && !token("loom.workspace-search-review@1.0.0").isEmpty(); }, "External skill versions unavailable");
-        click("LoomAiModel");
+        openInstalledModelSettings();
         get<QLineEdit>("LoomAiEndpoint")->setText(QString("http://127.0.0.1:%1/v1/chat/completions").arg(port));
         get<QLineEdit>("LoomAiModelId")->setText(model);
         click("LoomAiSaveModel");
@@ -114,7 +114,7 @@ public:
               "Two calls were not rejected");
         preserveDraft();
         verifyTranscript(binding);
-        click("LoomAiMode");
+        switchInstalledAgentMode(false);
         verify(!visible<QLabel>("LoomAiSkillScope"), "Scope remained after returning to direct mode");
         send("Do not send the draft");
         verify(get<QLabel>("LoomAiConfirmMessage")->text().contains("draft.md"),
@@ -140,7 +140,7 @@ public:
 
     void basic()
     {
-        until([&] { return !state.agentAvailable && state.presets.isEmpty() && !visible<QAbstractButton>("LoomAiMode"); },
+        until([&] { return !state.agentAvailable && state.presets.isEmpty() && !installedAgentMode().offered; },
               "A routing mode remained without Agent and Harness");
         settled(sessions.invoke([](SessionPort& port) { return port.command({SessionAction::Select, {}}); }));
         send(question("basic"));
