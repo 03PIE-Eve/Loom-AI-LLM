@@ -45,14 +45,14 @@ public:
 
     void standalone()
     {
-        click("LoomAiModel");
+        openInstalledModelSettings();
         control<QLineEdit>("LoomAiEndpoint")->setText(endpoint);
         control<QLineEdit>("LoomAiModelId")->setText(model);
         click("LoomAiSaveModel");
         until([&] { return !visible<QDialog>("LoomAiModelSettings"); }, "model settings did not close");
         compose("@");
         choose("attach", Qt::Key_Escape);
-        verify(!visible<QAbstractButton>("LoomAiFiles"), "unexpected Files plugin");
+        verify(host.filesDetached(), "unexpected Files plugin or enabled action");
         editor()->setPlainText(prompt(0));
         send(0, 1);
     }
@@ -321,10 +321,10 @@ private:
 
     void checkMention(const QString& expected) const
     {
-        const auto* mode = visible<QAbstractButton>("LoomAiMode");
+        const auto mode = installedAgentMode();
         verify(!state.busy && state.turns.isEmpty() && editor()->toPlainText() == expected + ' ' &&
                editor()->extraSelections().size() == 1 && !visible<QListWidget>("LoomAiComposerMenu") &&
-               !visible<QAbstractButton>("LoomAiRemoveAttachment") && (!mode || !mode->isChecked()),
+               !visible<QAbstractButton>("LoomAiRemoveAttachment") && !mode.checked,
                "ordinary mention was submitted, removed, unbound or converted into search");
     }
 
@@ -334,7 +334,7 @@ private:
         choose("directory:" + path, Qt::Key_Return);
         verify(editor()->toPlainText().trimmed() == "Requested scope" && editor()->extraSelections().isEmpty() &&
                control<QAbstractButton>("LoomAiRemoveAttachment")->accessibleName().contains(path) &&
-               control<QAbstractButton>("LoomAiMode")->isChecked(),
+               installedAgentMode().checked,
                "explicit search mode did not consume the directory as its scope");
     }
 

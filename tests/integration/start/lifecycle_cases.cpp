@@ -71,7 +71,7 @@ public:
     void attachments(const QDir& workspace, const QString& model, const QString& endpoint, const QString& stage)
     {
         const auto configure = [&](const QString& name) {
-            click("LoomAiModel");
+            openInstalledModelSettings();
             control<QLineEdit>("LoomAiModelId")->setText(name);
             control<QLineEdit>("LoomAiEndpoint")->setText(endpoint);
             click("LoomAiSaveModel");

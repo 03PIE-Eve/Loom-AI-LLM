@@ -45,7 +45,7 @@ public:
     {
         until([&] { return state.agentAvailable && state.questionAvailable; }, "missing agent or questions");
         verify(!state.busy && state.sessions.isEmpty(), "unexpected prior history");
-        click("LoomAiModel");
+        openInstalledModelSettings();
         control<QLineEdit>("LoomAiEndpoint")->setText(endpoint);
         control<QLineEdit>("LoomAiModelId")->setText(model);
         click("LoomAiSaveModel");
@@ -213,7 +213,7 @@ public:
             } else if (stage == "schedule-reroute") {
                 control<QDialog>("LoomAiScheduledWorkflowDialog")->reject();
                 control<QDialog>("LoomAiWorkflowEditor")->reject();
-                click("LoomAiModel");
+                openInstalledModelSettings();
                 control<QLineEdit>("LoomAiModelId")->setText("synthetic-changed");
                 click("LoomAiSaveModel");
                 until([&] { return !visible<QDialog>("LoomAiModelSettings"); }, "model change failed");

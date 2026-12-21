@@ -1,6 +1,6 @@
 # Loom AI LLM
 
-LLM 1.6.0 适配 Loom 2.2.0 和工作台契约 9。提供 `loom.ai.gateway`、`loom.ai.model-settings` 和 `loom.ai.model-catalog`。负责本机模型列表、模型设置、系统凭据、上下文用量测量、流式调用和取消。插件不创建页签，也不直接读写会话数据库。
+LLM 1.6.0 使用工作台契约 9。本轮联装目标为 Loom 2.2.8。提供 `loom.ai.gateway`、`loom.ai.model-settings` 和 `loom.ai.model-catalog`。负责本机模型列表、模型设置、系统凭据、上下文用量测量、流式调用和取消。插件不创建页签，也不直接读写会话数据库。
 
 使用可选[能力桥](https://github.com/03PIE-Eve/Loom-AI-Capability-Bridge)时，网关只负责计量、传输通用工具定义和解析模型回包。工具授权、原生审批与动作回执留在各自的插件中。缺少桥和平台服务时仍能直接问答。
 
@@ -8,7 +8,7 @@ LLM 1.6.0 适配 Loom 2.2.0 和工作台契约 9。提供 `loom.ai.gateway`、`l
 
 在 Loom 的扩展管理中安装 LLM。安装预览同时列出必需的 [UI](https://github.com/03PIE-Eve/Loom-AI-UI) 0.14.x、[Session](https://github.com/03PIE-Eve/Loom-AI-Session) 0.14.x 和默认选中的可选 [Compaction](https://github.com/03PIE-Eve/Loom-AI-Compaction) 0.6.x。本地安装时将对应安装包放进同一目录，换版后重启工作台。缺少 UI、Session 或 LLM 时，「开始」页不显示会话箭头。
 
-打开「开始」页抽屉，进入模型设置。填写本机 vLLM 的回环端点，例如 `http://127.0.0.1:8000/v1/chat/completions`，刷新模型列表或输入模型 ID，保存后即可发送。无需先配置工作区文件夹。图片输入需当前模型已支持并手动开启。停用压缩后仍可短问答。
+打开「开始」页抽屉，点击模型名称，再点击「管理模型」。填写本机 vLLM 的回环端点，例如 `http://127.0.0.1:8000/v1/chat/completions`，刷新模型列表或输入模型 ID，保存后即可发送。无需先配置工作区文件夹。图片输入需当前模型已支持并手动开启。停用压缩后仍可短问答。
 
 刷新列表时，当前已保存的端点可以使用原密钥。切换地址或选择清除密钥后默认匿名刷新。新输入的密钥可用于本次刷新，只有保存设置后才会按端点存入 Windows 凭据管理器。
 
@@ -22,9 +22,9 @@ LLM 1.6.0 适配 Loom 2.2.0 和工作台契约 9。提供 `loom.ai.gateway`、`l
 
 ## 开发与验收
 
-下方列出完整开发命令。本次契约 9 迁移暂缓 LLM 相关测试，待具备模型环境后复验。
+[安装测试说明](tests/integration/start/)列出 2.2.8 发行源码、正式包清单和隔离目录。CI 默认验证无推理用例，本机 vLLM 验证另行指定模型。
 
-使用 Windows x64、MSVC、Qt 5.15.2、Workbench SDK 2.2.0（PluginRuntime 1.0.0）和单独安装的 [LoomAiContracts 3.2.0](https://github.com/03PIE-Eve/Loom-AI-Contracts)。设置 `PLUGIN_RUNTIME_WORKBENCH_SDK`、`PLUGIN_RUNTIME_QT5152_ROOT`、`LOOM_AI_CONTRACTS`。
+使用 Windows x64、MSVC、Qt 5.15.2、Workbench SDK 2.2.8（PluginRuntime 1.0.0）和单独安装的 [LoomAiContracts 3.2.0](https://github.com/03PIE-Eve/Loom-AI-Contracts/tree/ce8a42339c207ce50dd71b094a4ee75a39239921)。设置 `PLUGIN_RUNTIME_WORKBENCH_SDK`、`PLUGIN_RUNTIME_QT5152_ROOT`、`LOOM_AI_CONTRACTS`。
 
 ```powershell
 cmake --preset msvc-release

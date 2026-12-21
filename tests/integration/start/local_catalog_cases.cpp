@@ -40,7 +40,7 @@ public:
 
     void prepare(const QString& model, unsigned short port)
     {
-        click("LoomAiModel");
+        openInstalledModelSettings();
         const auto endpoint = QString("http://127.0.0.1:%1/v1/chat/completions").arg(port);
         control<QLineEdit>("LoomAiEndpoint")->setText(endpoint);
         auto* name = control<QLineEdit>("LoomAiModelId");

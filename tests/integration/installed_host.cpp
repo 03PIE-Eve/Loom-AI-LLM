@@ -8,6 +8,7 @@
 #include <desktop_text.hpp>
 
 #include <loom_ai/ports.hpp>
+#include <loom_ai/workspace_browser.hpp>
 #include <plugin_runtime/loader/qt_store.hpp>
 #include <QApplication>
 #include <QDir>
@@ -15,6 +16,7 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QJsonDocument>
+#include <QLineEdit>
 #include <QThread>
 #include <QToolButton>
 #include <algorithm>
@@ -39,6 +41,70 @@ void until(std::function<bool()> condition, const char* message, int timeoutMs)
         QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
         QThread::msleep(2);
     }
+}
+
+namespace {
+QAbstractButton* composerButton(const char* id)
+{
+    QAbstractButton* button = nullptr;
+    until([&] {
+        for (auto* top : QApplication::topLevelWidgets()) {
+            for (auto* item : top->findChildren<QAbstractButton*>(QString::fromLatin1(id))) {
+                if (item->isVisible() && item->isEnabled()) {
+                    button = item;
+                    return true;
+                }
+            }
+        }
+        return false;
+    }, id);
+    return button;
+}
+} // namespace
+
+InstalledAgentMode installedAgentMode()
+{
+    for (auto* top : QApplication::topLevelWidgets()) {
+        auto* policy = top->findChild<QAbstractButton*>("LoomAiPolicy");
+        if (!policy || !policy->isVisible()) continue;
+        // 仅检查按钮本身的隐藏标记，折叠父菜单不能证明 Agent 已经撤下。
+        auto* mode = top->findChild<QAbstractButton*>("LoomAiMode");
+        verify(mode, "agent mode control missing from policy panel");
+        return {!mode->isHidden(), mode->isEnabled(), mode->isChecked()};
+    }
+    throw std::runtime_error("policy control not visible");
+}
+
+void switchInstalledAgentMode(bool agent)
+{
+    composerButton("LoomAiPolicy")->click();
+    auto* mode = composerButton("LoomAiMode");
+    verify(mode->isChecked() != agent, "unexpected initial agent mode");
+    mode->click();
+    until([=] { return installedAgentMode().checked == agent; }, "agent mode did not change");
+}
+
+bool InstalledHost::filesDetached() const
+{
+    using namespace loom_ai::ports;
+    auto* page = chat();
+    if (!page || published<WorkspaceBrowserPort>(workspaceBrowserKey)) return false;
+    auto* toggle = page->findChild<QAbstractButton*>("LoomAiFiles");
+    return toggle && toggle->isVisible() && !toggle->isEnabled() && !toggle->isChecked() &&
+           !page->findChild<QWidget*>("loomAiFilePanel");
+}
+
+void openInstalledModelSettings()
+{
+    composerButton("LoomAiModel")->click();
+    composerButton("LoomAiModelManage")->click();
+    until([] {
+        for (auto* top : QApplication::topLevelWidgets()) {
+            auto* model = top->findChild<QLineEdit*>("LoomAiModelId");
+            if (model && model->isVisible() && model->isEnabled()) return true;
+        }
+        return false;
+    }, "model settings did not open");
 }
 
 /** @brief 先恢复安装目录并打开唯一的工作区，再让管理器与桌面绑定会话。 */

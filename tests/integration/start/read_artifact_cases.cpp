@@ -197,8 +197,8 @@ private:
         cursor.setPosition(start + selected.size(), QTextCursor::KeepAnchor);
         view->setTextCursor(cursor);
         click("LoomAiUseWorkspaceReadArtifact");
-        auto* mode = visible<QAbstractButton>("LoomAiMode");
-        verify(mode && !mode->isChecked() && !mode->isEnabled(), "excerpt did not lock the composer to direct chat");
+        const auto mode = installedAgentMode();
+        verify(mode.offered && !mode.checked && !mode.enabled, "excerpt did not lock the composer to direct chat");
         send("请列出可见资料和之前对话里的所有五位编号，仅输出编号。");
         auto* dialog = control<QDialog>("LoomAiApproveAttachment");
         const auto message = control<QLabel>("LoomAiConfirmMessage")->text();
