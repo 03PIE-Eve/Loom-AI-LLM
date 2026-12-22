@@ -45,12 +45,12 @@
   {
     "archive": "loom_ai_ui.pluginpkg",
     "moduleId": "org.loom.ai.ui",
-    "version": "0.14.3",
-    "builtWith": "2.2.0",
+    "version": "0.14.4",
+    "builtWith": "2.2.8",
     "repository": "03PIE-Eve/Loom-AI-UI",
     "repositoryId": 1495785156,
-    "tag": "v0.14.3",
-    "sha256": "752d68b3a23aa6b492ec0d3919cd89f8bb5459c414713b4e3a9ac009eac1bbb1"
+    "tag": "v0.14.4",
+    "sha256": "2324e5a581ba422e492ed267e38d92ca65578956116f8f2f3146984e827c3c1f"
   },
   {
     "archive": "loom_ai_session.pluginpkg",

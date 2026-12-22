@@ -43,7 +43,7 @@ ctest --preset msvc-release -N
 ctest --preset msvc-release --no-tests=error --output-on-failure --test-output-size-passed 4194304 --output-junit "$work/installed.xml"
 ```
 
-`start.file_bindings` 通过真实 Files 声明边和租约检查 Session、UI。先注入同键错型服务，验证两项观察失败时父实例和未发草稿保留。纠正类型后，用扩展管理重建失败的消费者。正常迟到时两个子实例各前进一代，桌面重挂不增加绑定。撤下 LLM 时 Session 等待，恢复后旧引用失效。这里的显式恢复通过重新启用插件实现，未改变产品重试策略。
+`start.file_bindings` 通过真实 Files 声明边和租约检查 Session、UI。先注入同键错型服务，验证两项观察失败时父实例和未发草稿保留。纠正类型后，用扩展管理重建失败的消费者。正常迟到时两个子实例各前进一代，桌面重挂时旧输入框销毁，UI 0.14.4 在新输入框恢复文字，文件面板和服务绑定均保持唯一。撤下 LLM 后 Session 等待，恢复后旧引用失效，换代后的输入框为空。这里的显式恢复通过重新启用插件实现，未改变产品重试策略。
 
 `start.invalid_packages` 在预览阶段分别拒绝契约 8、缺少工作台声明、仅接受上一批 UI 的配套范围和错误仓库标识。对照包必须能预览，所有预览均不得写入安装目录。安装 Materials 时验证引用随代次失效。另有 Harness 时使用独立合成材料所有者核对待审动作撤回和单次核销。开启生命周期测试后，三包问答中卸载并重挂真实桌面，四包单独停用并重挂 UI。
 
