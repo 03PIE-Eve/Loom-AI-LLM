@@ -126,11 +126,14 @@ void InstalledHost::exerciseFileBindings(const QDir& packages)
     verify(late.parents == active.parents && late.children == next &&
            composer && composer->toPlainText() == "unsent data 603", "late service reset the conversation");
     verify(!old.withService([](WorkspaceBrowserPort&) {}).hasValue(), "retired file reference was reused");
-    composer->clear();
+    // 同一会话重建桌面时移交文字。会话换代后不能再恢复上一代的输入。
     detachDesktop();
+    verify(!composer, "desktop detached with the old composer still alive");
     reattachDesktop();
     showChat();
     waitForBindings();
+    const QPointer<QPlainTextEdit> remounted = chat()->findChild<QPlainTextEdit*>("LoomAiComposer");
+    verify(remounted && remounted->toPlainText() == "unsent data 603", "desktop remount lost the session draft");
     const auto desktop = inspectFiles(*kernel_, State::Active, "desktop");
     verify(desktop.parents == active.parents && desktop.children == late.children &&
            chat()->findChildren<QWidget*>("loomAiFilePanel").size() == 1, "desktop remount duplicated a binding");
@@ -142,12 +145,15 @@ void InstalledHost::exerciseFileBindings(const QDir& packages)
         [&](const auto& node) { return node.instance == active.session; });
     verify(pending != tree.instances.end() && pending->state == State::Pending &&
            !chat() && !published<SessionPort>(sessionKey), "strong dependency loss did not suspend the session");
+    verify(!remounted, "retired session kept its composer");
     std::cout << "bindings phase=gateway-off parent=" << pending->instance.value() << "/"
               << pending->epoch << " pending" << std::endl;
     setEnabled("org.loom.ai.llm", true);
     showChat();
     waitForBindings();
     verify(!session.withService([](SessionPort&) {}).hasValue(), "old session binding revived");
+    const auto* fresh = chat()->findChild<QPlainTextEdit*>("LoomAiComposer");
+    verify(fresh && fresh->toPlainText().isEmpty(), "draft leaked into a new session epoch");
     const auto restored = inspectFiles(*kernel_, State::Active, "gateway");
     auto parents = active.parents;
     ++parents.at(active.session);
